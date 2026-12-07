@@ -352,7 +352,7 @@ impl BookmarksPanelState {
                                 if list.is_empty() {
                                     let empty_msg = match self.tab {
                                         BookmarkTab::AutoSaved => {
-                                            "No auto-saved reading positions yet. Your last position is automatically saved when closing HoneyView."
+                                            "No auto-saved reading positions yet. Your last position is automatically saved when closing KkulPix."
                                         }
                                         BookmarkTab::Manual => {
                                             "No pinned bookmarks yet. Press B while viewing an image to bookmark the current page."

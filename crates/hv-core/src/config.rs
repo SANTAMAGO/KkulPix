@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub default_fit_mode: FitMode,
     pub default_filter_mode: FilterMode,
     pub auto_rotate_exif: bool,
+    pub use_monitor_icc: bool,
     pub wheel_behavior: WheelBehavior,
     pub prefetch_ahead: usize,
     pub prefetch_behind: usize,
@@ -41,6 +42,7 @@ impl Default for AppConfig {
             default_fit_mode: FitMode::FitWindow,
             default_filter_mode: FilterMode::Bicubic,
             auto_rotate_exif: true,
+            use_monitor_icc: true,
             wheel_behavior: WheelBehavior::NavigateImage,
             prefetch_ahead: 4,
             prefetch_behind: 2,
@@ -55,6 +57,11 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "kkulpix", "KkulPix")
+            .map(|dirs| dirs.config_dir().join("config.toml"))
+    }
+
+    fn legacy_config_path() -> Option<PathBuf> {
         ProjectDirs::from("io", "honeyview", "HoneyviewMac")
             .map(|dirs| dirs.config_dir().join("config.toml"))
     }
@@ -63,13 +70,20 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_else(|err| {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return toml::from_str(&content).unwrap_or_else(|err| {
                 tracing::warn!("Failed to parse config at {}: {err}", path.display());
                 Self::default()
-            }),
-            Err(_) => Self::default(),
+            });
         }
+        // Seamless one-time migration from pre-rebrand HoneyviewMac config if present
+        if let Some(legacy) = Self::legacy_config_path()
+            && let Ok(content) = std::fs::read_to_string(&legacy)
+            && let Ok(cfg) = toml::from_str::<Self>(&content)
+        {
+            return cfg;
+        }
+        Self::default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {

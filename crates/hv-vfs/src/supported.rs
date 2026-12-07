@@ -1,9 +1,15 @@
 use std::path::Path;
 
-/// File extensions supported by the image decoder pipeline.
+/// File extensions supported by the hybrid image decoder pipeline.
 pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico",
+    // Standard raster formats
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico",
     "pnm", "pbm", "pgm", "ppm", "qoi", "dds",
+    // Next-gen, HDR, vector & artwork formats
+    "heic", "heif", "hif", "avif", "avis", "jxl", "exr", "hdr", "svg", "svgz", "psd", "clip",
+    // Camera RAW formats (decoded via macOS ImageIO)
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "raf", "pef",
+    "iiq", "3fr", "rwl",
 ];
 
 /// Archive extensions supported for direct zero-extraction viewing.

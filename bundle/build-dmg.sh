@@ -5,9 +5,9 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="0.1.0"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT_DIR/dist"
-APP_NAME="HoneyView.app"
+APP_NAME="KkulPix.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
-DMG_NAME="HoneyView-${VERSION}-${ARCH}.dmg"
+DMG_NAME="KkulPix-${VERSION}-${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 STAGING_DIR="$DIST_DIR/.dmg-staging"
 
@@ -22,7 +22,7 @@ ln -s /Applications "$STAGING_DIR/Applications"
 
 echo "==> Creating compressed macOS installer DMG: $DMG_PATH"
 hdiutil create \
-    -volname "HoneyView ${VERSION}" \
+    -volname "KkulPix ${VERSION}" \
     -srcfolder "$STAGING_DIR" \
     -ov \
     -format UDZO \

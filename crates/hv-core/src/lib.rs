@@ -8,6 +8,7 @@ pub use action::AppAction;
 pub use bookmarks::{BookmarkEntry, BookmarkStore};
 pub use config::{AppConfig, WheelBehavior};
 pub use types::{
-    ContainerKind, DecodedImage, ExifOrientation, ExifSummary, ImageEntry, TransformMatrix2D,
+    AiGenerationInfo, AnimationFrame, ContainerKind, DecodedImage, ExifOrientation, ExifSummary,
+    ImageEntry, TransformMatrix2D,
 };
 pub use view_state::{FilterMode, FitMode, ImageTransform, PageLayoutMode, ViewState};

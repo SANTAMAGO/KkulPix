@@ -4,7 +4,7 @@ mod keymap;
 mod overlays;
 mod ui;
 
-use app::{HoneyviewApp, UserEvent};
+use app::{KkulPixApp, UserEvent};
 use hv_core::AppConfig;
 use std::path::PathBuf;
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -28,7 +28,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let mut app = HoneyviewApp::new(config, initial_path, proxy);
+    let mut app = KkulPixApp::new(config, initial_path, proxy);
 
     if let Err(err) = event_loop.run_app(&mut app) {
         tracing::error!("Event loop terminated with error: {err}");

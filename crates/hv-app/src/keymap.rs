@@ -65,11 +65,12 @@ pub fn map_key_event(event: &KeyEvent, mods: ModifiersState) -> Option<AppAction
                 "[" if !cmd => Some(AppAction::PrevContainer),
                 "]" if !cmd => Some(AppAction::NextContainer),
 
-                // Fit modes & Two-page modes (Honeyview standard)
+                // Fit modes, Two-page & Webtoon modes (Honeyview/BandiView standard)
                 "0" if !cmd => Some(AppAction::SetFitMode(FitMode::Original100)),
                 "1" | "9" if !cmd => Some(AppAction::SetFitMode(FitMode::FitWindow)),
                 "8" if !cmd => Some(AppAction::SetFitMode(FitMode::FitWidth)),
                 "2" if !cmd => Some(AppAction::ToggleDoublePage),
+                "3" if !cmd => Some(AppAction::SetLayoutMode(PageLayoutMode::Webtoon)),
                 "7" if !cmd => Some(AppAction::SetLayoutMode(PageLayoutMode::DoubleLeftToRight)),
                 "6" if !cmd => Some(AppAction::SetLayoutMode(PageLayoutMode::DoubleRightToLeft)),
 
@@ -77,11 +78,17 @@ pub fn map_key_event(event: &KeyEvent, mods: ModifiersState) -> Option<AppAction
                 "+" | "=" => Some(AppAction::ZoomIn),
                 "-" | "_" => Some(AppAction::ZoomOut),
 
+                // Animation playback (`P` play/pause, `,`/`.` step frame)
+                "p" if !cmd => Some(AppAction::ToggleAnimPlayPause),
+                "." if !cmd => Some(AppAction::AnimNextFrame),
+                "," if !cmd => Some(AppAction::AnimPrevFrame),
+
                 // Real-time GPU options, Bookmarks & Folder Browser
                 "f" if !cmd && !ctrl => Some(AppAction::ToggleBrowser),
                 "b" if !cmd => Some(AppAction::AddBookmark),
                 "h" if !cmd => Some(AppAction::ToggleUiHidden),
                 "s" if !cmd => Some(AppAction::CycleFilterMode),
+                "c" if !cmd => Some(AppAction::ToggleColorManagement),
                 "i" if !cmd => Some(AppAction::ToggleInvertColors),
                 "e" if !cmd => Some(AppAction::ToggleAutoRotateExif),
                 _ => None,

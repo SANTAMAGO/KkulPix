@@ -42,6 +42,11 @@ pub struct BookmarkStore {
 
 impl BookmarkStore {
     pub fn store_path() -> Option<PathBuf> {
+        ProjectDirs::from("io", "kkulpix", "KkulPix")
+            .map(|dirs| dirs.data_local_dir().join("bookmarks.toml"))
+    }
+
+    fn legacy_store_path() -> Option<PathBuf> {
         ProjectDirs::from("io", "honeyview", "HoneyviewMac")
             .map(|dirs| dirs.data_local_dir().join("bookmarks.toml"))
     }
@@ -50,7 +55,15 @@ impl BookmarkStore {
         let Some(path) = Self::store_path() else {
             return Self::default();
         };
-        Self::load_from(&path)
+        if path.exists() {
+            return Self::load_from(&path);
+        }
+        if let Some(legacy) = Self::legacy_store_path()
+            && legacy.exists()
+        {
+            return Self::load_from(&legacy);
+        }
+        Self::default()
     }
 
     pub fn load_from(path: &Path) -> Self {

@@ -8,7 +8,10 @@ pub fn open_image_dialog() -> Option<PathBuf> {
             "Images & Archives",
             &[
                 "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga",
-                "ico", "pnm", "qoi", "dds", "zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt",
+                "ico", "pnm", "qoi", "dds", "heic", "heif", "hif", "avif", "avis", "jxl", "exr",
+                "hdr", "svg", "svgz", "psd", "clip", "dng", "cr2", "cr3", "crw", "nef", "nrw",
+                "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "iiq", "3fr", "rwl", "zip",
+                "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt",
             ],
         )
         .pick_file()
@@ -70,3 +73,59 @@ pub fn open_gps_in_maps(lat: f64, lon: f64) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn open_gps_in_maps(_lat: f64, _lon: f64) {}
+
+/// Active monitor's ICC/ICM color profile retrieved from macOS `NSScreen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorColorProfile {
+    pub name: String,
+    pub icc_bytes: Vec<u8>,
+}
+
+/// Queries the ICC color profile of the macOS monitor currently displaying `window`.
+/// Automatically detects monitor switches when the user drags the window across displays.
+#[cfg(target_os = "macos")]
+pub fn current_monitor_color_profile(
+    window: &impl raw_window_handle::HasWindowHandle,
+) -> Option<MonitorColorProfile> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSScreen, NSView};
+    use raw_window_handle::RawWindowHandle;
+
+    let screen = window
+        .window_handle()
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                let ns_view_ptr = appkit.ns_view.as_ptr() as *const NSView;
+                let ns_view: &NSView = unsafe { &*ns_view_ptr };
+                ns_view.window().and_then(|w| w.screen())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            let mtm = MainThreadMarker::new()?;
+            NSScreen::mainScreen(mtm)
+        })?;
+
+    let color_space = screen.colorSpace()?;
+    let icc_data = color_space.ICCProfileData()?;
+    let icc_bytes = icc_data.to_vec();
+    if icc_bytes.is_empty() {
+        return None;
+    }
+
+    let name = color_space
+        .localizedName()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Display ICC".to_string());
+
+    Some(MonitorColorProfile { name, icc_bytes })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn current_monitor_color_profile(
+    _window: &impl raw_window_handle::HasWindowHandle,
+) -> Option<MonitorColorProfile> {
+    None
+}

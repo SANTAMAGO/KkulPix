@@ -14,9 +14,12 @@ pub struct OverlayContext<'a> {
     pub current_index: usize,
     pub total_images: usize,
     pub decoded: Option<&'a DecodedImage>,
+    pub anim_frame_index: usize,
+    pub anim_playing: bool,
     pub load_error: Option<&'a str>,
     pub is_loading: bool,
     pub view_state: &'a ViewState,
+    pub monitor_profile_name: Option<&'a str>,
     pub effective_zoom: f32,
     pub cursor_logical: Option<(f32, f32)>,
     pub viewport_logical: (f32, f32),
@@ -42,7 +45,7 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("HoneyView for macOS")
+                                RichText::new("KkulPix (꿀픽스)")
                                     .size(24.0)
                                     .strong()
                                     .color(Color32::from_rgb(245, 210, 90)),
@@ -68,8 +71,8 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                             ui.add_space(16.0);
                             ui.label(
                                 RichText::new(
-                                    "Space / Arrows: Navigate   •   [ / ]: Prev/Next Folder   •   0 / 1 / 8: 100% / Fit / Width\n\
-                                     Cmd+R / L: Rotate   •   Cmd+K: Lock Zoom   •   Tab: EXIF   •   Enter: Hide UI",
+                                    "Space / Arrows: Navigate   •   2 / 6 / 7 / 3: 2-Page & Webtoon   •   [ / ]: Prev/Next Folder\n\
+                                     Tab: EXIF & AI Prompt   •   C: Display ICC   •   F: File Manager   •   Enter: Image List",
                                 )
                                 .size(11.0)
                                 .color(Color32::from_gray(130)),
@@ -187,13 +190,50 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                             ui.separator();
                         }
 
-                        if info.view_state.layout_mode.is_double() {
+                        if info.view_state.layout_mode != PageLayoutMode::Single {
                             ui.label(
                                 RichText::new(info.view_state.layout_mode.label())
                                     .size(11.5)
                                     .strong()
                                     .color(Color32::from_rgb(245, 210, 90)),
                             );
+                            ui.separator();
+                        }
+
+                        if let Some(dec) = info.decoded
+                            && dec.is_animated()
+                        {
+                            let anim_label = if info.anim_playing {
+                                format!("▶ {}/{}", info.anim_frame_index + 1, dec.frame_count())
+                            } else {
+                                format!("⏸ {}/{}", info.anim_frame_index + 1, dec.frame_count())
+                            };
+                            ui.label(
+                                RichText::new(anim_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(132, 232, 178)),
+                            );
+                            ui.separator();
+                        }
+
+                        if info.decoded.and_then(|d| d.ai_info.as_ref()).is_some() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("AI Prompt")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(220, 188, 255)),
+                                    )
+                                    .fill(Color32::from_rgb(62, 42, 92))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(154, 112, 224))),
+                                )
+                                .on_hover_text("View Stable Diffusion / ComfyUI / NovelAI Prompt (Tab)")
+                                .clicked()
+                            {
+                                action = Some(AppAction::ToggleExifOverlay);
+                            }
                             ui.separator();
                         }
 
@@ -252,6 +292,32 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                     if ui.button("Next ▶").clicked() {
                         action = Some(AppAction::NextImage);
                     }
+
+                    if info.decoded.is_some_and(|d| d.is_animated()) {
+                        ui.separator();
+                        if ui
+                            .button("⏮")
+                            .on_hover_text("Previous Frame (,)")
+                            .clicked()
+                        {
+                            action = Some(AppAction::AnimPrevFrame);
+                        }
+                        let pp_label = if info.anim_playing { "⏸" } else { "▶" };
+                        if ui
+                            .button(pp_label)
+                            .on_hover_text("Play / Pause Animation (P)")
+                            .clicked()
+                        {
+                            action = Some(AppAction::ToggleAnimPlayPause);
+                        }
+                        if ui
+                            .button("⏭")
+                            .on_hover_text("Next Frame (.)")
+                            .clicked()
+                        {
+                            action = Some(AppAction::AnimNextFrame);
+                        }
+                    }
                     ui.separator();
 
                     // Single / Two-Page L→R / Two-Page R→L selector
@@ -284,6 +350,16 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                         .clicked()
                     {
                         action = Some(AppAction::SetLayoutMode(PageLayoutMode::DoubleRightToLeft));
+                    }
+                    if ui
+                        .selectable_label(
+                            info.view_state.layout_mode == PageLayoutMode::Webtoon,
+                            "Webtoon",
+                        )
+                        .on_hover_text("Vertical Continuous Webtoon Scroll (3)")
+                        .clicked()
+                    {
+                        action = Some(AppAction::SetLayoutMode(PageLayoutMode::Webtoon));
                     }
                     if info.view_state.layout_mode.is_double() {
                         if ui
@@ -354,6 +430,16 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                     {
                         action = Some(AppAction::CycleFilterMode);
                     }
+                    if ui
+                        .selectable_label(info.view_state.use_monitor_icc, "ICC")
+                        .on_hover_text(match info.monitor_profile_name {
+                            Some(name) => format!("Per-Monitor ICC Color Management (C) — {name}"),
+                            None => "Per-Monitor ICC Color Management (C)".to_string(),
+                        })
+                        .clicked()
+                    {
+                        action = Some(AppAction::ToggleColorManagement);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Open").on_hover_text("Open Image or Archive (Cmd+O)").clicked() {
@@ -404,87 +490,240 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
             });
     }
 
-    // EXIF Info Overlay (`Tab`)
+    // EXIF & AI Prompt Info Overlay (`Tab`)
     if info.view_state.show_exif_overlay
         && !info.view_state.ui_hidden
         && let Some(entry) = info.entry
     {
+        let has_ai = info.decoded.and_then(|d| d.ai_info.as_ref()).is_some();
         egui::Area::new(egui::Id::unique("exif_overlay"))
             .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 48.0))
             .show(&ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(16, 16, 20, 220))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(58)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12))
+                    .fill(Color32::from_rgba_unmultiplied(20, 21, 27, 238))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(70, 76, 94)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        ui.set_min_width(240.0);
+                        let panel_w = if has_ai { 420.0 } else { 260.0 };
+                        ui.set_width(panel_w);
                         ui.label(
-                            RichText::new("Image & EXIF Info")
-                                .strong()
-                                .color(Color32::from_rgb(245, 210, 90)),
+                            RichText::new(if has_ai {
+                                "Image, EXIF & AI Prompt Info"
+                            } else {
+                                "Image & EXIF Info"
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(245, 210, 90)),
                         );
                         ui.separator();
 
-                        exif_row(ui, "File", &entry.name);
-                        exif_row(ui, "Size", &format_bytes(entry.file_size));
+                        egui::ScrollArea::vertical()
+                            .id_salt("exif_ai_scroll")
+                            .max_height((info.viewport_logical.1 - 140.0).max(240.0))
+                            .show(ui, |ui| {
+                                exif_row(ui, "File", &entry.name);
+                                exif_row(ui, "Size", &format_bytes(entry.file_size));
 
-                        if let Some(dec) = info.decoded {
-                            exif_row(
-                                ui,
-                                "Dimensions",
-                                &format!("{} × {} ({})", dec.width, dec.height, dec.format_name),
-                            );
-                            exif_row(ui, "Orientation", &format!("{:?}", dec.orientation));
-                            exif_row(ui, "Decode", &format!("{:.2} ms", dec.decode_ms));
-
-                            let ex = &dec.exif;
-                            if !ex.is_empty() {
-                                ui.separator();
-                                if let Some(ref model) = ex.camera_model {
-                                    let cam = match &ex.camera_make {
-                                        Some(make) if !model.starts_with(make.as_str()) => {
-                                            format!("{make} {model}")
-                                        }
-                                        _ => model.clone(),
+                                if let Some(dec) = info.decoded {
+                                    exif_row(
+                                        ui,
+                                        "Dimensions",
+                                        &format!(
+                                            "{} × {} ({})",
+                                            dec.width, dec.height, dec.format_name
+                                        ),
+                                    );
+                                    exif_row(ui, "Orientation", &format!("{:?}", dec.orientation));
+                                    exif_row(ui, "Decode", &format!("{:.2} ms", dec.decode_ms));
+                                    exif_row(
+                                        ui,
+                                        "Image ICC",
+                                        dec.color_profile_name
+                                            .as_deref()
+                                            .unwrap_or("Untagged (sRGB)"),
+                                    );
+                                    let mon_label = if info.view_state.use_monitor_icc {
+                                        info.monitor_profile_name.unwrap_or("System Default")
+                                    } else {
+                                        "OFF (Unmanaged)"
                                     };
-                                    exif_row(ui, "Camera", &cam);
-                                }
-                                if let Some(ref lens) = ex.lens_model {
-                                    exif_row(ui, "Lens", lens);
-                                }
-                                if let Some(ref fl) = ex.focal_length {
-                                    exif_row(ui, "Focal", fl);
-                                }
-                                if let Some(ref ap) = ex.f_number {
-                                    exif_row(ui, "Aperture", ap);
-                                }
-                                if let Some(ref exp) = ex.exposure_time {
-                                    exif_row(ui, "Shutter", exp);
-                                }
-                                if let Some(ref iso) = ex.iso {
-                                    exif_row(ui, "ISO", iso);
-                                }
-                                if let Some(ref dt) = ex.date_time {
-                                    exif_row(ui, "Date", dt);
-                                }
-                                if let Some((lat, lon)) = ex.gps_lat_lon {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("GPS:")
-                                                .size(11.5)
-                                                .color(Color32::from_gray(150)),
-                                        );
-                                        if ui
-                                            .link(format!("{lat:.5}, {lon:.5} (Maps)"))
-                                            .clicked()
-                                        {
-                                            hv_platform_macos::open_gps_in_maps(lat, lon);
+                                    exif_row(ui, "Display ICC", mon_label);
+
+                                    let ex = &dec.exif;
+                                    if !ex.is_empty() {
+                                        ui.separator();
+                                        if let Some(ref model) = ex.camera_model {
+                                            let cam = match &ex.camera_make {
+                                                Some(make)
+                                                    if !model.starts_with(make.as_str()) =>
+                                                {
+                                                    format!("{make} {model}")
+                                                }
+                                                _ => model.clone(),
+                                            };
+                                            exif_row(ui, "Camera", &cam);
                                         }
-                                    });
+                                        if let Some(ref lens) = ex.lens_model {
+                                            exif_row(ui, "Lens", lens);
+                                        }
+                                        if let Some(ref fl) = ex.focal_length {
+                                            exif_row(ui, "Focal", fl);
+                                        }
+                                        if let Some(ref ap) = ex.f_number {
+                                            exif_row(ui, "Aperture", ap);
+                                        }
+                                        if let Some(ref exp) = ex.exposure_time {
+                                            exif_row(ui, "Shutter", exp);
+                                        }
+                                        if let Some(ref iso) = ex.iso {
+                                            exif_row(ui, "ISO", iso);
+                                        }
+                                        if let Some(ref dt) = ex.date_time {
+                                            exif_row(ui, "Date", dt);
+                                        }
+                                        if let Some((lat, lon)) = ex.gps_lat_lon {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("GPS:")
+                                                        .size(11.5)
+                                                        .color(Color32::from_gray(150)),
+                                                );
+                                                if ui
+                                                    .link(format!("{lat:.5}, {lon:.5} (Maps)"))
+                                                    .clicked()
+                                                {
+                                                    hv_platform_macos::open_gps_in_maps(lat, lon);
+                                                }
+                                            });
+                                        }
+                                    }
+
+                                    // Stable Diffusion / ComfyUI / NovelAI Prompt Section
+                                    if let Some(ref ai) = dec.ai_info {
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.add_space(4.0);
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&ai.generator)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(212, 174, 255)),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Copy All").clicked() {
+                                                        ctx.copy_text(ai.raw_text.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        if let Some(ref pos) = ai.positive_prompt {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Prompt")
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(148, 224, 170)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.small_button("Copy").clicked() {
+                                                            ctx.copy_text(pos.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(14, 15, 20))
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgb(46, 50, 64),
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::same(8))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(pos)
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(
+                                                                    232, 236, 244,
+                                                                )),
+                                                        )
+                                                        .wrap()
+                                                        .selectable(true),
+                                                    );
+                                                });
+                                        }
+
+                                        if let Some(ref neg) = ai.negative_prompt {
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Negative Prompt")
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(248, 156, 156)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.small_button("Copy").clicked() {
+                                                            ctx.copy_text(neg.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(14, 15, 20))
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    Color32::from_rgb(46, 50, 64),
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::same(8))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(neg)
+                                                                .size(11.5)
+                                                                .color(Color32::from_rgb(
+                                                                    220, 212, 214,
+                                                                )),
+                                                        )
+                                                        .wrap()
+                                                        .selectable(true),
+                                                    );
+                                                });
+                                        }
+
+                                        if !ai.parameters.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new("Parameters")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(160, 204, 250)),
+                                            );
+                                            for (k, v) in &ai.parameters {
+                                                exif_row(ui, k, v);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                            });
                     });
             });
     }

@@ -45,7 +45,7 @@ struct GpuImageTexture {
     key: TextureKey,
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
 
@@ -57,6 +57,8 @@ pub enum FrameStatus {
     Skipped,
 }
 
+const MAX_DRAW_SLOTS: usize = 8;
+
 /// Single image slot for GPU rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageSlot {
@@ -64,8 +66,21 @@ pub struct ImageSlot {
     pub combined_matrix: TransformMatrix2D,
 }
 
-/// Layout of active image(s) to draw on the Metal canvas (single page or two-page spread).
+/// Explicitly positioned image quad for Webtoon continuous vertical strip rendering.
 #[derive(Debug, Clone, Copy)]
+pub struct QuadSlot {
+    pub key: TextureKey,
+    pub combined_matrix: TransformMatrix2D,
+    /// Center X offset from viewport center in physical pixels.
+    pub offset_x: f32,
+    /// Center Y offset from viewport center in physical pixels.
+    pub offset_y: f32,
+    /// Scale in physical pixels per displayed image texel.
+    pub zoom: f32,
+}
+
+/// Layout of active image(s) to draw on the Metal canvas (single, two-page spread, or webtoon strip).
+#[derive(Debug, Clone)]
 pub enum ImageDrawLayout {
     Single(ImageSlot),
     Double {
@@ -74,6 +89,8 @@ pub enum ImageDrawLayout {
         /// Gap between left and right pages in virtual pixels (0.0 for seamless spreads).
         gap_px: f32,
     },
+    /// Up to `MAX_DRAW_SLOTS` simultaneously visible images in vertical continuous scroll mode.
+    Strip(Vec<QuadSlot>),
 }
 
 /// Hardware-accelerated wgpu (Metal) image + egui overlay renderer.
@@ -83,11 +100,11 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     image_pipeline: wgpu::RenderPipeline,
-    uniform_buffers: [wgpu::Buffer; 2],
-    uniform_bind_groups: [wgpu::BindGroup; 2],
+    uniform_buffers: Vec<wgpu::Buffer>,
+    uniform_bind_groups: Vec<wgpu::BindGroup>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
-    /// VRAM LRU cache (up to 8 textures) for sub-millisecond single & two-page switching.
+    /// VRAM LRU cache (up to 12 textures) for sub-millisecond single, two-page, and webtoon scrolling.
     textures: VecDeque<GpuImageTexture>,
     max_vram_textures: usize,
     egui_renderer: egui_wgpu::Renderer,
@@ -133,7 +150,7 @@ impl GpuRenderer {
         let max_texture_dim = limits.max_texture_dimension_2d;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("honeyview-device"),
+            label: Some("kkulpix-device"),
             required_features: wgpu::Features::empty(),
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
@@ -178,7 +195,7 @@ impl GpuRenderer {
         surface.configure(&device, &surface_config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("honeyview-image-shader"),
+            label: Some("kkulpix-image-shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/image.wgsl").into()),
         });
 
@@ -271,33 +288,25 @@ impl GpuRenderer {
             flags: 0,
         };
 
-        let uniform_buffer_0 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("image-uniforms-0"),
-            contents: bytemuck::bytes_of(&default_uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let uniform_buffer_1 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("image-uniforms-1"),
-            contents: bytemuck::bytes_of(&default_uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let uniform_bind_group_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform-bind-group-0"),
-            layout: &uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer_0.as_entire_binding(),
-            }],
-        });
-        let uniform_bind_group_1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform-bind-group-1"),
-            layout: &uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer_1.as_entire_binding(),
-            }],
-        });
+        let mut uniform_buffers = Vec::with_capacity(MAX_DRAW_SLOTS);
+        let mut uniform_bind_groups = Vec::with_capacity(MAX_DRAW_SLOTS);
+        for i in 0..MAX_DRAW_SLOTS {
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("image-uniforms-{i}")),
+                contents: bytemuck::bytes_of(&default_uniforms),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("uniform-bind-group-{i}")),
+                layout: &uniform_bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            });
+            uniform_buffers.push(buf);
+            uniform_bind_groups.push(bg);
+        }
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("image-linear-sampler"),
@@ -327,12 +336,12 @@ impl GpuRenderer {
             queue,
             surface_config,
             image_pipeline,
-            uniform_buffers: [uniform_buffer_0, uniform_buffer_1],
-            uniform_bind_groups: [uniform_bind_group_0, uniform_bind_group_1],
+            uniform_buffers,
+            uniform_bind_groups,
             texture_bind_group_layout,
             linear_sampler,
             textures: VecDeque::new(),
-            max_vram_textures: 8,
+            max_vram_textures: 12,
             egui_renderer,
             max_texture_dim,
         })
@@ -433,7 +442,7 @@ impl GpuRenderer {
             key,
             width: image.width,
             height: image.height,
-            _texture: texture,
+            texture,
             bind_group,
         });
 
@@ -442,6 +451,39 @@ impl GpuRenderer {
         }
 
         Ok(())
+    }
+
+    /// Updates pixels in an already-resident Metal texture without reallocating (for smooth animation frames).
+    pub fn update_texture_pixels(&mut self, key: TextureKey, rgba: &[u8]) {
+        let Some(tex) = self.textures.iter().find(|t| t.key == key) else {
+            return;
+        };
+        let expected = (tex.width as usize)
+            .saturating_mul(tex.height as usize)
+            .saturating_mul(4);
+        if rgba.len() != expected {
+            return;
+        }
+        let extent = wgpu::Extent3d {
+            width: tex.width,
+            height: tex.height,
+            depth_or_array_layers: 1,
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * tex.width),
+                rows_per_image: Some(tex.height),
+            },
+            extent,
+        );
     }
 
     /// Renders the active image(s) (if any) followed by the egui overlay in a single Metal pass.
@@ -490,7 +532,7 @@ impl GpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("honeyview-frame-encoder"),
+                label: Some("kkulpix-frame-encoder"),
             });
 
         let encode_srgb_flag = if !self.surface_config.format.is_srgb() {
@@ -502,8 +544,8 @@ impl GpuRenderer {
         let vw = self.surface_config.width;
         let vh = self.surface_config.height;
 
-        // Prepare 0, 1, or 2 draw calls: `(uniform_slot, texture_index)`
-        let mut draw_calls: [(usize, usize); 2] = [(0, 0); 2];
+        // Prepare up to MAX_DRAW_SLOTS draw calls: `(uniform_slot, texture_index)`
+        let mut draw_calls: [(usize, usize); MAX_DRAW_SLOTS] = [(0, 0); MAX_DRAW_SLOTS];
         let mut draw_count = 0usize;
 
         if let Some(draw_layout) = layout {
@@ -622,6 +664,39 @@ impl GpuRenderer {
                         draw_count = 2;
                     }
                 }
+                ImageDrawLayout::Strip(quads) => {
+                    for quad in quads.iter().take(MAX_DRAW_SLOTS) {
+                        let Some(tex_idx) = self.textures.iter().position(|t| t.key == quad.key)
+                        else {
+                            continue;
+                        };
+                        let tex = &self.textures[tex_idx];
+                        let (disp_w, disp_h) = if quad.combined_matrix.swaps_axes() {
+                            (tex.height, tex.width)
+                        } else {
+                            (tex.width, tex.height)
+                        };
+                        let uniforms = ImageUniforms {
+                            viewport_size: [vw as f32, vh as f32],
+                            display_size: [disp_w as f32, disp_h as f32],
+                            raw_size: [tex.width as f32, tex.height as f32],
+                            pan: [quad.offset_x, quad.offset_y],
+                            uv_matrix: quad.combined_matrix.as_f32_array(),
+                            bg_color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
+                            zoom: quad.zoom,
+                            gamma: view_state.transform.gamma,
+                            filter_mode: view_state.filter_mode as u32,
+                            flags,
+                        };
+                        self.queue.write_buffer(
+                            &self.uniform_buffers[draw_count],
+                            0,
+                            bytemuck::bytes_of(&uniforms),
+                        );
+                        draw_calls[draw_count] = (draw_count, tex_idx);
+                        draw_count += 1;
+                    }
+                }
             }
         }
 
@@ -643,7 +718,7 @@ impl GpuRenderer {
         // Render pass: clear background -> draw 1 or 2 image quads -> draw egui overlay
         {
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("honeyview-main-pass"),
+                label: Some("kkulpix-main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &surface_view,
                     resolve_target: None,

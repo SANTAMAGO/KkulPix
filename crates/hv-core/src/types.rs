@@ -142,24 +142,81 @@ impl ExifSummary {
     }
 }
 
+/// Parsed AI image generation metadata (Stable Diffusion A1111/Forge, ComfyUI, NovelAI).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiGenerationInfo {
+    pub generator: String,
+    pub positive_prompt: Option<String>,
+    pub negative_prompt: Option<String>,
+    pub parameters: Vec<(String, String)>,
+    pub raw_text: String,
+}
+
+/// Additional animation frame (frame 0 is stored in `DecodedImage::rgba`).
+#[derive(Debug, Clone)]
+pub struct AnimationFrame {
+    pub rgba: Vec<u8>,
+    pub delay_ms: u32,
+}
+
 /// Fully decoded RGBA8 image ready for GPU texture upload.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Tightly packed RGBA8 pixel data (`width * height * 4` bytes).
+    /// Tightly packed RGBA8 pixel data for frame 0 (`width * height * 4` bytes).
     pub rgba: Vec<u8>,
     pub orientation: ExifOrientation,
     pub format_name: &'static str,
     pub file_size: u64,
     pub decode_ms: f32,
     pub exif: ExifSummary,
+    pub ai_info: Option<AiGenerationInfo>,
+    /// Embedded ICC/ColorSync color profile description (if present in source image).
+    pub color_profile_name: Option<String>,
+    /// Delay in milliseconds for frame 0 (nonzero only for animated images).
+    pub frame0_delay_ms: u32,
+    /// Frames 1..N for animated GIF, WebP, APNG, and Animated AVIF.
+    pub extra_frames: Vec<AnimationFrame>,
 }
 
 impl DecodedImage {
-    /// Approximate memory footprint in bytes.
+    /// Approximate memory footprint in bytes (including all animation frames).
     pub fn byte_size(&self) -> usize {
-        self.rgba.len() + std::mem::size_of::<Self>()
+        let extra_bytes: usize = self.extra_frames.iter().map(|f| f.rgba.len()).sum();
+        self.rgba.len() + extra_bytes + std::mem::size_of::<Self>()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        1 + self.extra_frames.len()
+    }
+
+    pub fn is_animated(&self) -> bool {
+        !self.extra_frames.is_empty()
+    }
+
+    pub fn frame_rgba(&self, frame_idx: usize) -> &[u8] {
+        if frame_idx == 0 {
+            &self.rgba
+        } else {
+            self.extra_frames
+                .get(frame_idx - 1)
+                .map(|f| f.rgba.as_slice())
+                .unwrap_or(&self.rgba)
+        }
+    }
+
+    pub fn frame_delay_ms(&self, frame_idx: usize) -> u32 {
+        let raw = if frame_idx == 0 {
+            self.frame0_delay_ms
+        } else {
+            self.extra_frames
+                .get(frame_idx - 1)
+                .map(|f| f.delay_ms)
+                .unwrap_or(100)
+        };
+        // Standard browser/Honeyview floor: 0ms or <16ms defaults to ~100ms (or 16ms min)
+        if raw == 0 { 100 } else { raw.max(16) }
     }
 
     /// Effective displayed dimensions after applying EXIF orientation and user transform.

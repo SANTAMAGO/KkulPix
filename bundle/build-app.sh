@@ -2,12 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="HoneyView.app"
+APP_NAME="KkulPix.app"
 BUILD_DIR="$ROOT_DIR/target/release"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 
-echo "==> Building HoneyView (release)..."
+echo "==> Building KkulPix (release)..."
 cargo build --release --offline --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "==> Packaging $APP_DIR..."
@@ -15,8 +15,8 @@ mkdir -p "$DIST_DIR"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$BUILD_DIR/honeyview" "$APP_DIR/Contents/MacOS/honeyview"
-chmod +x "$APP_DIR/Contents/MacOS/honeyview"
+cp "$BUILD_DIR/kkulpix" "$APP_DIR/Contents/MacOS/kkulpix"
+chmod +x "$APP_DIR/Contents/MacOS/kkulpix"
 cp "$ROOT_DIR/bundle/Info.plist" "$APP_DIR/Contents/Info.plist"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 

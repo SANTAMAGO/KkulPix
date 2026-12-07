@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>HoneyView</string>
+    <string>KkulPix</string>
     <key>CFBundleExecutable</key>
-    <string>honeyview</string>
+    <string>kkulpix</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>io.honeyview.macos</string>
+    <string>io.kkulpix.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>HoneyView</string>
+    <string>KkulPix</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -49,6 +49,12 @@
                 <string>public.tiff</string>
                 <string>com.truevision.tga-image</string>
                 <string>com.microsoft.ico</string>
+                <string>public.heic</string>
+                <string>public.heif</string>
+                <string>public.avif</string>
+                <string>public.svg-image</string>
+                <string>com.adobe.photoshop-image</string>
+                <string>public.camera-raw-image</string>
             </array>
             <key>CFBundleTypeExtensions</key>
             <array>
@@ -68,6 +74,27 @@
                 <string>ppm</string>
                 <string>pgm</string>
                 <string>pbm</string>
+                <string>heic</string>
+                <string>heif</string>
+                <string>hif</string>
+                <string>avif</string>
+                <string>avis</string>
+                <string>jxl</string>
+                <string>exr</string>
+                <string>hdr</string>
+                <string>svg</string>
+                <string>svgz</string>
+                <string>psd</string>
+                <string>clip</string>
+                <string>dng</string>
+                <string>cr2</string>
+                <string>cr3</string>
+                <string>nef</string>
+                <string>arw</string>
+                <string>orf</string>
+                <string>rw2</string>
+                <string>raf</string>
+                <string>pef</string>
                 <string>zip</string>
                 <string>cbz</string>
                 <string>rar</string>

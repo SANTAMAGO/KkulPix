@@ -19,7 +19,7 @@ pub enum BrowserViewMode {
     List,
 }
 
-/// Actions emitted by the File Manager UI to `HoneyviewApp`.
+/// Actions emitted by the File Manager UI to `KkulPixApp`.
 #[derive(Debug, Clone)]
 pub enum BrowserAction {
     OpenImage(PathBuf),
@@ -196,13 +196,22 @@ impl FileBrowserState {
             if gen_atomic.load(Ordering::Acquire) != expected_gen {
                 return;
             }
+            let ext_hint = if is_archive {
+                None
+            } else {
+                path_buf
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string())
+            };
             let raw_bytes = if is_archive {
                 read_zip_first_image_bytes(&path_buf)
             } else {
                 std::fs::read(&path_buf).ok()
             };
-            let result = raw_bytes
-                .and_then(|bytes| hv_decoder::decode_thumbnail(&bytes, 240).ok());
+            let result = raw_bytes.and_then(|bytes| {
+                hv_decoder::decode_thumbnail_with_ext(&bytes, ext_hint.as_deref(), 240).ok()
+            });
 
             if gen_atomic.load(Ordering::Acquire) != expected_gen {
                 return;
@@ -324,7 +333,7 @@ impl FileBrowserState {
         }
     }
 
-    /// Renders the full-window Honeyview File Manager UI.
+    /// Renders the full-window KkulPix File Manager UI.
     pub fn show(&mut self, root_ui: &mut egui::Ui, has_active_image: bool) -> Option<BrowserAction> {
         let mut action: Option<BrowserAction> = None;
 

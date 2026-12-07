@@ -34,6 +34,12 @@ pub enum AppAction {
     ToggleInvertColors,
     CycleFilterMode,
     ToggleAutoRotateExif,
+    ToggleColorManagement,
+
+    // Animation playback (Animated AVIF, GIF, WebP, APNG)
+    ToggleAnimPlayPause,
+    AnimNextFrame,
+    AnimPrevFrame,
 
     // UI & Window
     ToggleUiHidden,

@@ -9,7 +9,8 @@ use hv_core::{
     AppAction, AppConfig, BookmarkEntry, BookmarkStore, ContainerKind, DecodedImage, FitMode,
     PageLayoutMode, ViewState, WheelBehavior,
 };
-use hv_renderer::{FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, TextureKey};
+use hv_platform_macos::MonitorColorProfile;
+use hv_renderer::{FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot, TextureKey};
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
     find_adjacent_container, is_supported_archive,
@@ -182,7 +183,7 @@ fn configure_studio_theme(ctx: &egui::Context) {
     }
 }
 
-pub struct HoneyviewApp {
+pub struct KkulPixApp {
     config: AppConfig,
     bookmarks: BookmarkStore,
     initial_path: Option<PathBuf>,
@@ -210,6 +211,12 @@ pub struct HoneyviewApp {
     last_drag_pos: Option<(f32, f32)>,
     last_left_click: Option<Instant>,
     wheel_accum: f32,
+    webtoon_scroll_y: f32,
+    webtoon_width_ratio: f32,
+    anim_frame_index: usize,
+    anim_playing: bool,
+    anim_next_frame_at: Option<Instant>,
+    monitor_profile: Option<MonitorColorProfile>,
     toast: Option<ToastMessage>,
 }
 
@@ -225,7 +232,7 @@ fn default_browser_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
 }
 
-impl HoneyviewApp {
+impl KkulPixApp {
     pub fn new(
         config: AppConfig,
         initial_path: Option<PathBuf>,
@@ -252,6 +259,7 @@ impl HoneyviewApp {
             fit_mode: config.default_fit_mode,
             filter_mode: config.default_filter_mode,
             auto_rotate_exif: config.auto_rotate_exif,
+            use_monitor_icc: config.use_monitor_icc,
             ..ViewState::default()
         };
 
@@ -298,7 +306,62 @@ impl HoneyviewApp {
             last_drag_pos: None,
             last_left_click: None,
             wheel_accum: 0.0,
+            webtoon_scroll_y: 0.0,
+            webtoon_width_ratio: 0.78,
+            anim_frame_index: 0,
+            anim_playing: true,
+            anim_next_frame_at: None,
+            monitor_profile: None,
             toast: None,
+        }
+    }
+
+    /// Reads the active macOS monitor's ICC color profile and updates the decoder cache.
+    /// If the display profile changed while viewing an image, reloads with the new profile.
+    fn sync_monitor_color_profile(&mut self, reload_if_changed: bool) {
+        let detected = self
+            .window
+            .as_ref()
+            .and_then(|w| hv_platform_macos::current_monitor_color_profile(w.as_ref()));
+
+        if let Some(ref prof) = detected {
+            let changed_name = self
+                .monitor_profile
+                .as_ref()
+                .map(|p| p.name.as_str() != prof.name.as_str())
+                .unwrap_or(true);
+            if changed_name {
+                tracing::info!(
+                    "Detected display ICC profile: {} ({} bytes)",
+                    prof.name,
+                    prof.icc_bytes.len()
+                );
+            }
+            self.monitor_profile = Some(prof.clone());
+        }
+
+        let target_icc = if self.view_state.use_monitor_icc {
+            self.monitor_profile
+                .as_ref()
+                .map(|p| Arc::new(p.icc_bytes.clone()))
+        } else {
+            None
+        };
+
+        let icc_changed = self.cache.set_monitor_icc(target_icc);
+        if icc_changed && reload_if_changed && self.container.is_some() {
+            self.cache.reset_generation();
+            if let Some(ref mut r) = self.renderer {
+                r.clear_vram_textures();
+            }
+            self.active_decoded = None;
+            self.secondary_decoded = None;
+            self.load_current_image(false);
+            if let Some(ref prof) = self.monitor_profile
+                && self.view_state.use_monitor_icc
+            {
+                self.show_toast(format!("Display ICC: {}", prof.name));
+            }
         }
     }
 
@@ -395,6 +458,7 @@ impl HoneyviewApp {
         self.config.default_layout_mode = self.view_state.layout_mode;
         self.config.last_double_direction = self.view_state.last_double_direction;
         self.config.cover_single = self.view_state.cover_single;
+        self.config.use_monitor_icc = self.view_state.use_monitor_icc;
         if let Err(err) = self.config.save() {
             tracing::warn!("Failed to save view preferences: {err}");
         }
@@ -405,6 +469,7 @@ impl HoneyviewApp {
         self.config.default_layout_mode = self.view_state.layout_mode;
         self.config.last_double_direction = self.view_state.last_double_direction;
         self.config.cover_single = self.view_state.cover_single;
+        self.config.use_monitor_icc = self.view_state.use_monitor_icc;
         self.persist_window_size();
     }
 
@@ -706,6 +771,7 @@ impl HoneyviewApp {
         self.active_decoded = None;
         self.secondary_decoded = None;
         self.active_error = None;
+        self.webtoon_scroll_y = 0.0;
         self.load_current_image(true);
         if notify {
             self.show_toast(format!("{kind_label}: {name} ({count} images)"));
@@ -845,12 +911,62 @@ impl HoneyviewApp {
         }
         self.active_error = None;
         self.active_decoded = Some(decoded);
+        self.reset_animation_for_active();
 
         // Try pairing N+1 immediately if already decoded, then compute unified spread fit/pan
         self.sync_secondary_page(false);
         self.recompute_view_bounds(reset_view);
         self.update_window_title();
         self.preupload_neighbors_to_vram();
+    }
+
+    fn reset_animation_for_active(&mut self) {
+        self.anim_frame_index = 0;
+        self.anim_playing = true;
+        if let Some(ref dec) = self.active_decoded
+            && dec.is_animated()
+        {
+            let key = TextureKey {
+                generation: self.cache.generation(),
+                index: self.current_index,
+            };
+            if let Some(ref mut r) = self.renderer {
+                r.update_texture_pixels(key, dec.frame_rgba(0));
+            }
+            let delay = Duration::from_millis(dec.frame_delay_ms(0) as u64);
+            self.anim_next_frame_at = Some(Instant::now() + delay);
+        } else {
+            self.anim_next_frame_at = None;
+        }
+    }
+
+    fn step_animation_frame(&mut self, delta: isize, pause: bool) {
+        let Some(ref dec) = self.active_decoded else {
+            return;
+        };
+        if !dec.is_animated() {
+            return;
+        }
+        let count = dec.frame_count() as isize;
+        let next = (self.anim_frame_index as isize + delta).rem_euclid(count) as usize;
+        self.anim_frame_index = next;
+
+        let key = TextureKey {
+            generation: self.cache.generation(),
+            index: self.current_index,
+        };
+        if let Some(ref mut r) = self.renderer {
+            r.update_texture_pixels(key, dec.frame_rgba(next));
+        }
+
+        if pause {
+            self.anim_playing = false;
+            self.anim_next_frame_at = None;
+        } else if self.anim_playing {
+            let delay = Duration::from_millis(dec.frame_delay_ms(next) as u64);
+            self.anim_next_frame_at = Some(Instant::now() + delay);
+        }
+        self.request_redraw();
     }
 
     /// Uploads already-decoded neighbors (N+1, N+2, N+3, N-1) to Metal VRAM so next page flip is <1ms.
@@ -935,15 +1051,15 @@ impl HoneyviewApp {
                 .and_then(|n| n.to_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| self.browser.current_dir.display().to_string());
-            window.set_title(&format!("{folder_name} — HoneyView"));
+            window.set_title(&format!("{folder_name} — KkulPix"));
             return;
         }
         let Some(ref folder) = self.container else {
-            window.set_title("HoneyView");
+            window.set_title("KkulPix");
             return;
         };
         let Some(entry) = folder.entries().get(self.current_index) else {
-            window.set_title("HoneyView");
+            window.set_title("KkulPix");
             return;
         };
 
@@ -963,7 +1079,7 @@ impl HoneyviewApp {
                     _ => format!("{} | {}", entry.name, sec.name),
                 };
                 format!(
-                    "[{}-{}/{}] {} ({}, {:.0}%) — HoneyView",
+                    "[{}-{}/{}] {} ({}, {:.0}%) — KkulPix",
                     self.current_index + 1,
                     self.current_index + 2,
                     folder.len(),
@@ -973,7 +1089,7 @@ impl HoneyviewApp {
                 )
             } else {
                 format!(
-                    "[{}/{}] {} ({}×{}, {:.0}%) — HoneyView",
+                    "[{}/{}] {} ({}×{}, {:.0}%) — KkulPix",
                     self.current_index + 1,
                     folder.len(),
                     entry.name,
@@ -984,7 +1100,7 @@ impl HoneyviewApp {
             }
         } else {
             format!(
-                "[{}/{}] {} — HoneyView",
+                "[{}/{}] {} — KkulPix",
                 self.current_index + 1,
                 folder.len(),
                 entry.name
@@ -1032,13 +1148,210 @@ impl HoneyviewApp {
         self.navigate_to(prev_2);
     }
 
+    fn webtoon_column_width(&self) -> f32 {
+        let (vw, _) = self.viewport_physical();
+        let vw = vw.max(1) as f32;
+        (vw * self.webtoon_width_ratio).clamp(240.0, vw * 2.0)
+    }
+
+    fn webtoon_page_metrics(&self, decoded: &DecodedImage) -> (f32, f32) {
+        let combined = self
+            .view_state
+            .transform
+            .combined_matrix(decoded.orientation, self.view_state.auto_rotate_exif);
+        let (dw, dh) = decoded.oriented_dimensions(combined);
+        let col_w = self.webtoon_column_width();
+        let zoom = col_w / (dw.max(1) as f32);
+        let rendered_h = (dh.max(1) as f32) * zoom;
+        (zoom, rendered_h)
+    }
+
+    /// Scrolls the continuous vertical webtoon strip by `delta_y` physical pixels (>0 scrolls down).
+    /// Automatically advances/rewinds `current_index` so only pages near the viewport stay in VRAM.
+    fn scroll_webtoon(&mut self, delta_y: f32) {
+        let Some(ref container) = self.container else {
+            return;
+        };
+        let total = container.len();
+        if total == 0 {
+            return;
+        }
+        let (_, vh) = self.viewport_physical();
+        let vh = vh.max(1) as f32;
+
+        self.webtoon_scroll_y += delta_y;
+        let start_idx = self.current_index;
+
+        // Scroll forward across page boundaries
+        while self.current_index + 1 < total {
+            let cur_img = match self.cache.get(self.current_index) {
+                CacheLookup::Hit(img) => img,
+                _ => break,
+            };
+            let (_, cur_h) = self.webtoon_page_metrics(&cur_img);
+            if self.webtoon_scroll_y >= cur_h {
+                self.webtoon_scroll_y -= cur_h;
+                self.current_index += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Scroll backward across page boundaries
+        while self.webtoon_scroll_y < 0.0 && self.current_index > 0 {
+            let prev_idx = self.current_index - 1;
+            match self.cache.get(prev_idx) {
+                CacheLookup::Hit(prev_img) => {
+                    let (_, prev_h) = self.webtoon_page_metrics(&prev_img);
+                    self.current_index = prev_idx;
+                    self.webtoon_scroll_y += prev_h;
+                }
+                _ => {
+                    self.webtoon_scroll_y = 0.0;
+                    break;
+                }
+            }
+        }
+
+        // Clamp top of first page
+        if self.current_index == 0 && self.webtoon_scroll_y < 0.0 {
+            self.webtoon_scroll_y = 0.0;
+        }
+
+        // Clamp bottom of last page
+        if self.current_index + 1 == total
+            && let CacheLookup::Hit(last_img) = self.cache.get(self.current_index)
+        {
+            let (_, last_h) = self.webtoon_page_metrics(&last_img);
+            let max_scroll = (last_h - vh).max(0.0);
+            if self.webtoon_scroll_y > max_scroll {
+                self.webtoon_scroll_y = max_scroll;
+            }
+        }
+
+        if self.current_index != start_idx {
+            let container_dyn = Arc::clone(container);
+            match self
+                .cache
+                .request_and_prefetch(&container_dyn, self.current_index)
+            {
+                CacheLookup::Hit(img) => {
+                    self.active_decoded = Some(img);
+                    self.active_error = None;
+                }
+                CacheLookup::Error(err) => {
+                    self.active_error = Some(err);
+                }
+                CacheLookup::Loading => {}
+            }
+            self.preupload_neighbors_to_vram();
+            self.update_window_title();
+        }
+
+        self.request_redraw();
+    }
+
+    /// Builds the visible vertical stack of up to 8 virtualized Metal quads for Webtoon mode.
+    fn build_webtoon_strip(&mut self) -> Option<ImageDrawLayout> {
+        let container = self.container.as_ref()?.clone();
+        let total = container.len();
+        if total == 0 {
+            return None;
+        }
+        let (_, vh) = self.viewport_physical();
+        let vh_f = vh.max(1) as f32;
+        let half_vh = vh_f * 0.5;
+        let generation = self.cache.generation();
+
+        let mut quads: Vec<QuadSlot> = Vec::with_capacity(8);
+
+        // Walk upward from current_index - 1 while visible above anchor top
+        let mut up_bottom = -self.webtoon_scroll_y;
+        let mut up_idx = self.current_index;
+        while up_bottom > 0.0 && up_idx > 0 && quads.len() < 8 {
+            up_idx -= 1;
+            let CacheLookup::Hit(img) = self.cache.get(up_idx) else {
+                break;
+            };
+            let key = TextureKey {
+                generation,
+                index: up_idx,
+            };
+            if let Some(ref mut r) = self.renderer
+                && r.ensure_texture(key, &img).is_err()
+            {
+                break;
+            }
+            let (zoom, rendered_h) = self.webtoon_page_metrics(&img);
+            let top_y = up_bottom - rendered_h;
+            let combined = self
+                .view_state
+                .transform
+                .combined_matrix(img.orientation, self.view_state.auto_rotate_exif);
+            quads.push(QuadSlot {
+                key,
+                combined_matrix: combined,
+                offset_x: 0.0,
+                offset_y: (top_y + rendered_h * 0.5) - half_vh,
+                zoom,
+            });
+            up_bottom = top_y;
+        }
+
+        // Walk downward from current_index while visible within viewport
+        let mut cur_top = -self.webtoon_scroll_y;
+        let mut down_idx = self.current_index;
+        while cur_top < vh_f && down_idx < total && quads.len() < 8 {
+            let CacheLookup::Hit(img) = self.cache.get(down_idx) else {
+                break;
+            };
+            let key = TextureKey {
+                generation,
+                index: down_idx,
+            };
+            if let Some(ref mut r) = self.renderer
+                && r.ensure_texture(key, &img).is_err()
+            {
+                break;
+            }
+            let (zoom, rendered_h) = self.webtoon_page_metrics(&img);
+            let bottom_y = cur_top + rendered_h;
+            if bottom_y > 0.0 {
+                let combined = self
+                    .view_state
+                    .transform
+                    .combined_matrix(img.orientation, self.view_state.auto_rotate_exif);
+                quads.push(QuadSlot {
+                    key,
+                    combined_matrix: combined,
+                    offset_x: 0.0,
+                    offset_y: (cur_top + rendered_h * 0.5) - half_vh,
+                    zoom,
+                });
+            }
+            cur_top = bottom_y;
+            down_idx += 1;
+        }
+
+        if quads.is_empty() {
+            None
+        } else {
+            Some(ImageDrawLayout::Strip(quads))
+        }
+    }
+
     fn set_layout_mode(&mut self, mode: PageLayoutMode) {
         if mode.is_double() {
             self.view_state.last_double_direction = mode;
         }
         self.view_state.layout_mode = mode;
         self.persist_view_preferences();
-        if self.active_decoded.is_some() {
+        if mode.is_webtoon() {
+            self.secondary_decoded = None;
+            self.webtoon_scroll_y = 0.0;
+            self.preupload_neighbors_to_vram();
+            self.update_window_title();
+        } else if self.active_decoded.is_some() {
             self.sync_secondary_page(false);
             let (dw, dh) = self.active_display_dims();
             let (vw, vh) = self.viewport_physical();
@@ -1054,6 +1367,7 @@ impl HoneyviewApp {
             PageLayoutMode::Single => "Single Page View (1P)",
             PageLayoutMode::DoubleLeftToRight => "Two-Page View: Left → Right (7)",
             PageLayoutMode::DoubleRightToLeft => "Two-Page View: Right → Left / Manga (6)",
+            PageLayoutMode::Webtoon => "Webtoon Continuous Scroll Mode (3)",
         };
         self.show_toast(msg);
     }
@@ -1070,6 +1384,7 @@ impl HoneyviewApp {
             return;
         }
         self.current_index = clamped;
+        self.webtoon_scroll_y = 0.0;
         self.load_current_image(true);
     }
 
@@ -1115,8 +1430,20 @@ impl HoneyviewApp {
         let (vw, vh) = self.viewport_physical();
 
         match action {
-            AppAction::NextImage => self.navigate_next(),
-            AppAction::PrevImage => self.navigate_prev(),
+            AppAction::NextImage => {
+                if self.view_state.layout_mode.is_webtoon() {
+                    self.scroll_webtoon(vh as f32 * 0.8);
+                } else {
+                    self.navigate_next();
+                }
+            }
+            AppAction::PrevImage => {
+                if self.view_state.layout_mode.is_webtoon() {
+                    self.scroll_webtoon(-(vh as f32 * 0.8));
+                } else {
+                    self.navigate_prev();
+                }
+            }
             AppAction::ShiftPageForward => self.navigate_delta(1),
             AppAction::ShiftPageBackward => self.navigate_delta(-1),
             AppAction::JumpForward(n) => self.navigate_delta(n as isize),
@@ -1169,22 +1496,39 @@ impl HoneyviewApp {
                 self.show_toast(msg);
             }
             AppAction::ZoomIn => {
-                let (cx, cy) = self
-                    .cursor_physical
-                    .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
-                self.view_state
-                    .zoom_at(self.config.zoom_step_factor, cx, cy, dw, dh, vw, vh);
-                self.update_window_title();
-                self.request_redraw();
+                if self.view_state.layout_mode.is_webtoon() {
+                    self.webtoon_width_ratio = (self.webtoon_width_ratio * 1.12).clamp(0.25, 1.8);
+                    self.request_redraw();
+                } else {
+                    let (cx, cy) = self
+                        .cursor_physical
+                        .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
+                    self.view_state
+                        .zoom_at(self.config.zoom_step_factor, cx, cy, dw, dh, vw, vh);
+                    self.update_window_title();
+                    self.request_redraw();
+                }
             }
             AppAction::ZoomOut => {
-                let (cx, cy) = self
-                    .cursor_physical
-                    .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
-                self.view_state
-                    .zoom_at(1.0 / self.config.zoom_step_factor, cx, cy, dw, dh, vw, vh);
-                self.update_window_title();
-                self.request_redraw();
+                if self.view_state.layout_mode.is_webtoon() {
+                    self.webtoon_width_ratio = (self.webtoon_width_ratio / 1.12).clamp(0.25, 1.8);
+                    self.request_redraw();
+                } else {
+                    let (cx, cy) = self
+                        .cursor_physical
+                        .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
+                    self.view_state.zoom_at(
+                        1.0 / self.config.zoom_step_factor,
+                        cx,
+                        cy,
+                        dw,
+                        dh,
+                        vw,
+                        vh,
+                    );
+                    self.update_window_title();
+                    self.request_redraw();
+                }
             }
             AppAction::ResetView => {
                 self.view_state.transform.reset();
@@ -1240,6 +1584,43 @@ impl HoneyviewApp {
                 };
                 self.show_toast(msg);
             }
+            AppAction::ToggleColorManagement => {
+                self.view_state.use_monitor_icc = !self.view_state.use_monitor_icc;
+                self.persist_view_preferences();
+                self.sync_monitor_color_profile(true);
+                let msg = if self.view_state.use_monitor_icc {
+                    match self.monitor_profile.as_ref() {
+                        Some(p) => format!("Color Management (ICC): ON ({})", p.name),
+                        None => "Color Management (ICC): ON".to_string(),
+                    }
+                } else {
+                    "Color Management (ICC): OFF (Raw)".to_string()
+                };
+                self.show_toast(msg);
+            }
+
+            AppAction::ToggleAnimPlayPause => {
+                if let Some(ref dec) = self.active_decoded
+                    && dec.is_animated()
+                {
+                    self.anim_playing = !self.anim_playing;
+                    if self.anim_playing {
+                        let delay =
+                            Duration::from_millis(dec.frame_delay_ms(self.anim_frame_index) as u64);
+                        self.anim_next_frame_at = Some(Instant::now() + delay);
+                        self.show_toast("Animation: Playing");
+                    } else {
+                        self.anim_next_frame_at = None;
+                        self.show_toast(format!(
+                            "Animation: Paused ({}/{})",
+                            self.anim_frame_index + 1,
+                            dec.frame_count()
+                        ));
+                    }
+                }
+            }
+            AppAction::AnimNextFrame => self.step_animation_frame(1, true),
+            AppAction::AnimPrevFrame => self.step_animation_frame(-1, true),
 
             AppAction::ToggleUiHidden => {
                 self.view_state.ui_hidden = !self.view_state.ui_hidden;
@@ -1481,11 +1862,14 @@ impl HoneyviewApp {
                     current_index: self.current_index,
                     total_images,
                     decoded: self.active_decoded.as_deref(),
+                    anim_frame_index: self.anim_frame_index,
+                    anim_playing: self.anim_playing,
                     load_error: self.active_error.as_deref(),
                     is_loading: self.container.is_some()
                         && self.active_decoded.is_none()
                         && self.active_error.is_none(),
                     view_state: &self.view_state,
+                    monitor_profile_name: self.monitor_profile.as_ref().map(|p| p.name.as_str()),
                     effective_zoom,
                     cursor_logical,
                     viewport_logical: (vw as f32 / scale_factor, vh as f32 / scale_factor),
@@ -1514,44 +1898,48 @@ impl HoneyviewApp {
         }
 
         let draw_layout = if self.mode == AppMode::Viewer {
-            self.active_decoded.as_ref().map(|dec| {
-                let generation = self.cache.generation();
-                let primary_slot = ImageSlot {
-                    key: TextureKey {
-                        generation,
-                        index: self.current_index,
-                    },
-                    combined_matrix: self
-                        .view_state
-                        .transform
-                        .combined_matrix(dec.orientation, self.view_state.auto_rotate_exif),
-                };
-
-                if let Some(ref sec) = self.secondary_decoded {
-                    let secondary_slot = ImageSlot {
+            if self.view_state.layout_mode.is_webtoon() {
+                self.build_webtoon_strip()
+            } else {
+                self.active_decoded.as_ref().map(|dec| {
+                    let generation = self.cache.generation();
+                    let primary_slot = ImageSlot {
                         key: TextureKey {
                             generation,
-                            index: self.current_index + 1,
+                            index: self.current_index,
                         },
                         combined_matrix: self
                             .view_state
                             .transform
-                            .combined_matrix(sec.orientation, self.view_state.auto_rotate_exif),
+                            .combined_matrix(dec.orientation, self.view_state.auto_rotate_exif),
                     };
 
-                    let (left, right) = match self.view_state.layout_mode {
-                        PageLayoutMode::DoubleRightToLeft => (secondary_slot, primary_slot),
-                        _ => (primary_slot, secondary_slot),
-                    };
-                    ImageDrawLayout::Double {
-                        left,
-                        right,
-                        gap_px: 0.0,
+                    if let Some(ref sec) = self.secondary_decoded {
+                        let secondary_slot = ImageSlot {
+                            key: TextureKey {
+                                generation,
+                                index: self.current_index + 1,
+                            },
+                            combined_matrix: self
+                                .view_state
+                                .transform
+                                .combined_matrix(sec.orientation, self.view_state.auto_rotate_exif),
+                        };
+
+                        let (left, right) = match self.view_state.layout_mode {
+                            PageLayoutMode::DoubleRightToLeft => (secondary_slot, primary_slot),
+                            _ => (primary_slot, secondary_slot),
+                        };
+                        ImageDrawLayout::Double {
+                            left,
+                            right,
+                            gap_px: 0.0,
+                        }
+                    } else {
+                        ImageDrawLayout::Single(primary_slot)
                     }
-                } else {
-                    ImageDrawLayout::Single(primary_slot)
-                }
-            })
+                })
+            }
         } else {
             None
         };
@@ -1626,14 +2014,14 @@ impl HoneyviewApp {
     }
 }
 
-impl ApplicationHandler<UserEvent> for HoneyviewApp {
+impl ApplicationHandler<UserEvent> for KkulPixApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
 
         let attrs = Window::default_attributes()
-            .with_title("HoneyView")
+            .with_title("KkulPix")
             .with_theme(Some(Theme::Dark))
             .with_inner_size(LogicalSize::new(
                 self.config.window_width,
@@ -1661,6 +2049,7 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
+        self.sync_monitor_color_profile(false);
 
         if let Some(path) = self.initial_path.take() {
             self.open_path(path);
@@ -1699,6 +2088,11 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
                 } else {
                     // Background neighbor finished decoding: pre-upload into Metal VRAM now!
                     self.preupload_neighbors_to_vram();
+                    if self.view_state.layout_mode.is_webtoon()
+                        && key.index.abs_diff(self.current_index) <= 4
+                    {
+                        self.request_redraw();
+                    }
                 }
             }
             UserEvent::ThumbnailReady {
@@ -1752,11 +2146,15 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
                 self.update_window_title();
                 self.request_redraw();
             }
+            WindowEvent::Moved(_) => {
+                self.sync_monitor_color_profile(true);
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let (Some(w), Some(r)) = (self.window.as_ref(), self.renderer.as_mut()) {
                     let sz = w.inner_size();
                     r.resize(sz.width, sz.height);
                 }
+                self.sync_monitor_color_profile(true);
                 self.request_redraw();
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -1792,9 +2190,13 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
                     if let Some((lx, ly)) = self.last_drag_pos {
                         let dx = pos.0 - lx;
                         let dy = pos.1 - ly;
-                        let (dw, dh) = self.active_display_dims();
-                        let (vw, vh) = self.viewport_physical();
-                        self.view_state.pan_by(dx, dy, dw, dh, vw, vh);
+                        if self.view_state.layout_mode.is_webtoon() {
+                            self.scroll_webtoon(-dy);
+                        } else {
+                            let (dw, dh) = self.active_display_dims();
+                            let (vw, vh) = self.viewport_physical();
+                            self.view_state.pan_by(dx, dy, dw, dh, vw, vh);
+                        }
                     }
                     self.last_drag_pos = Some(pos);
                 }
@@ -1858,7 +2260,7 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
                     return;
                 }
                 let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                    MouseScrollDelta::LineDelta(_, y) => y * 60.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                 };
                 if dy.abs() < 0.01 {
@@ -1867,18 +2269,33 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
 
                 let should_zoom = self.modifiers.super_key()
                     || self.modifiers.control_key()
-                    || self.config.wheel_behavior == WheelBehavior::Zoom;
+                    || (!self.view_state.layout_mode.is_webtoon()
+                        && self.config.wheel_behavior == WheelBehavior::Zoom);
 
                 if should_zoom {
-                    let (dw, dh) = self.active_display_dims();
-                    let (vw, vh) = self.viewport_physical();
-                    let (cx, cy) = self
-                        .cursor_physical
-                        .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
-                    let factor = (1.0 + dy * 0.004).clamp(0.5, 2.0);
-                    self.view_state.zoom_at(factor, cx, cy, dw, dh, vw, vh);
-                    self.update_window_title();
-                    self.request_redraw();
+                    if self.view_state.layout_mode.is_webtoon() {
+                        let factor = (1.0 + dy * 0.003).clamp(0.7, 1.4);
+                        self.webtoon_width_ratio =
+                            (self.webtoon_width_ratio * factor).clamp(0.25, 1.8);
+                        self.request_redraw();
+                    } else {
+                        let (dw, dh) = self.active_display_dims();
+                        let (vw, vh) = self.viewport_physical();
+                        let (cx, cy) = self
+                            .cursor_physical
+                            .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
+                        let factor = (1.0 + dy * 0.004).clamp(0.5, 2.0);
+                        self.view_state.zoom_at(factor, cx, cy, dw, dh, vw, vh);
+                        self.update_window_title();
+                        self.request_redraw();
+                    }
+                } else if self.view_state.layout_mode.is_webtoon() {
+                    let scale = self
+                        .window
+                        .as_ref()
+                        .map(|w| w.scale_factor() as f32)
+                        .unwrap_or(2.0);
+                    self.scroll_webtoon(-dy * scale * 0.85);
                 } else {
                     self.wheel_accum += dy;
                     let threshold = 36.0;
@@ -1892,18 +2309,28 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if self.mode == AppMode::Browser || egui_consumed {
+                if self.mode == AppMode::Browser
+                    || self.image_list.open
+                    || self.bookmarks_panel.open
+                    || egui_consumed
+                {
                     return;
                 }
-                let (dw, dh) = self.active_display_dims();
-                let (vw, vh) = self.viewport_physical();
-                let (cx, cy) = self
-                    .cursor_physical
-                    .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
                 let factor = (1.0 + delta as f32).clamp(0.5, 2.0);
-                self.view_state.zoom_at(factor, cx, cy, dw, dh, vw, vh);
-                self.update_window_title();
-                self.request_redraw();
+                if self.view_state.layout_mode.is_webtoon() {
+                    self.webtoon_width_ratio =
+                        (self.webtoon_width_ratio * factor).clamp(0.25, 1.8);
+                    self.request_redraw();
+                } else {
+                    let (dw, dh) = self.active_display_dims();
+                    let (vw, vh) = self.viewport_physical();
+                    let (cx, cy) = self
+                        .cursor_physical
+                        .unwrap_or((vw as f32 * 0.5, vh as f32 * 0.5));
+                    self.view_state.zoom_at(factor, cx, cy, dw, dh, vw, vh);
+                    self.update_window_title();
+                    self.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.redraw(event_loop);
@@ -1914,25 +2341,53 @@ impl ApplicationHandler<UserEvent> for HoneyviewApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+
+        // Advance active animation frame when due
+        if self.mode == AppMode::Viewer
+            && self.anim_playing
+            && let Some(next_at) = self.anim_next_frame_at
+            && now >= next_at
+        {
+            self.step_animation_frame(1, false);
+        }
+
+        // Clear expired toast
+        if let Some(ref toast) = self.toast
+            && now >= toast.expires_at
+        {
+            self.toast = None;
+            self.request_redraw();
+        }
+
         let is_loading = self.mode == AppMode::Viewer
             && self.container.is_some()
             && self.active_decoded.is_none()
             && self.active_error.is_none();
 
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(t),
+                None => t,
+            });
+        };
+
         if let Some(ref toast) = self.toast {
-            if now >= toast.expires_at {
-                self.toast = None;
-                self.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else if is_loading {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(toast.expires_at));
-            }
-        } else if is_loading {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(16)));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            consider(toast.expires_at);
+        }
+        if is_loading {
+            consider(now + Duration::from_millis(16));
+        }
+        if self.mode == AppMode::Viewer
+            && self.anim_playing
+            && let Some(next_at) = self.anim_next_frame_at
+        {
+            consider(next_at);
+        }
+
+        match earliest {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 

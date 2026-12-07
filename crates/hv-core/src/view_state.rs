@@ -1,7 +1,7 @@
 use crate::types::{ExifOrientation, TransformMatrix2D};
 use serde::{Deserialize, Serialize};
 
-/// Page layout mode matching Honeyview's single & smart two-page modes.
+/// Page layout mode matching Honeyview/BandiView single, smart two-page, and webtoon modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PageLayoutMode {
     /// Single page view.
@@ -11,11 +11,17 @@ pub enum PageLayoutMode {
     DoubleLeftToRight,
     /// Two pages side-by-side (manga): Right = N, Left = N+1 (`6`).
     DoubleRightToLeft,
+    /// Continuous vertical scroll strip for webtoons (`3`).
+    Webtoon,
 }
 
 impl PageLayoutMode {
     pub fn is_double(self) -> bool {
-        !matches!(self, Self::Single)
+        matches!(self, Self::DoubleLeftToRight | Self::DoubleRightToLeft)
+    }
+
+    pub fn is_webtoon(self) -> bool {
+        matches!(self, Self::Webtoon)
     }
 
     pub fn label(self) -> &'static str {
@@ -23,6 +29,7 @@ impl PageLayoutMode {
             Self::Single => "1P",
             Self::DoubleLeftToRight => "2P L→R",
             Self::DoubleRightToLeft => "2P R→L",
+            Self::Webtoon => "Webtoon",
         }
     }
 }
@@ -160,6 +167,8 @@ pub struct ViewState {
     pub lock_zoom: bool,
     /// Apply EXIF orientation automatically.
     pub auto_rotate_exif: bool,
+    /// Apply per-monitor ICC/ICM color profile management (`C`).
+    pub use_monitor_icc: bool,
     pub transform: ImageTransform,
     /// When true (`Enter`), hides all overlay bars even on mouse hover.
     pub ui_hidden: bool,
@@ -181,6 +190,7 @@ impl Default for ViewState {
             pan_y: 0.0,
             lock_zoom: false,
             auto_rotate_exif: true,
+            use_monitor_icc: true,
             transform: ImageTransform::default(),
             ui_hidden: false,
             show_exif_overlay: false,

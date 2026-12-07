@@ -4,7 +4,7 @@ use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Unique key identifying an image in a specific container generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +89,7 @@ pub struct ImageCacheManager {
     active_index: Arc<AtomicUsize>,
     prefetch_ahead: usize,
     prefetch_behind: usize,
+    monitor_icc: Arc<RwLock<Option<Arc<Vec<u8>>>>>,
     wake_cb: WakeCallback,
 }
 
@@ -117,8 +118,27 @@ impl ImageCacheManager {
             active_index: Arc::new(AtomicUsize::new(0)),
             prefetch_ahead,
             prefetch_behind,
+            monitor_icc: Arc::new(RwLock::new(None)),
             wake_cb,
         }
+    }
+
+    /// Updates the target monitor ICC profile used for decoding.
+    /// Returns `true` if the profile bytes changed (caller should reset cache & reload).
+    pub fn set_monitor_icc(&self, icc: Option<Arc<Vec<u8>>>) -> bool {
+        let Ok(mut guard) = self.monitor_icc.write() else {
+            return false;
+        };
+        let same = match (guard.as_deref(), icc.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.as_slice() == b.as_slice(),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        *guard = icc;
+        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -229,6 +249,11 @@ impl ImageCacheManager {
         let inner = Arc::clone(&self.inner);
         let gen_atomic = Arc::clone(&self.generation);
         let active_atomic = Arc::clone(&self.active_index);
+        let monitor_icc = self
+            .monitor_icc
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
         let wake = Arc::clone(&self.wake_cb);
         let max_window = self.prefetch_ahead.max(self.prefetch_behind) + 2;
 
@@ -245,6 +270,13 @@ impl ImageCacheManager {
                 return;
             }
 
+            let ext_hint = container
+                .entries()
+                .get(key.index)
+                .and_then(|e| std::path::Path::new(&e.name).extension())
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string());
+
             let decoded = container
                 .read_bytes(key.index)
                 .map_err(|e| e.to_string())
@@ -253,7 +285,14 @@ impl ImageCacheManager {
                     if gen_atomic.load(Ordering::Acquire) != key.generation {
                         return Err("cancelled".to_string());
                     }
-                    hv_decoder::decode_image(bytes.as_ref()).map_err(|e| e.to_string())
+                    hv_decoder::decode_image_with_options(
+                        bytes.as_ref(),
+                        hv_decoder::DecodeOptions {
+                            ext: ext_hint.as_deref(),
+                            monitor_icc: monitor_icc.as_deref().map(|v| v.as_slice()),
+                        },
+                    )
+                    .map_err(|e| e.to_string())
                 });
 
             if gen_atomic.load(Ordering::Acquire) != key.generation {

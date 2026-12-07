@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Honeyview-mac Contributors"]
+authors = ["KkulPix Contributors"]
 
 [workspace.dependencies]
 # Internal crates
@@ -48,8 +48,15 @@ image = { version = "0.25", default-features = false, features = [
     "pnm",
     "qoi",
     "dds",
+    "exr",
+    "hdr",
 ] }
 kamadak-exif = "0.6"
+resvg = "0.50"
+psd = "0.3"
+jxl-oxide = "0.12"
+flate2 = "1.1"
+moxcms = "0.8"
 
 # VFS, sorting, memory mapping & caching
 alphanumeric-sort = "1.5"
@@ -66,9 +73,13 @@ tar = "0.4"
 
 # macOS platform integration
 rfd = "0.15"
+raw-window-handle = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSFileManager", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSError", "NSFileManager", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", features = ["NSColorSpace", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3", features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry", "CGImage"] }
+objc2-image-io = { version = "0.3", features = ["CGImageProperties", "CGImageSource", "objc2-core-graphics"] }
 
 # Serialization, errors & logging
 serde = { version = "1.0", features = ["derive"] }

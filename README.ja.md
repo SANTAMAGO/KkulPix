@@ -1,135 +1,118 @@
-<div align="center">
+# KkulPix（クルピクス / 꿀픽스）
 
-# HoneyView for macOS
-
-**Apple Silicon macOS向けの超高速 Rust ネイティブ画像・コミック（アーカイブ）ビューア**
+> **Apple Silicon macOS向けに Rust + Metal (`wgpu`) で構築された超高速・広告なしのネイティブ画像・RAW・アニメーション・書庫ビューア**
 
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md)
 
-</div>
+---
+
+## 主な特徴
+
+- **Apple Silicon ネイティブ & 完全広告なし**
+  - Rust + `winit` + `wgpu` (Metal GPU) + `egui` + `objc2` による軽量ネイティブ設計。瞬時の起動、アイドル時 CPU 0.5% 未満、HiDPI/Retina 高精細表示を実現し、広告やトラッキングは一切ありません。
+- **幅広い画像フォーマットに対応（静止画・RAW・HDR・ベクター・アニメーション）**
+  - **標準フォーマット**: JPEG (`zune-jpeg` ARM64 NEON SIMD)、PNG、APNG、WebP、GIF、BMP、TIFF、TGA、ICO、PNM、QOI、DDS
+  - **次世代・Apple ネイティブ**: HEIC / HEIF / HIF、AVIF、Animated AVIF (`avis`)、JPEG XL (`jxl`, macOS 14+ ImageIO + 純Rust `jxl-oxide` フォールバック)
+  - **HDR & ベクター**: OpenEXR (`exr`) / Radiance HDR (`hdr`)（リアルタイム ACES トーンマッピング対応）、SVG / SVGZ (`resvg`)
+  - **イラスト・デザイン**: Photoshop (`psd`)、Clip Studio Paint (`clip` インメモリ SQLite プレビュー抽出)
+  - **カメラ RAW**: DNG、CR2、CR3、CRW、NEF、NRW、ARW、SRF、SR2、ORF、RW2、RAF、PEF、IIQ、3FR、RWL（macOS `ImageIO` 経由）
+  - **アニメーション再生**: Animated AVIF、GIF、WebP、APNG、HEICS の再生/一時停止 (`P`) およびコマ送り (`,` / `.`)
+- **書庫ファイルの直接閲覧（一時展開なし）**
+  - **ZIP / CBZ**、**RAR / CBR**、**7Z / CB7**、**TAR / CBT** をディスクへ展開せずメモリ上で高速閲覧。
+  - 書庫内で **`Enter`** を押すと検索可能な **画像一覧モーダル** が開き、任意のページへ即座にジャンプできます。
+- **スマート見開き（2ページ表示）& ウェブトゥーン連続スクロール**
+  - **見開き表示**: 左→右 (`7`) と 右→左/コミック (`6`) に対応。見開き横長画像の自動単頁表示、表紙の単独表示、`Shift + ← / →` による1ページずれ補正、表示モードの自動保存に対応。
+  - **ウェブトゥーンモード (`3`)**: 縦長コミックをシームレスに連続スクロール。
+- **モニター別カラープロファイル (ICC / ICM) 管理 (`C`)**
+  - ウィンドウが表示されている macOS モニターの ICC プロファイル (`NSScreen::colorSpace()`) を自動検出し、別モニターへ移動した際も自動で再キャリブレーションします。
+  - 埋め込み ICC プロファイルを `moxcms` および macOS CoreGraphics ColorSync で正確に変換し、`C` キーで ON/OFF を即座に切り替え可能。
+- **AI 生成プロンプトビューア (`Tab`)**
+  - **Stable Diffusion (A1111 / Forge)**、**ComfyUI**、**NovelAI** の生成プロンプト・ネガティブプロンプト・各種パラメータを自動解析して表示し、ワンクリックでコピーできます。
+- **EXIF メタデータ & Apple マップ GPS 連携**
+  - **`Tab`** キーでカメラ・レンズ・露出・ISO・ICC プロファイル・GPS 座標（クリックで Apple マップ起動）を確認できます。
+- **Metal GPU リアルタイム補間 & 変形**
+  - WGSL シェーダーによる **Nearest** / **Bilinear** / **Bicubic** / **Lanczos3** (`S`) リサンプリング、90°回転、左右/上下反転、色反転、EXIF 自動回転。
+- **内蔵ファイルマネージャー (`F`)・ブックマーク・状態自動保存**
+  - サムネイル一覧、自然順ソート、リネーム (`F2`)、ゴミ箱移動 (`Delete` / `Cmd+Backspace`)、Finder 表示 (`Shift+Cmd+R`)。
+  - 終了時の最終位置自動保存、手動ブックマーク (`B` / `F3`)、ウィンドウサイズ・見開き設定の自動復元。
 
 ---
 
-Windows で親しまれている高速画像ビューア **Honeyview** の操作感と主要機能を、macOS Apple Silicon 環境向けに **Rust + Metal GPU (`wgpu`) + `winit` + `egui` + `objc2`** でネイティブ実装した画像・書庫ビューアです。
-
-## 主な機能
-
-- **Apple Silicon 最適化の超高速デコード＆先読み**
-  - `zune-jpeg`（ARM64 NEON SIMD）高速パス＋マルチスレッド `N±4` 優先度バックグラウンド先読み＋RAM LRU キャッシュ＋Metal VRAM テクスチャ LRU キャッシュ（最大8枚）により、ほぼゼロ遅延でページ送りできます。
-  - カスタム Metal/WGSL シェーダで **`Nearest` / `Bilinear` / `Bicubic` / `Lanczos3`** リサンプリング、EXIF 自動回転、手動回転・反転、色反転、ガンマ補正を 120Hz でリアルタイム描画します。
-  - イベント駆動のオンデマンド再描画（`ControlFlow::Wait`）により待機時の CPU・バッテリー消費を最小限に抑えます。
-- **アーカイブ無解凍ダイレクト閲覧**
-  - **ZIP / CBZ**、**RAR / CBR**（RAR4 & RAR5）、**7Z / CB7**、**TAR / CBT** 書庫をディスクへ展開せずメモリ上で直接デコードし、自然順（`1.jpg → 2.jpg → 10.jpg`）で閲覧できます（`__MACOSX` や `._*` を自動除外）。
-  - 書庫閲覧中に **`Enter`** キーを押すと**書庫内画像リスト**が開き、検索や矢印キーで任意のページへ即座にジャンプできます。
-  - **`[` / `]`** キーで同一ディレクトリ内の前後のフォルダまたは書庫へそのまま移動できます。
-- **スマート見開き表示（漫画・コミック対応）**
-  - **左→右（`7`）**、**右→左／日本式漫画（`6`）**、**1ページ／見開き切替（`2`）** に対応。
-  - 左右ページの高さ自動正規化、**横長見開き画像の自動単独表示**、**表紙単独表示（`Cover`）**、ページずれ補正用の **±1ページシフト（`Shift + ← / →`）** を搭載。
-  - 見開き設定（`1P` / `2P L→R` / `2P R→L`）および `Cover` 設定は自動保存され、次回起動時や別ファイルを開いた際にも保持されます。
-- **高コントラスト・ダーク内蔵ファイルマネージャ（`F`）**
-  - 非同期サムネイル付き **グリッド（Grid）**／**リスト（List）** 表示（ZIP/CBZ の表紙サムネイル対応）、クリック可能なパンくずパスバー、クイック移動サイドバー（`Downloads`, `Pictures`, `Desktop`, `Home`）、インクリメンタルフィルタ、並び替え（名前／更新日／サイズ）に対応。
-  - **macOS ゴミ箱へ移動（`Delete` / `Cmd+⌫`）**、**名前変更（`F2`）**、**Finder で表示（`Shift+Cmd+R`）**、右クリックメニューをブラウザ内で完結できます。
-- **ブックマーク・自動レジューム・ウィンドウサイズ記憶**
-  - アプリ終了時やフォルダ／書庫切替時に**最後に閲覧していた位置を自動でブックマーク保存**し、書庫を再オープンした際に前回のページから自動で再開します。
-  - **`B`** キーで手動ブックマーク登録、**`F3`** キーで **ブックマーク＆履歴パネル** を開いてワンクリックで再開できます。
-  - ウィンドウサイズを Retina 論理ピクセル単位で自動保存し、次回起動時に同じサイズで復元します。
-- **EXIF ＆ GPS オーバーレイ（`Tab`）**
-  - カメラ機種、レンズ、シャッター速度、絞り値、ISO、焦点距離、撮影日時、デコード時間を表示。GPS 座標をクリックすると **Apple Maps** で直接位置を開けます。
-
-## 対応フォーマット
-
-| カテゴリ | 対応拡張子 |
-|---|---|
-| **画像** | JPEG (`.jpg`, `.jpeg`, `.jpe`, `.jfif`), PNG, WebP, GIF, BMP, TIFF, TGA, ICO, PNM/PBM/PGM/PPM, QOI, DDS |
-| **アーカイブ（無解凍）** | ZIP, CBZ, RAR, CBR, 7Z, CB7, TAR, CBT |
-
 ## インストール方法
 
-### 方法 1: macOS `.dmg` インストーラを使用（推奨）
+### 動作環境
+- **macOS 13.0 (Ventura) 以降**（JXL / AVIF ハードウェアデコードは macOS 14+ 推奨）
+- **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
-1. DMG インストーラを生成（または Releases からダウンロード）:
-   ```bash
-   ./bundle/build-dmg.sh
-   open dist/HoneyView-0.1.0-arm64.dmg
-   ```
-2. マウントされたウィンドウで **`HoneyView.app`** を **`Applications`** フォルダへドラッグします。
-3. アプリケーションフォルダまたは Spotlight から **HoneyView** を起動します。
+### 方法 1: `.dmg` インストーラーから導入
+1. `dist/KkulPix-0.1.0-arm64.dmg` を開きます。
+2. **`KkulPix.app`** を **`Applications`** フォルダへドラッグします。
+3. Ad-hoc 署名ビルドのため初回起動時に Gatekeeper の警告が出た場合：
+   - `KkulPix.app` を右クリック → **開く**、またはターミナルで次を実行：
+     ```bash
+     xattr -cr /Applications/KkulPix.app
+     ```
 
-> **注意（Ad-hoc 署名ビルド）:** 初回起動時に macOS Gatekeeper の警告が表示される場合は、`HoneyView.app` を右クリック → **開く** を選択するか、ターミナルで `xattr -cr /Applications/HoneyView.app` を実行してください。
-
-### 方法 2: ソースからビルドして実行
-
-**動作要件:** macOS 13.0 以降（Apple Silicon 推奨）、Rust `1.95+`（`rustup`）、Xcode Command Line Tools（`xcode-select --install`）。
-
+### 方法 2: ソースからビルド
 ```bash
-# フォルダ・画像・アーカイブを指定して直接起動
-cargo run --release -- ~/Downloads
+git clone https://github.com/SANTAMAGO/KkulPix.git
+cd KkulPix
 
-# ワークスペースの全ユニットテストを実行
-cargo test --workspace
+# 直接起動
+cargo run --release -- /path/to/image-or-archive
 
-# 署名済み .app バンドルのみビルド
-./bundle/build-app.sh
-open dist/HoneyView.app
+# 署名済み KkulPix.app および KkulPix-0.1.0-arm64.dmg を生成
+./bundle/build-dmg.sh
 ```
+
+---
 
 ## キーボードショートカット
 
-### 画像ビューア
+### ナビゲーション & レイアウト
+| ショートカット | 動作 |
+| :--- | :--- |
+| `Space` / `→` / `↓` / `PgDn` / `ホイール下` | 次の画像 / ページ（ウェブトゥーン時は下スクロール） |
+| `Backspace` / `←` / `↑` / `PgUp` / `ホイール上` | 前の画像 / ページ（ウェブトゥーン時は上スクロール） |
+| `Cmd + PgDn` / `Cmd + PgUp` | 10ページ進む / 戻る |
+| `Home` / `End` | 最初 / 最後の画像 |
+| `[` / `]` | 前 / 次の兄弟フォルダまたは書庫 |
+| `2` | 単頁 ↔ 見開き（2ページ）切り替え |
+| `7` / `6` | 見開き 左→右 / 右→左（漫画） |
+| `3` | ウェブトゥーン縦連続スクロールモード |
+| `Shift + →` / `Shift + ←` | 見開きペアを ±1 ページずらす |
 
-| 操作 | ショートカット |
-|---|---|
-| 次／前のページ | `Space`, `PgDn`, `→`, `↓` / `Backspace`, `PgUp`, `←`, `↑`, マウスホイール |
-| 1ページシフト（見開き補正） | `Shift + →` / `Shift + ←` |
-| 10ページ移動／先頭・末尾 | `Cmd + PgDn` / `Cmd + PgUp` / `Home`, `End` |
-| 前／次のフォルダ・アーカイブ | `[` / `]` |
-| 見開き切替／左→右／右→左 | `2` / `7` / `6` |
-| 原寸(100%)／ウィンドウ合わせ／幅合わせ | `0` / `1` または `9` / `8` |
-| 拡大／縮小／倍率固定 | `+` / `-` / `Cmd + K` / トラックパッドピンチ / `Cmd + ホイール` |
-| 回転(右・左)／反転(左右・上下) | `Cmd + R` / `Cmd + L` / `Cmd + M` / `Cmd + F` |
-| リサンプリングシェーダ切替 | `S` (`Nearest` / `Bilinear` / `Bicubic` / `Lanczos3`) |
-| 色反転／EXIF 自動回転切替 | `I` / `E` |
-| 書庫内画像リスト／UI 非表示 | `Enter`（書庫内: 画像リスト、フォルダ: UI 非表示）、`H`（UI 非表示） |
-| ファイルマネージャ切替 | `F` |
-| ブックマーク登録／一覧パネル | `B` / `F3` |
-| EXIF ＆ GPS オーバーレイ | `Tab` |
-| フルスクリーン | `Cmd + Enter`, `Ctrl + Cmd + F`, `F11`, 中クリック |
-| ファイルを開く／Finder 表示／ゴミ箱 | `Cmd + O` / `Shift + Cmd + R` / `Delete`, `Cmd + Backspace` |
-| 終了 | `ESC`, `Cmd + W`, `Cmd + Q` |
+### ズーム・変形・カラー管理・アニメーション
+| ショートカット | 動作 |
+| :--- | :--- |
+| `1` / `9` | ウィンドウに合わせる |
+| `8` | 幅に合わせる |
+| `0` / ダブルクリック | 100% 原寸 ↔ ウィンドウ合わせ切り替え |
+| `+` / `-` / `Cmd + ホイール` / ピンチ | 拡大 / 縮小 |
+| `Cmd + K` | ズーム倍率をロック |
+| `Cmd + R` / `Cmd + L` | 右 / 左に 90° 回転 |
+| `Cmd + M` / `Cmd + F` | 左右反転 / 上下反転 |
+| `S` | GPU 補間フィルター切替 (`Nearest` → `Bilinear` → `Bicubic` → `Lanczos3`) |
+| `C` | モニター別 ICC カラー管理 ON/OFF |
+| `I` / `E` | 色反転 / EXIF 自動回転 ON/OFF |
+| `P` / `,` / `.` | アニメーション再生·一時停止 / 前フレーム / 次フレーム |
 
-### ファイルマネージャ（`F`）
+### オーバーレイ・ブックマーク・ファイル管理
+| ショートカット | 動作 |
+| :--- | :--- |
+| `Enter` | 書庫内の画像一覧を開く（フォルダ閲覧時は UI 非表示切替） |
+| `Tab` | EXIF・ICC プロファイル・AI プロンプト表示切替 |
+| `F` | 内蔵ファイルマネージャー表示切替 |
+| `B` / `F3` | ブックマーク登録 / ブックマーク＆履歴パネル |
+| `Cmd + O` | ファイル / 書庫を開く |
+| `Shift + Cmd + R` | Finder で表示 |
+| `Delete` / `Cmd + Backspace` | ゴミ箱へ移動 |
+| `F2`（ファイルマネージャー） | ファイル名を変更 |
+| `Cmd + Enter` / `F11` / 中クリック | フルスクリーン切替 |
+| `Esc` / `Cmd + Q` | パネルを閉じる / 終了（位置・ウィンドウサイズ自動保存） |
 
-| 操作 | ショートカット |
-|---|---|
-| 選択移動 | `↑`, `↓`, `←`, `→` |
-| フォルダ／書庫／画像を開く | `Enter`, `Space`, ダブルクリック |
-| 親フォルダへ移動 | `Backspace` |
-| 選択項目をゴミ箱へ移動 | `Delete`, `Cmd + Backspace`, 右クリックメニュー |
-| 選択項目の名前変更 | `F2`, 右クリックメニュー |
-| Finder で表示 | `Shift + Cmd + R`, 右クリックメニュー |
-| ブックマーク＆履歴パネル | `F3` |
-| ビューアへ戻る | `F`, `ESC` |
-
-## アーキテクチャ（Cargo Workspace）
-
-```text
-Honeyview-mac/
-├── Cargo.toml                  # Workspace 定義
-├── crates/
-│   ├── hv-core/                # 共通型、D4 回転/反転行列、ViewState、AppConfig、BookmarkStore
-│   ├── hv-vfs/                 # ImageContainer、ローカルフォルダ(mmap)、アーカイブ(ZIP/RAR/7Z/TAR)、ブラウザ＆自然順ソート
-│   ├── hv-decoder/             # zune-jpeg SIMD 高速パス、image フォールバック、EXIF/GPS パーサ、サムネイル生成
-│   ├── hv-cache/               # マルチスレッド優先度先読みスケジューラ＆メモリ上限付き LRU キャッシュ
-│   ├── hv-renderer/            # wgpu Metal レンダラ、WGSL リサンプリングシェーダ(Bicubic/Lanczos3)、見開き描画
-│   ├── hv-platform-macos/      # objc2 macOS 連携（NSOpenPanel、NSWorkspace Finder/Maps、NSFileManager ゴミ箱）
-│   └── hv-app/                 # メインバイナリ、winit イベントループ、ファイルマネージャ、オーバーレイ＆ダーク UI
-└── bundle/
-    ├── Info.plist              # macOS バンドル情報＆ファイル関連付け
-    ├── AppIcon.icns            # マルチ解像度アプリアイコン
-    ├── build-app.sh            # dist/HoneyView.app ビルド＆Ad-hoc 署名
-    └── build-dmg.sh            # dist/HoneyView-*.dmg インストーラ生成
-```
+---
 
 ## ライセンス
 
-MIT License
+MIT License.
