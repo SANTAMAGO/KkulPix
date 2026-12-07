@@ -88,7 +88,10 @@ impl BookmarkStore {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(path, serialized)
+        // Atomic write via sibling temp file + rename so crashes never truncate bookmarks.toml
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, serialized)?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Records/updates the automatic last-read position for a container (moved to front).

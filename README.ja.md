@@ -45,7 +45,7 @@
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### 方法 1: `.dmg` インストーラーから導入
-1. `dist/KkulPix-0.1.1-arm64.dmg` を開きます。
+1. `dist/KkulPix-0.1.2-arm64.dmg` を開きます。
 2. **`KkulPix.app`** を **`Applications`** フォルダへドラッグします。
 3. `./bundle/build-dmg.sh` のローカルビルドは個人利用向けの Ad-hoc 署名を使用します。一般配布する場合は Apple の **Developer ID Application** 証明書による署名と Apple 公証（`xcrun notarytool`）を実施してください。
 
@@ -57,7 +57,7 @@ cd KkulPix
 # 直接起動
 cargo run --release -- /path/to/image-or-archive
 
-# 署名済み KkulPix.app および KkulPix-0.1.1-arm64.dmg を生成
+# 署名済み KkulPix.app および KkulPix-0.1.2-arm64.dmg を生成
 ./bundle/build-dmg.sh
 ```
 

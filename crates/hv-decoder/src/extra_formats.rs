@@ -2,7 +2,6 @@
 //! and Clip Studio Paint (`.clip`) composite preview extraction via system `libsqlite3`.
 
 use crate::{DecodeBudget, DecodeError};
-use std::io::Cursor;
 use std::sync::OnceLock;
 
 /// Maximum embedded PNG preview size extracted from a `.clip` SQLite database (64 MiB).
@@ -57,14 +56,47 @@ pub fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
         || (trimmed.starts_with("<?xml") && prefix.contains("<svg"))
 }
 
+/// Decompresses gzip-encoded SVGZ with an independent XML byte cap (`max_xml_bytes`),
+/// or validates plain SVG length against `max_xml_bytes`, BEFORE passing XML to `usvg`.
+fn prepare_svg_xml(bytes: &[u8], max_xml_bytes: usize) -> Result<std::borrow::Cow<'_, [u8]>, DecodeError> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+    if is_gzip {
+        let mut decoder = GzDecoder::new(bytes).take((max_xml_bytes as u64).saturating_add(1));
+        let mut xml = Vec::new();
+        decoder
+            .read_to_end(&mut xml)
+            .map_err(|e| DecodeError::DecodeFailed(format!("SVGZ decompress error: {e}")))?;
+        if xml.len() > max_xml_bytes {
+            return Err(DecodeError::BudgetExceeded(format!(
+                "decompressed SVGZ XML exceeds limit of {max_xml_bytes} bytes"
+            )));
+        }
+        Ok(std::borrow::Cow::Owned(xml))
+    } else {
+        if bytes.len() > max_xml_bytes {
+            return Err(DecodeError::BudgetExceeded(format!(
+                "SVG XML size {} exceeds limit of {max_xml_bytes} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
 /// Decodes SVG / SVGZ into crisp Retina-ready RGBA8 via `resvg`.
-/// Blocks all external/local filesystem `<image href="...">` lookups while preserving
-/// embedded `data:` URI images.
+/// Enforces an independent decompressed XML size cap (`budget.max_svg_xml_bytes`) BEFORE parsing,
+/// blocks all external/local filesystem `<image href="...">` lookups while preserving
+/// embedded `data:` URI images, and validates output pixmap dimensions against `budget`.
 pub fn decode_svg(
     bytes: &[u8],
     budget: DecodeBudget,
     target_max_edge: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    let xml = prepare_svg_xml(bytes, budget.max_svg_xml_bytes)?;
+
     static FONT_DB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     let fontdb = FONT_DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
@@ -80,7 +112,7 @@ pub fn decode_svg(
     // Embedded `data:` URIs remain supported via `image_href_resolver.resolve_data`.
     options.image_href_resolver.resolve_string = Box::new(|_href, _opts| None);
 
-    let tree = resvg::usvg::Tree::from_data(bytes, &options)
+    let tree = resvg::usvg::Tree::from_data(&xml, &options)
         .map_err(|e| DecodeError::DecodeFailed(format!("SVG parse error: {e}")))?;
 
     let sz = tree.size();
@@ -154,23 +186,88 @@ pub fn decode_psd(bytes: &[u8], budget: DecodeBudget) -> Result<(u32, u32, Vec<u
     }
 }
 
-/// Pure-Rust JPEG XL fallback decoder via `jxl-oxide`, enforcing `budget` before rendering.
+/// Pure-Rust JPEG XL fallback decoder via `jxl-oxide`.
+/// Attaches an `AllocTracker` limit from initialization, incrementally parses ONLY the header
+/// first to enforce `DecodeBudget` before feeding remaining codestream bytes or rendering.
 pub fn decode_jxl_rust(
     bytes: &[u8],
     budget: DecodeBudget,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    let image = jxl_oxide::JxlImage::builder()
-        .read(Cursor::new(bytes))
-        .map_err(|e| DecodeError::DecodeFailed(format!("JXL header error: {e}")))?;
+    use jxl_oxide::{AllocTracker, InitializeResult, JxlImage};
+
+    // f32 RGBA framebuffers take 4× RGBA8 bytes; attach tracker from initialization.
+    let tracker_limit = budget.max_rgba_bytes.saturating_mul(4);
+    let tracker = AllocTracker::with_limit(tracker_limit);
+    let mut uninit = JxlImage::builder().alloc_tracker(tracker).build_uninit();
+
+    // Feed small chunks until the JXL header is parsed so we validate dimensions BEFORE
+    // feeding the entire frame payload or allocating full frame buffers.
+    const HEADER_CHUNK: usize = 4096;
+    let mut offset = 0usize;
+    let mut image = loop {
+        if offset >= bytes.len() {
+            return Err(DecodeError::DecodeFailed(
+                "JXL input ended before image header".to_string(),
+            ));
+        }
+        let end = (offset + HEADER_CHUNK).min(bytes.len());
+        uninit.feed_bytes(&bytes[offset..end]).map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("memory")
+                || msg.to_ascii_lowercase().contains("alloc")
+            {
+                DecodeError::BudgetExceeded(format!("JXL alloc limit: {msg}"))
+            } else {
+                DecodeError::DecodeFailed(format!("JXL feed error: {msg}"))
+            }
+        })?;
+        offset = end;
+        match uninit.try_init() {
+            Ok(InitializeResult::NeedMoreData(next)) => {
+                uninit = next;
+            }
+            Ok(InitializeResult::Initialized(img)) => break img,
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("memory")
+                    || msg.to_ascii_lowercase().contains("alloc")
+                {
+                    return Err(DecodeError::BudgetExceeded(format!("JXL alloc limit: {msg}")));
+                }
+                return Err(DecodeError::DecodeFailed(format!("JXL header error: {msg}")));
+            }
+        }
+    };
 
     let header = image.image_header();
     let w = header.size.width;
     let h = header.size.height;
     let rgba_bytes = budget.validate_dimensions(w, h)?;
 
-    let render = image
-        .render_frame(0)
-        .map_err(|e| DecodeError::DecodeFailed(format!("JXL render error: {e}")))?;
+    // Feed remaining codestream bytes only after header dimensions pass `DecodeBudget`.
+    if offset < bytes.len() {
+        image.feed_bytes(&bytes[offset..]).map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("memory")
+                || msg.to_ascii_lowercase().contains("alloc")
+            {
+                DecodeError::BudgetExceeded(format!("JXL alloc limit: {msg}"))
+            } else {
+                DecodeError::DecodeFailed(format!("JXL feed error: {msg}"))
+            }
+        })?;
+    }
+
+    let render = image.render_frame(0).map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_ascii_lowercase().contains("memory")
+            || msg.to_ascii_lowercase().contains("alloc")
+        {
+            DecodeError::BudgetExceeded(format!("JXL render alloc limit: {msg}"))
+        } else {
+            DecodeError::DecodeFailed(format!("JXL render error: {msg}"))
+        }
+    })?;
 
     let fb = render.image_all_channels();
     let rw = fb.width() as u32;

@@ -10,7 +10,10 @@ use hv_core::{
     PageLayoutMode, ViewState, WheelBehavior,
 };
 use hv_platform_macos::MonitorColorProfile;
-use hv_renderer::{FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot, TextureKey};
+use hv_renderer::{
+    DEFAULT_MAX_VRAM_BYTES, FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot,
+    TextureKey,
+};
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
     find_adjacent_container, is_supported_archive,
@@ -865,9 +868,21 @@ impl KkulPixApp {
                         generation,
                         index: self.current_index,
                     };
+                    let combined_bytes = self
+                        .active_decoded
+                        .as_ref()
+                        .map(|p| (p.width as usize) * (p.height as usize) * 4)
+                        .unwrap_or(0)
+                        .saturating_add((sec.width as usize) * (sec.height as usize) * 4);
+                    let slot_cap = if combined_bytes > DEFAULT_MAX_VRAM_BYTES {
+                        Some(DEFAULT_MAX_VRAM_BYTES / 2)
+                    } else {
+                        None
+                    };
                     renderer.set_protected_textures(&[primary_key, key]);
-                    if renderer.ensure_texture(key, &sec).is_err() {
+                    if let Err(err) = renderer.ensure_texture_for_display(key, &sec, slot_cap) {
                         self.secondary_decoded = None;
+                        self.show_toast(format!("2P VRAM limit: {err}"));
                         return;
                     }
                 }
@@ -1017,7 +1032,7 @@ impl KkulPixApp {
                 continue;
             }
             if let CacheLookup::Hit(img) = self.cache.get(idx) {
-                let _ = renderer.ensure_texture(key, &img);
+                let _ = renderer.try_ensure_texture_prefetch(key, &img);
             }
         }
     }
@@ -1269,7 +1284,9 @@ impl KkulPixApp {
         self.request_redraw();
     }
 
-    /// Builds the visible vertical stack of up to 8 virtualized Metal quads for Webtoon mode.
+    /// Plans ALL visible Webtoon pages for the current frame first, protects their texture keys
+    /// together, and uploads them within the 256 MiB Metal VRAM cap (auto-downscaling if needed)
+    /// so no visible page is evicted mid-frame or silently dropped.
     fn build_webtoon_strip(&mut self) -> Option<ImageDrawLayout> {
         let container = self.container.as_ref()?.clone();
         let total = container.len();
@@ -1281,12 +1298,13 @@ impl KkulPixApp {
         let half_vh = vh_f * 0.5;
         let generation = self.cache.generation();
 
-        let mut quads: Vec<QuadSlot> = Vec::with_capacity(8);
+        // Phase 1: Plan the complete set of visible pages for this frame BEFORE touching VRAM.
+        let mut planned: Vec<(Arc<DecodedImage>, QuadSlot)> = Vec::with_capacity(8);
 
         // Walk upward from current_index - 1 while visible above anchor top
         let mut up_bottom = -self.webtoon_scroll_y;
         let mut up_idx = self.current_index;
-        while up_bottom > 0.0 && up_idx > 0 && quads.len() < 8 {
+        while up_bottom > 0.0 && up_idx > 0 && planned.len() < 8 {
             up_idx -= 1;
             let CacheLookup::Hit(img) = self.cache.get(up_idx) else {
                 break;
@@ -1295,31 +1313,29 @@ impl KkulPixApp {
                 generation,
                 index: up_idx,
             };
-            if let Some(ref mut r) = self.renderer
-                && r.ensure_texture(key, &img).is_err()
-            {
-                break;
-            }
             let (zoom, rendered_h) = self.webtoon_page_metrics(&img);
             let top_y = up_bottom - rendered_h;
             let combined = self
                 .view_state
                 .transform
                 .combined_matrix(img.orientation, self.view_state.auto_rotate_exif);
-            quads.push(QuadSlot {
-                key,
-                combined_matrix: combined,
-                offset_x: 0.0,
-                offset_y: (top_y + rendered_h * 0.5) - half_vh,
-                zoom,
-            });
+            planned.push((
+                img,
+                QuadSlot {
+                    key,
+                    combined_matrix: combined,
+                    offset_x: 0.0,
+                    offset_y: (top_y + rendered_h * 0.5) - half_vh,
+                    zoom,
+                },
+            ));
             up_bottom = top_y;
         }
 
         // Walk downward from current_index while visible within viewport
         let mut cur_top = -self.webtoon_scroll_y;
         let mut down_idx = self.current_index;
-        while cur_top < vh_f && down_idx < total && quads.len() < 8 {
+        while cur_top < vh_f && down_idx < total && planned.len() < 8 {
             let CacheLookup::Hit(img) = self.cache.get(down_idx) else {
                 break;
             };
@@ -1327,11 +1343,6 @@ impl KkulPixApp {
                 generation,
                 index: down_idx,
             };
-            if let Some(ref mut r) = self.renderer
-                && r.ensure_texture(key, &img).is_err()
-            {
-                break;
-            }
             let (zoom, rendered_h) = self.webtoon_page_metrics(&img);
             let bottom_y = cur_top + rendered_h;
             if bottom_y > 0.0 {
@@ -1339,16 +1350,64 @@ impl KkulPixApp {
                     .view_state
                     .transform
                     .combined_matrix(img.orientation, self.view_state.auto_rotate_exif);
-                quads.push(QuadSlot {
-                    key,
-                    combined_matrix: combined,
-                    offset_x: 0.0,
-                    offset_y: (cur_top + rendered_h * 0.5) - half_vh,
-                    zoom,
-                });
+                planned.push((
+                    img,
+                    QuadSlot {
+                        key,
+                        combined_matrix: combined,
+                        offset_x: 0.0,
+                        offset_y: (cur_top + rendered_h * 0.5) - half_vh,
+                        zoom,
+                    },
+                ));
             }
             cur_top = bottom_y;
             down_idx += 1;
+        }
+
+        if planned.is_empty() {
+            return None;
+        }
+
+        // Phase 2: Protect ALL visible pages together before uploading any of them.
+        let visible_keys: Vec<TextureKey> = planned.iter().map(|(_, q)| q.key).collect();
+        let total_raw_bytes: usize = planned
+            .iter()
+            .map(|(img, _)| {
+                (img.width as usize)
+                    .saturating_mul(img.height as usize)
+                    .saturating_mul(4)
+            })
+            .fold(0usize, usize::saturating_add);
+        let slot_budget = if total_raw_bytes > DEFAULT_MAX_VRAM_BYTES {
+            Some(DEFAULT_MAX_VRAM_BYTES / planned.len().max(1))
+        } else {
+            None
+        };
+
+        let mut quads: Vec<QuadSlot> = Vec::with_capacity(planned.len());
+        let mut upload_err: Option<String> = None;
+
+        if let Some(ref mut r) = self.renderer {
+            r.set_protected_textures(&visible_keys);
+            for (img, quad) in planned {
+                match r.ensure_texture_for_display(quad.key, &img, slot_budget) {
+                    Ok(()) => quads.push(quad),
+                    Err(err) => {
+                        upload_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = upload_err {
+            self.active_error = Some(err);
+        } else if self
+            .active_error
+            .as_deref()
+            .is_some_and(|e| e.contains("VRAM budget"))
+        {
+            self.active_error = None;
         }
 
         if quads.is_empty() {

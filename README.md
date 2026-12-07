@@ -45,7 +45,7 @@
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### Option 1: Install from `.dmg`
-1. Download or build `dist/KkulPix-0.1.1-arm64.dmg`.
+1. Download or build `dist/KkulPix-0.1.2-arm64.dmg`.
 2. Double-click the `.dmg` and drag **`KkulPix.app`** into **`Applications`**.
 3. Local builds created by `./bundle/build-dmg.sh` use ad-hoc signing for personal use. For public distribution to other macOS users, sign `KkulPix.app` with an Apple **Developer ID Application** certificate and notarize the DMG via Apple Notary (`xcrun notarytool`).
 
@@ -57,10 +57,10 @@ cd KkulPix
 # Run directly
 cargo run --release -- /path/to/image-or-archive
 
-# Build signed macOS KkulPix.app + KkulPix-0.1.1-arm64.dmg
+# Build signed macOS KkulPix.app + KkulPix-0.1.2-arm64.dmg
 ./bundle/build-dmg.sh
 ```
-The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app` and `dist/KkulPix-0.1.1-arm64.dmg`.
+The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app` and `dist/KkulPix-0.1.2-arm64.dmg`.
 
 ---
 
@@ -127,7 +127,7 @@ KkulPix/
     ├── Info.plist              # macOS bundle metadata & document associations
     ├── AppIcon.icns            # Multi-resolution KkulPix icon
     ├── build-app.sh            # Build & ad-hoc sign dist/KkulPix.app
-    └── build-dmg.sh            # Package compressed dist/KkulPix-0.1.1-arm64.dmg
+    └── build-dmg.sh            # Package compressed dist/KkulPix-0.1.2-arm64.dmg
 ```
 
 ## License

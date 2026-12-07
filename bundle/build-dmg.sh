@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.1.1"
+VERSION="0.1.2"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="KkulPix.app"

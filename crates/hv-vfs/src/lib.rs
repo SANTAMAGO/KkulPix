@@ -6,7 +6,8 @@ pub mod navigator;
 pub mod supported;
 
 pub use archive::{
-    ArchiveContainer, ArchiveFormat, DEFAULT_MAX_SOLID_BUFFER_BYTES, read_zip_first_image_bytes,
+    ArchiveContainer, ArchiveFormat, DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+    DEFAULT_MAX_SOLID_BUFFER_BYTES, MAX_ARCHIVE_ENTRIES, read_zip_first_image_bytes,
     read_zip_first_image_bytes_with_limit,
 };
 pub use browser::{BrowserEntry, BrowserEntryKind, BrowserSort, list_directory};

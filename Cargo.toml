@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 authors = ["KkulPix Contributors"]
@@ -67,6 +67,7 @@ crossbeam-channel = "0.5"
 # Archive VFS (ZIP/CBZ, RAR/CBR, 7Z/CB7, TAR/CBT)
 zip = { version = "9", default-features = false, features = ["deflate"] }
 unrar = "0.5"
+unrar_sys = "0.5"
 sevenz-rust2 = { version = "0.26", default-features = false }
 tar = "0.4"
 

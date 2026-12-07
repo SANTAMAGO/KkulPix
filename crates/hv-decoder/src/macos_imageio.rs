@@ -57,11 +57,6 @@ pub fn decode_with_imageio(
         ));
     }
 
-    // Validate header dimensions BEFORE ImageIO decodes frame 0 into memory.
-    if let Some((hdr_w, hdr_h)) = read_dimensions(&source) {
-        budget.validate_dimensions(hdr_w, hdr_h)?;
-    }
-
     let base_format = unsafe { source.r#type() }
         .map(|uti| uti_to_format_label(&uti.to_string()))
         .unwrap_or("IMAGE");
@@ -80,6 +75,8 @@ pub fn decode_with_imageio(
             DecodeError::DecodeFailed("failed to create target CGColorSpace".to_string())
         })?;
 
+    // Validate frame 0 native dimensions BEFORE creating CGImage (falling back to a
+    // size-bounded thumbnail creation when properties omit pixel dimensions).
     let (width, height, frame0_rgba, color_profile_name) =
         render_frame_to_rgba8(&source, 0, &color_space, None, budget)?;
 
@@ -91,20 +88,27 @@ pub fn decode_with_imageio(
         let frame_bytes = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
-        let max_by_mem = budget
-            .max_anim_bytes
-            .checked_div(frame_bytes)
-            .unwrap_or(1)
-            .max(1);
-        let target_frames = count.min(budget.max_anim_frames).min(max_by_mem);
+        let mut accum_anim_bytes = frame_bytes;
+        let target_frames = count.min(budget.max_anim_frames);
 
-        extra_frames.reserve(target_frames.saturating_sub(1));
+        extra_frames.reserve(
+            target_frames
+                .saturating_sub(1)
+                .min(budget.max_anim_bytes.checked_div(frame_bytes).unwrap_or(1)),
+        );
         for idx in 1..target_frames {
-            if let Ok((_, _, rgba, _)) =
-                render_frame_to_rgba8(&source, idx, &color_space, Some((width, height)), budget)
-            {
-                let delay_ms = read_frame_delay_ms(&source, idx);
-                extra_frames.push(AnimationFrame { rgba, delay_ms });
+            // Enforce cumulative animation byte budget BEFORE creating the next CGImage.
+            if accum_anim_bytes.saturating_add(frame_bytes) > budget.max_anim_bytes {
+                break;
+            }
+            match render_frame_to_rgba8(&source, idx, &color_space, Some((width, height)), budget) {
+                Ok((_, _, rgba, _)) => {
+                    accum_anim_bytes = accum_anim_bytes.saturating_add(rgba.len());
+                    let delay_ms = read_frame_delay_ms(&source, idx);
+                    extra_frames.push(AnimationFrame { rgba, delay_ms });
+                }
+                Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+                Err(_) => continue,
             }
         }
     }
@@ -157,13 +161,32 @@ pub fn decode_thumbnail_with_imageio(
     }
 
     // Reject pathological source dimensions before creating the thumbnail.
-    if let Some((hdr_w, hdr_h)) = read_dimensions(&source) {
+    if let Some((hdr_w, hdr_h)) = read_dimensions_at(&source, 0) {
         budget.validate_dimensions(hdr_w, hdr_h)?;
     }
 
-    let max_edge_i32 = max_edge.clamp(16, budget.max_dimension.min(4096)) as i32;
-    let cf_max_px = CFNumber::new_i32(max_edge_i32);
-    let cf_true = CFBoolean::new(true);
+    let max_edge_u32 = max_edge.clamp(16, budget.max_dimension.clamp(16, 4096));
+    let cg_image = create_bounded_cgimage(&source, 0, max_edge_u32, true)?;
+
+    let color_space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }
+        .or_else(CGColorSpace::new_device_rgb)
+        .ok_or_else(|| DecodeError::DecodeFailed("failed to create sRGB CGColorSpace".to_string()))?;
+
+    rasterize_cgimage(&cg_image, &color_space, None, budget)
+}
+
+/// Creates a `CGImage` bounded to at most `max_pixel_size` on its longest edge via
+/// `CGImageSourceCreateThumbnailAtIndex`, ensuring CoreGraphics never decodes an unbounded frame.
+fn create_bounded_cgimage(
+    source: &CGImageSource,
+    index: usize,
+    max_pixel_size: u32,
+    apply_transform: bool,
+) -> Result<objc2_core_foundation::CFRetained<CGImage>, DecodeError> {
+    let max_px_i32 = max_pixel_size.clamp(1, i32::MAX as u32) as i32;
+    let cf_max_px = CFNumber::new_i32(max_px_i32);
+    let cf_always = CFBoolean::new(true);
+    let cf_transform = CFBoolean::new(apply_transform);
 
     let keys: [*const c_void; 3] = unsafe {
         [
@@ -173,8 +196,8 @@ pub fn decode_thumbnail_with_imageio(
         ]
     };
     let values: [*const c_void; 3] = [
-        cf_true as *const CFBoolean as *const c_void,
-        cf_true as *const CFBoolean as *const c_void,
+        cf_always as *const CFBoolean as *const c_void,
+        cf_transform as *const CFBoolean as *const c_void,
         cf_max_px.as_ref() as *const CFNumber as *const c_void,
     ];
 
@@ -188,16 +211,15 @@ pub fn decode_thumbnail_with_imageio(
             &kCFTypeDictionaryValueCallBacks,
         )
     }
-    .ok_or_else(|| DecodeError::DecodeFailed("failed to build ImageIO thumbnail options".to_string()))?;
+    .ok_or_else(|| {
+        DecodeError::DecodeFailed("failed to build ImageIO bounded decode options".to_string())
+    })?;
 
-    let cg_image = unsafe { source.thumbnail_at_index(0, Some(&options)) }
-        .ok_or_else(|| DecodeError::DecodeFailed("CGImageSourceCreateThumbnailAtIndex failed".to_string()))?;
-
-    let color_space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }
-        .or_else(CGColorSpace::new_device_rgb)
-        .ok_or_else(|| DecodeError::DecodeFailed("failed to create sRGB CGColorSpace".to_string()))?;
-
-    rasterize_cgimage(&cg_image, &color_space, None, budget)
+    unsafe { source.thumbnail_at_index(index, Some(&options)) }.ok_or_else(|| {
+        DecodeError::DecodeFailed(format!(
+            "CGImageSourceCreateThumbnailAtIndex({index}) failed"
+        ))
+    })
 }
 
 fn render_frame_to_rgba8(
@@ -207,9 +229,17 @@ fn render_frame_to_rgba8(
     expected_dims: Option<(u32, u32)>,
     budget: DecodeBudget,
 ) -> Result<(u32, u32, Vec<u8>, Option<String>), DecodeError> {
-    let cg_image = unsafe { source.image_at_index(index, None) }.ok_or_else(|| {
-        DecodeError::DecodeFailed(format!("CGImageSourceCreateImageAtIndex({index}) failed"))
-    })?;
+    // Check THIS frame's native dimensions BEFORE calling CGImageSourceCreateImageAtIndex.
+    // If properties omit pixel dimensions, fall back to a size-bounded CGImage instead of
+    // allowing an unbounded full-resolution decode.
+    let cg_image = if let Some((hdr_w, hdr_h)) = read_dimensions_at(source, index) {
+        budget.validate_dimensions(hdr_w, hdr_h)?;
+        unsafe { source.image_at_index(index, None) }.ok_or_else(|| {
+            DecodeError::DecodeFailed(format!("CGImageSourceCreateImageAtIndex({index}) failed"))
+        })?
+    } else {
+        create_bounded_cgimage(source, index, budget.max_dimension, false)?
+    };
 
     let source_profile_name = if index == 0 {
         CGImage::color_space(Some(&cg_image)).and_then(|cs| {
@@ -294,8 +324,8 @@ fn clean_cg_profile_name(raw: &str) -> String {
         .to_string()
 }
 
-fn read_dimensions(source: &CGImageSource) -> Option<(u32, u32)> {
-    let props = unsafe { source.properties_at_index(0, None) }?;
+fn read_dimensions_at(source: &CGImageSource, index: usize) -> Option<(u32, u32)> {
+    let props = unsafe { source.properties_at_index(index, None) }?;
     let w = read_cf_i64_prop(&props, unsafe { kCGImagePropertyPixelWidth })?;
     let h = read_cf_i64_prop(&props, unsafe { kCGImagePropertyPixelHeight })?;
     let w32 = u32::try_from(w).ok()?;

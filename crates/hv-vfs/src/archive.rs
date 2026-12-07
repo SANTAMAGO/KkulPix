@@ -12,6 +12,10 @@ use std::sync::Mutex;
 
 /// Maximum uncompressed bytes to buffer in RAM for solid/sequential archives (RAR, solid 7z).
 pub const DEFAULT_MAX_SOLID_BUFFER_BYTES: usize = 384 * 1024 * 1024;
+/// Default finite internal memory limit (in KiB) for `sevenz-rust2` header & block decoders (256 MiB).
+pub const DEFAULT_MAX_7Z_MEMORY_LIMIT_KB: usize = 256 * 1024;
+/// Maximum number of entries scanned per archive to guard against entry-count bombs.
+pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -75,15 +79,20 @@ struct SolidBuffer {
 
 impl SolidBuffer {
     fn insert_if_room(&mut self, key: String, data: Vec<u8>, max_solid_bytes: usize) {
-        if self.total_bytes.saturating_add(data.len()) <= max_solid_bytes {
-            self.total_bytes += data.len();
+        let prev_len = self.map.get(&key).map(|v| v.len()).unwrap_or(0);
+        let projected = self
+            .total_bytes
+            .saturating_sub(prev_len)
+            .saturating_add(data.len());
+        if projected <= max_solid_bytes {
+            self.total_bytes = projected;
             self.map.insert(key, data);
         }
     }
 }
 
 /// Virtual container reading images directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR archives
-/// without extracting files to disk, enforcing strict per-entry and solid-cache byte limits.
+/// without extracting files to disk, enforcing strict per-entry, streaming, and decoder memory limits.
 pub struct ArchiveContainer {
     archive_path: PathBuf,
     entries: Vec<ImageEntry>,
@@ -94,13 +103,32 @@ pub struct ArchiveContainer {
 
 impl ArchiveContainer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        Self::open_with_limits(path, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_SOLID_BUFFER_BYTES)
+        Self::open_with_full_limits(
+            path,
+            DEFAULT_MAX_ENTRY_BYTES,
+            DEFAULT_MAX_SOLID_BUFFER_BYTES,
+            DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+        )
     }
 
     pub fn open_with_limits(
         path: impl AsRef<Path>,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
+        Self::open_with_full_limits(
+            path,
+            max_entry_bytes,
+            max_solid_bytes,
+            DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+        )
+    }
+
+    pub fn open_with_full_limits(
+        path: impl AsRef<Path>,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+        max_7z_mem_limit_kb: usize,
     ) -> Result<Self, VfsError> {
         let path = path.as_ref();
         if !path.exists() {
@@ -114,7 +142,12 @@ impl ArchiveContainer {
         match format {
             ArchiveFormat::Zip => Self::open_zip(canonical, max_entry_bytes, max_solid_bytes),
             ArchiveFormat::Rar => Self::open_rar(canonical, max_entry_bytes, max_solid_bytes),
-            ArchiveFormat::SevenZ => Self::open_sevenz(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::SevenZ => Self::open_sevenz(
+                canonical,
+                max_entry_bytes,
+                max_solid_bytes,
+                max_7z_mem_limit_kb,
+            ),
             ArchiveFormat::Tar => Self::open_tar(canonical, max_entry_bytes, max_solid_bytes),
         }
     }
@@ -128,8 +161,9 @@ impl ArchiveContainer {
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| VfsError::Archive(format!("ZIP open error: {e}")))?;
 
+        let scan_count = archive.len().min(MAX_ARCHIVE_ENTRIES);
         let mut items: Vec<(String, usize, u64)> = Vec::new();
-        for idx in 0..archive.len() {
+        for idx in 0..scan_count {
             let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
@@ -182,9 +216,14 @@ impl ArchiveContainer {
             .map_err(|e| VfsError::Archive(format!("RAR open error: {e}")))?;
 
         let mut items: Vec<(String, u64)> = Vec::new();
+        let mut scanned = 0usize;
         loop {
+            if scanned >= MAX_ARCHIVE_ENTRIES {
+                break;
+            }
             match open_archive.read_header() {
                 Ok(Some(header)) => {
+                    scanned += 1;
                     let entry = header.entry();
                     let name = entry.filename.to_string_lossy().into_owned();
                     let size = entry.unpacked_size;
@@ -235,15 +274,28 @@ impl ArchiveContainer {
         path: PathBuf,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
+        max_7z_mem_limit_kb: usize,
     ) -> Result<Self, VfsError> {
-        let reader = sevenz_rust2::ArchiveReader::open(&path, sevenz_rust2::Password::empty())
-            .map_err(|e| VfsError::Archive(format!("7Z open error: {e}")))?;
+        let file = File::open(&path)?;
+        let reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+            file,
+            sevenz_rust2::Password::empty(),
+            max_7z_mem_limit_kb,
+        )
+        .map_err(|e| match e {
+            sevenz_rust2::Error::MaxMemLimited { max_kb, actaul_kb } => VfsError::LimitExceeded {
+                label: format!("7Z internal decoder ({actaul_kb} KiB)"),
+                limit: max_kb.saturating_mul(1024),
+            },
+            other => VfsError::Archive(format!("7Z open error: {other}")),
+        })?;
 
         let is_solid = reader.archive().is_solid;
         let mut items: Vec<(String, u64)> = reader
             .archive()
             .files
             .iter()
+            .take(MAX_ARCHIVE_ENTRIES)
             .filter(|f| !f.is_directory && is_archive_image_entry(&f.name))
             .map(|f| (f.name.clone(), f.size))
             .collect();
@@ -289,10 +341,14 @@ impl ArchiveContainer {
         let mut archive = tar::Archive::new(file);
         let mut items: Vec<(String, u64, u64)> = Vec::new();
 
-        for entry_res in archive
+        for (scanned, entry_res) in archive
             .entries()
             .map_err(|e| VfsError::Archive(format!("TAR read error: {e}")))?
+            .enumerate()
         {
+            if scanned >= MAX_ARCHIVE_ENTRIES {
+                break;
+            }
             let Ok(entry) = entry_res else { continue };
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -400,80 +456,23 @@ impl ImageContainer for ArchiveContainer {
                     return Ok(ImageBytes::Owned(cached.clone()));
                 }
 
-                // Stream through RAR while checking declared unpacked_size BEFORE reading
-                // and enforcing both per-entry and solid-buffer budgets.
-                let mut open_archive = unrar::Archive::new(archive_path)
-                    .open_for_processing()
-                    .map_err(|e| VfsError::Archive(format!("RAR process error: {e}")))?;
-
-                let mut found: Option<Vec<u8>> = None;
-                let mut new_entries: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut batch_bytes = 0usize;
-
-                loop {
-                    match open_archive.read_header() {
-                        Ok(Some(header)) => {
-                            let name = header.entry().filename.to_string_lossy().into_owned();
-                            let unpacked = header.entry().unpacked_size;
-                            let is_target = name == *target_name;
-                            let is_dir = header.entry().is_directory();
-                            let is_img = !is_dir && is_archive_image_entry(&name);
-
-                            if is_target && unpacked > max_entry as u64 {
-                                return Err(VfsError::LimitExceeded {
-                                    label: name,
-                                    limit: max_entry,
-                                });
-                            }
-
-                            let can_buffer = is_img
-                                && unpacked <= max_entry as u64
-                                && (batch_bytes as u64).saturating_add(unpacked) <= max_solid as u64;
-
-                            if is_target || can_buffer {
-                                let (data, next) = header
-                                    .read()
-                                    .map_err(|e| VfsError::Archive(format!("RAR read error: {e}")))?;
-                                open_archive = next;
-                                if data.len() > max_entry {
-                                    if is_target {
-                                        return Err(VfsError::LimitExceeded {
-                                            label: name,
-                                            limit: max_entry,
-                                        });
-                                    }
-                                    continue;
-                                }
-                                if is_target {
-                                    found = Some(data.clone());
-                                }
-                                if batch_bytes.saturating_add(data.len()) <= max_solid {
-                                    batch_bytes += data.len();
-                                    new_entries.push((name, data));
-                                }
-                                if is_target {
-                                    break;
-                                }
-                            } else {
-                                open_archive = header
-                                    .skip()
-                                    .map_err(|e| VfsError::Archive(format!("RAR skip error: {e}")))?;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => return Err(VfsError::Archive(format!("RAR stream error: {e}"))),
-                    }
-                }
+                // Stream through RAR using direct `unrar_sys` UCM_PROCESSDATA callback so
+                // decompression ABORTS MID-STREAM (returning -1) the instant actual output
+                // bytes exceed `max_entry` or remaining `max_solid` budget.
+                let batch = rar_stream::read_rar_entry_bounded(
+                    archive_path,
+                    target_name,
+                    max_entry,
+                    max_solid,
+                )?;
 
                 if let Ok(mut guard) = buffered.lock() {
-                    for (k, v) in new_entries {
+                    for (k, v) in batch.buffered {
                         guard.insert_if_room(k, v, max_solid);
                     }
                 }
 
-                found
-                    .map(ImageBytes::Owned)
-                    .ok_or_else(|| VfsError::Archive(format!("Entry not found in RAR: {target_name}")))
+                Ok(ImageBytes::Owned(batch.target))
             }
             ArchiveBackend::SevenZ {
                 reader,
@@ -508,56 +507,65 @@ impl ImageContainer for ArchiveContainer {
                     });
                 }
 
-                // Stream entries through `read_bounded` so decompression aborts immediately
-                // if actual decompressed size exceeds `max_entry`.
+                // Stream entries through `read_bounded` using `EntryDecision::Stop` so we stop
+                // immediately without draining excess data on target completion or limit error.
                 let mut found: Option<Vec<u8>> = None;
                 let mut limit_err: Option<VfsError> = None;
                 let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
                 let mut batch_bytes = 0usize;
                 let buffer_siblings = *is_solid;
 
-                let iter_res = guard.for_each_entries(|entry, r| {
+                let iter_res = guard.for_each_entries_with_decision(|entry, r| {
                     if entry.is_directory {
-                        return Ok(true);
+                        return Ok(sevenz_rust2::EntryDecision::Continue);
                     }
                     let is_target = entry.name == *target_name;
                     let is_img = is_archive_image_entry(&entry.name);
+                    let remaining_solid = max_solid.saturating_sub(batch_bytes);
                     let can_buffer = buffer_siblings
                         && is_img
                         && entry.size <= max_entry as u64
-                        && (batch_bytes as u64).saturating_add(entry.size) <= max_solid as u64;
+                        && entry.size <= remaining_solid as u64;
 
-                    if is_target || can_buffer {
+                    if is_target {
                         match read_bounded(r, max_entry, Some(entry.size), &entry.name) {
                             Ok(data) => {
-                                if is_target {
-                                    found = Some(data.clone());
-                                }
-                                if buffer_siblings
-                                    && batch_bytes.saturating_add(data.len()) <= max_solid
-                                {
+                                found = Some(data.clone());
+                                if buffer_siblings && data.len() <= remaining_solid {
                                     batch_bytes += data.len();
                                     collected.push((entry.name.clone(), data));
                                 }
-                                if is_target && !buffer_siblings {
-                                    return Ok(false);
+                                if !buffer_siblings {
+                                    return Ok(sevenz_rust2::EntryDecision::Stop);
                                 }
                             }
                             Err(err) => {
-                                if is_target {
-                                    limit_err = Some(err);
-                                    return Ok(false);
-                                }
+                                limit_err = Some(err);
+                                return Ok(sevenz_rust2::EntryDecision::Stop);
                             }
                         }
+                    } else if can_buffer {
+                        let cap = max_entry.min(remaining_solid);
+                        if let Ok(data) = read_bounded(r, cap, Some(entry.size), &entry.name) {
+                            batch_bytes += data.len();
+                            collected.push((entry.name.clone(), data));
+                        }
                     }
-                    Ok(true)
+                    Ok(sevenz_rust2::EntryDecision::Continue)
                 });
 
                 if let Some(err) = limit_err {
                     return Err(err);
                 }
-                iter_res.map_err(|e| VfsError::Archive(format!("7Z read error: {e}")))?;
+                iter_res.map_err(|e| match e {
+                    sevenz_rust2::Error::MaxMemLimited { max_kb, actaul_kb } => {
+                        VfsError::LimitExceeded {
+                            label: format!("7Z internal decoder ({actaul_kb} KiB)"),
+                            limit: max_kb.saturating_mul(1024),
+                        }
+                    }
+                    other => VfsError::Archive(format!("7Z read error: {other}")),
+                })?;
 
                 if buffer_siblings && let Ok(mut bguard) = buffered.lock() {
                     for (k, v) in collected {
@@ -590,6 +598,298 @@ impl ImageContainer for ArchiveContainer {
     }
 }
 
+/// Streaming bounded RAR extractor built directly on `unrar_sys` with RAII handle cleanup
+/// and a `UCM_PROCESSDATA` callback that returns `-1` to abort UnRAR mid-stream the instant
+/// decompressed output exceeds `max_bytes`.
+mod rar_stream {
+    use super::is_archive_image_entry;
+    use crate::container::VfsError;
+    use std::ffi::c_int;
+    use std::path::Path;
+
+    /// UnRAR callback message fired when an archive requests a dictionary exceeding UnRAR's limit.
+    const UCM_LARGEDICT: unrar_sys::UINT = 5;
+
+    struct RarHandle(*const unrar_sys::Handle);
+
+    impl Drop for RarHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    unrar_sys::RARCloseArchive(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct CallbackState {
+        pub(super) buf: Vec<u8>,
+        pub(super) max_bytes: usize,
+        pub(super) exceeded: bool,
+    }
+
+    pub(super) extern "C" fn bounded_callback(
+        msg: unrar_sys::UINT,
+        user_data: unrar_sys::LPARAM,
+        p1: unrar_sys::LPARAM,
+        p2: unrar_sys::LPARAM,
+    ) -> c_int {
+        if user_data == 0 {
+            return 0;
+        }
+        match msg {
+            unrar_sys::UCM_PROCESSDATA => {
+                let state = unsafe { &mut *(user_data as *mut CallbackState) };
+                if p2 <= 0 {
+                    return 0;
+                }
+                let Ok(chunk_len) = usize::try_from(p2) else {
+                    state.exceeded = true;
+                    state.buf.clear();
+                    return -1;
+                };
+                if state.buf.len().saturating_add(chunk_len) > state.max_bytes {
+                    state.exceeded = true;
+                    state.buf.clear();
+                    // Returning -1 immediately aborts UnRAR decompression via RARX_USERBREAK.
+                    return -1;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(p1 as *const u8, chunk_len) };
+                state.buf.extend_from_slice(slice);
+                0
+            }
+            unrar_sys::UCM_CHANGEVOLUME | unrar_sys::UCM_CHANGEVOLUMEW => {
+                if p2 == unrar_sys::RAR_VOL_ASK {
+                    -1
+                } else {
+                    0
+                }
+            }
+            // Reject huge RAR5 dictionaries (> UnRAR safe threshold) instead of permitting allocation.
+            UCM_LARGEDICT => 0,
+            // Never block waiting for interactive password prompts.
+            unrar_sys::UCM_NEEDPASSWORD | unrar_sys::UCM_NEEDPASSWORDW => -1,
+            _ => 0,
+        }
+    }
+
+    fn decode_header_filename(header: &unrar_sys::HeaderDataEx) -> String {
+        let nul_pos = header
+            .filename_w
+            .iter()
+            .position(|&w| w == 0)
+            .unwrap_or(header.filename_w.len());
+        if nul_pos > 0 {
+            let s: String = header.filename_w[..nul_pos]
+                .iter()
+                .filter_map(|&w| char::from_u32(w as u32))
+                .collect();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let c_nul = header
+            .filename
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(header.filename.len());
+        let bytes: Vec<u8> = header.filename[..c_nul].iter().map(|&b| b as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+    fn open_extract_handle(path: &Path) -> Result<RarHandle, VfsError> {
+        let path_str = path.to_str().ok_or_else(|| {
+            VfsError::Archive("RAR path is not valid UTF-8".to_string())
+        })?;
+        if path_str.contains('\0') {
+            return Err(VfsError::Archive("RAR path contains NUL byte".to_string()));
+        }
+        let mut wide: Vec<unrar_sys::WCHAR> = path_str
+            .chars()
+            .map(|c| c as unrar_sys::WCHAR)
+            .collect();
+        wide.push(0);
+
+        let mut open_data =
+            unrar_sys::OpenArchiveDataEx::new(wide.as_ptr(), unrar_sys::RAR_OM_EXTRACT);
+        let raw = unsafe { unrar_sys::RAROpenArchiveEx(&mut open_data as *mut _) };
+        let handle = RarHandle(raw);
+        if handle.0.is_null() || open_data.open_result != unrar_sys::ERAR_SUCCESS as u32 {
+            return Err(VfsError::Archive(format!(
+                "RAR open failed (code {})",
+                open_data.open_result
+            )));
+        }
+        Ok(handle)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    fn open_extract_handle(path: &Path) -> Result<RarHandle, VfsError> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| VfsError::Archive("RAR path contains NUL byte".to_string()))?;
+        let mut open_data =
+            unrar_sys::OpenArchiveDataEx::new(c_path.as_ptr(), unrar_sys::RAR_OM_EXTRACT);
+        let raw = unsafe { unrar_sys::RAROpenArchiveEx(&mut open_data as *mut _) };
+        let handle = RarHandle(raw);
+        if handle.0.is_null() || open_data.open_result != unrar_sys::ERAR_SUCCESS as u32 {
+            return Err(VfsError::Archive(format!(
+                "RAR open failed (code {})",
+                open_data.open_result
+            )));
+        }
+        Ok(handle)
+    }
+
+    pub(super) struct RarReadBatch {
+        pub(super) target: Vec<u8>,
+        pub(super) buffered: Vec<(String, Vec<u8>)>,
+    }
+
+    pub(super) fn read_rar_entry_bounded(
+        archive_path: &Path,
+        target_name: &str,
+        max_entry: usize,
+        max_solid: usize,
+    ) -> Result<RarReadBatch, VfsError> {
+        let handle = open_extract_handle(archive_path)?;
+
+        let mut found: Option<Vec<u8>> = None;
+        let mut new_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        loop {
+            let mut header = unrar_sys::HeaderDataEx::default();
+            let rc = unsafe { unrar_sys::RARReadHeaderEx(handle.0, &mut header as *mut _) };
+            if rc == unrar_sys::ERAR_END_ARCHIVE {
+                break;
+            }
+            if rc != unrar_sys::ERAR_SUCCESS {
+                return Err(VfsError::Archive(format!("RAR header read failed (code {rc})")));
+            }
+
+            let name = decode_header_filename(&header);
+            let unpacked = ((header.unp_size_high as u64) << 32) | (header.unp_size as u64);
+            let is_dir = (header.flags & unrar_sys::RHDF_DIRECTORY) != 0;
+            let is_target = name == target_name;
+            let is_img = !is_dir && is_archive_image_entry(&name);
+
+            if is_target && unpacked > max_entry as u64 {
+                return Err(VfsError::LimitExceeded {
+                    label: name,
+                    limit: max_entry,
+                });
+            }
+
+            let remaining_solid = max_solid.saturating_sub(batch_bytes);
+            let can_buffer = is_img
+                && unpacked <= max_entry as u64
+                && unpacked <= remaining_solid as u64;
+
+            if is_target || can_buffer {
+                let entry_limit = if is_target {
+                    max_entry
+                } else {
+                    max_entry.min(remaining_solid)
+                };
+                let prealloc = (unpacked as usize).min(entry_limit).min(8 * 1024 * 1024);
+                let mut state = CallbackState {
+                    buf: Vec::with_capacity(prealloc),
+                    max_bytes: entry_limit,
+                    exceeded: false,
+                };
+
+                unsafe {
+                    unrar_sys::RARSetCallback(
+                        handle.0,
+                        Some(bounded_callback),
+                        &mut state as *mut CallbackState as unrar_sys::LPARAM,
+                    );
+                }
+
+                let prc = unsafe {
+                    unrar_sys::RARProcessFileW(
+                        handle.0,
+                        unrar_sys::RAR_TEST,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
+
+                // Clear callback pointer before `state` drops at end of iteration.
+                unsafe {
+                    unrar_sys::RARSetCallback(handle.0, None, 0);
+                }
+
+                if state.exceeded {
+                    if is_target {
+                        return Err(VfsError::LimitExceeded {
+                            label: name,
+                            limit: max_entry,
+                        });
+                    }
+                    // A non-target entry exceeded its declared size / solid budget mid-stream;
+                    // abort cleanly if UnRAR aborted the solid stream.
+                    return Err(VfsError::LimitExceeded {
+                        label: name,
+                        limit: entry_limit,
+                    });
+                }
+
+                if prc != unrar_sys::ERAR_SUCCESS {
+                    return Err(VfsError::Archive(format!("RAR process failed (code {prc})")));
+                }
+
+                if state.buf.len() > max_entry {
+                    if is_target {
+                        return Err(VfsError::LimitExceeded {
+                            label: name,
+                            limit: max_entry,
+                        });
+                    }
+                    continue;
+                }
+
+                if is_target {
+                    found = Some(state.buf.clone());
+                }
+                if batch_bytes.saturating_add(state.buf.len()) <= max_solid {
+                    batch_bytes += state.buf.len();
+                    new_entries.push((name, state.buf));
+                }
+                if is_target {
+                    break;
+                }
+            } else {
+                unsafe {
+                    unrar_sys::RARSetCallback(handle.0, None, 0);
+                }
+                let prc = unsafe {
+                    unrar_sys::RARProcessFileW(
+                        handle.0,
+                        unrar_sys::RAR_SKIP,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
+                if prc != unrar_sys::ERAR_SUCCESS {
+                    return Err(VfsError::Archive(format!("RAR skip failed (code {prc})")));
+                }
+            }
+        }
+
+        let data = found
+            .ok_or_else(|| VfsError::Archive(format!("Entry not found in RAR: {target_name}")))?;
+        Ok(RarReadBatch {
+            target: data,
+            buffered: new_entries,
+        })
+    }
+}
+
 /// Fast first-image cover probe for ZIP archives (used for File Manager thumbnail previews),
 /// enforcing `DEFAULT_MAX_COVER_BYTES` during decompression.
 pub fn read_zip_first_image_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -609,8 +909,9 @@ pub fn read_zip_first_image_bytes_with_limit(
     let file = File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| VfsError::Archive(format!("ZIP cover open error: {e}")))?;
+    let scan_count = archive.len().min(MAX_ARCHIVE_ENTRIES);
     let mut best: Option<(String, usize)> = None;
-    for idx in 0..archive.len() {
+    for idx in 0..scan_count {
         let Ok(raw) = archive.by_index_raw(idx) else {
             continue;
         };
@@ -646,6 +947,170 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Builds a valid minimal RAR 4.x archive containing stored (method 0x30) files.
+    fn build_minimal_rar4(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // RAR 4.x marker block
+        out.extend_from_slice(&[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00]);
+
+        // Main archive header (type 0x73, size 13)
+        let mut main_body = Vec::new();
+        main_body.push(0x73); // HEAD_TYPE = MAIN_HEAD
+        main_body.extend_from_slice(&0x0000u16.to_le_bytes()); // HEAD_FLAGS
+        main_body.extend_from_slice(&13u16.to_le_bytes()); // HEAD_SIZE
+        main_body.extend_from_slice(&[0u8; 6]); // reserved1 (2) + reserved2 (4)
+        let main_crc = (crc32_ieee(&main_body) & 0xFFFF) as u16;
+        out.extend_from_slice(&main_crc.to_le_bytes());
+        out.extend_from_slice(&main_body);
+
+        // File headers (type 0x74)
+        for &(name, data) in files {
+            let name_bytes = name.as_bytes();
+            let head_size = (32 + name_bytes.len()) as u16;
+            let file_crc = crc32_ieee(data);
+            let len_u32 = data.len() as u32;
+
+            let mut fh = Vec::new();
+            fh.push(0x74); // HEAD_TYPE = FILE_HEAD
+            fh.extend_from_slice(&0x8000u16.to_le_bytes()); // FLAGS: LONG_BLOCK
+            fh.extend_from_slice(&head_size.to_le_bytes());
+            fh.extend_from_slice(&len_u32.to_le_bytes()); // PACK_SIZE
+            fh.extend_from_slice(&len_u32.to_le_bytes()); // UNP_SIZE
+            fh.push(3); // HOST_OS = Unix
+            fh.extend_from_slice(&file_crc.to_le_bytes());
+            fh.extend_from_slice(&0u32.to_le_bytes()); // FTIME
+            fh.push(29); // UNP_VER = 2.9
+            fh.push(0x30); // METHOD = Store
+            fh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            fh.extend_from_slice(&0x0000_81A4u32.to_le_bytes()); // ATTR
+            fh.extend_from_slice(name_bytes);
+
+            let head_crc = (crc32_ieee(&fh) & 0xFFFF) as u16;
+            out.extend_from_slice(&head_crc.to_le_bytes());
+            out.extend_from_slice(&fh);
+            out.extend_from_slice(data);
+        }
+
+        // End of archive block (type 0x7B, size 7)
+        let mut end_body = Vec::new();
+        end_body.push(0x7B);
+        end_body.extend_from_slice(&0x4000u16.to_le_bytes());
+        end_body.extend_from_slice(&7u16.to_le_bytes());
+        let end_crc = (crc32_ieee(&end_body) & 0xFFFF) as u16;
+        out.extend_from_slice(&end_crc.to_le_bytes());
+        out.extend_from_slice(&end_body);
+        out
+    }
+
+    /// Builds a valid minimal 7z archive with Copy (uncompressed) entries.
+    fn build_minimal_7z(files: &[(&str, &[u8])]) -> Vec<u8> {
+        fn push_u64_7z(out: &mut Vec<u8>, v: u64) {
+            if v < 0x80 {
+                out.push(v as u8);
+            } else if v < 0x4000 {
+                out.push(0x80 | ((v >> 8) as u8));
+                out.push((v & 0xFF) as u8);
+            } else {
+                out.push(0xC0 | ((v >> 16) as u8));
+                out.push((v & 0xFF) as u8);
+                out.push(((v >> 8) & 0xFF) as u8);
+            }
+        }
+
+        let mut packed_data = Vec::new();
+        for &(_, data) in files {
+            packed_data.extend_from_slice(data);
+        }
+
+        let mut hdr = Vec::new();
+        hdr.push(0x01); // kHeader
+        hdr.push(0x04); // kMainStreamsInfo
+
+        // kPackInfo
+        hdr.push(0x06);
+        push_u64_7z(&mut hdr, 0); // PackPos = 0
+        push_u64_7z(&mut hdr, files.len() as u64); // NumPackStreams
+        hdr.push(0x09); // kSize
+        for &(_, data) in files {
+            push_u64_7z(&mut hdr, data.len() as u64);
+        }
+        hdr.push(0x00); // kEnd PackInfo
+
+        // kUnpackInfo
+        hdr.push(0x07);
+        hdr.push(0x0B); // kFolder
+        push_u64_7z(&mut hdr, files.len() as u64); // NumFolders
+        hdr.push(0x00); // External = 0
+        for _ in files {
+            push_u64_7z(&mut hdr, 1); // NumCoders = 1
+            hdr.push(0x01); // CodecIdSize=1, simple Copy coder
+            hdr.push(0x00); // Copy codec ID = [0x00]
+        }
+        hdr.push(0x0C); // kCodersUnpackSize
+        for &(_, data) in files {
+            push_u64_7z(&mut hdr, data.len() as u64);
+        }
+        hdr.push(0x00); // kEnd UnpackInfo
+
+        // kSubStreamsInfo
+        hdr.push(0x08);
+        hdr.push(0x0A); // kCRC
+        hdr.push(0x01); // AllAreDefined = 1
+        for &(_, data) in files {
+            hdr.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+        }
+        hdr.push(0x00); // kEnd SubStreamsInfo
+        hdr.push(0x00); // kEnd MainStreamsInfo
+
+        // kFilesInfo
+        hdr.push(0x05);
+        push_u64_7z(&mut hdr, files.len() as u64);
+        // kName (0x11)
+        let mut names_payload = vec![0x00u8]; // External = 0
+        for &(name, _) in files {
+            for u in name.encode_utf16() {
+                names_payload.extend_from_slice(&u.to_le_bytes());
+            }
+            names_payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        hdr.push(0x11);
+        push_u64_7z(&mut hdr, names_payload.len() as u64);
+        hdr.extend_from_slice(&names_payload);
+        hdr.push(0x00); // kEnd FilesInfo
+        hdr.push(0x00); // kEnd Header
+
+        let next_header_offset = packed_data.len() as u64;
+        let next_header_size = hdr.len() as u64;
+        let next_header_crc = crc32_ieee(&hdr);
+
+        let mut start_hdr_body = Vec::new();
+        start_hdr_body.extend_from_slice(&next_header_offset.to_le_bytes());
+        start_hdr_body.extend_from_slice(&next_header_size.to_le_bytes());
+        start_hdr_body.extend_from_slice(&next_header_crc.to_le_bytes());
+        let start_hdr_crc = crc32_ieee(&start_hdr_body);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]); // 7z signature
+        out.extend_from_slice(&[0x00, 0x04]); // version 0.4
+        out.extend_from_slice(&start_hdr_crc.to_le_bytes());
+        out.extend_from_slice(&start_hdr_body);
+        out.extend_from_slice(&packed_data);
+        out.extend_from_slice(&hdr);
+        out
+    }
 
     #[test]
     fn opens_zip_and_reads_images_in_natural_order() {
@@ -707,15 +1172,12 @@ mod tests {
         }
 
         let limited = ArchiveContainer::open_with_limits(&zip_path, 512, 1024).unwrap();
-        // Entry 0 (4096 bytes) exceeds 512-byte budget -> LimitExceeded
         assert!(matches!(
             limited.read_bytes(0),
             Err(VfsError::LimitExceeded { .. })
         ));
-        // Entry 1 (64 bytes) is within budget -> succeeds even after previous error
         assert_eq!(limited.read_bytes(1).unwrap().as_ref(), small_payload.as_slice());
 
-        // Cover thumbnail probe also enforces the byte budget
         assert!(matches!(
             read_zip_first_image_bytes_with_limit(&zip_path, 512),
             Err(VfsError::LimitExceeded { .. })
@@ -726,5 +1188,135 @@ mod tests {
         assert_eq!(cover_ok, large_payload);
 
         let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn rar_streaming_callback_enforces_budget_and_recovers_for_next_entry() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rar_path = std::env::temp_dir().join(format!("hv_rar_limit_test_{nanos}.cbr"));
+
+        let big = vec![0xABu8; 4096];
+        let small = vec![0xCDu8; 128];
+        let rar_bytes = build_minimal_rar4(&[("1.png", &big), ("2.png", &small)]);
+        std::fs::write(&rar_path, rar_bytes).unwrap();
+
+        // Within budget: both entries read cleanly
+        let ok_arc = ArchiveContainer::open_with_limits(&rar_path, 8192, 16_384).unwrap();
+        assert_eq!(ok_arc.read_bytes(0).unwrap().as_ref(), big.as_slice());
+        assert_eq!(ok_arc.read_bytes(1).unwrap().as_ref(), small.as_slice());
+
+        // Tight budget: 4096-byte entry fails with LimitExceeded, 128-byte entry still succeeds
+        let tight = ArchiveContainer::open_with_limits(&rar_path, 512, 1024).unwrap();
+        assert!(matches!(
+            tight.read_bytes(0),
+            Err(VfsError::LimitExceeded { .. })
+        ));
+        assert_eq!(tight.read_bytes(1).unwrap().as_ref(), small.as_slice());
+
+        let _ = std::fs::remove_file(&rar_path);
+    }
+
+    #[test]
+    fn rar_callback_aborts_mid_stream_with_minus_one_when_output_exceeds_limit() {
+        let mut state = rar_stream::CallbackState {
+            buf: Vec::new(),
+            max_bytes: 100,
+            exceeded: false,
+        };
+        let chunk1 = [0xAAu8; 60];
+        let chunk2 = [0xBBu8; 60];
+
+        // First 60-byte chunk fits within 100-byte limit -> returns 0 (continue)
+        let rc1 = rar_stream::bounded_callback(
+            unrar_sys::UCM_PROCESSDATA,
+            &mut state as *mut _ as unrar_sys::LPARAM,
+            chunk1.as_ptr() as unrar_sys::LPARAM,
+            chunk1.len() as unrar_sys::LPARAM,
+        );
+        assert_eq!(rc1, 0);
+        assert!(!state.exceeded);
+        assert_eq!(state.buf.len(), 60);
+
+        // Second 60-byte chunk pushes total to 120 > 100 -> immediately aborts with -1!
+        let rc2 = rar_stream::bounded_callback(
+            unrar_sys::UCM_PROCESSDATA,
+            &mut state as *mut _ as unrar_sys::LPARAM,
+            chunk2.as_ptr() as unrar_sys::LPARAM,
+            chunk2.len() as unrar_sys::LPARAM,
+        );
+        assert_eq!(rc2, -1);
+        assert!(state.exceeded);
+        assert!(state.buf.is_empty());
+    }
+
+    #[test]
+    fn sevenz_enforces_entry_and_internal_memory_limits() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sz_path = std::env::temp_dir().join(format!("hv_7z_limit_test_{nanos}.cb7"));
+
+        let big = vec![0x11u8; 4096];
+        let small = vec![0x22u8; 64];
+        let sz_bytes = build_minimal_7z(&[("1.png", &big), ("2.png", &small)]);
+        std::fs::write(&sz_path, sz_bytes).unwrap();
+
+        // Within budget: reads both entries cleanly
+        let ok_arc =
+            ArchiveContainer::open_with_full_limits(&sz_path, 8192, 16_384, 64 * 1024).unwrap();
+        assert_eq!(ok_arc.read_bytes(0).unwrap().as_ref(), big.as_slice());
+        assert_eq!(ok_arc.read_bytes(1).unwrap().as_ref(), small.as_slice());
+
+        // Tight per-entry budget: entry 0 fails with LimitExceeded, entry 1 still succeeds
+        let tight =
+            ArchiveContainer::open_with_full_limits(&sz_path, 512, 1024, 64 * 1024).unwrap();
+        assert!(matches!(
+            tight.read_bytes(0),
+            Err(VfsError::LimitExceeded { .. })
+        ));
+        assert_eq!(tight.read_bytes(1).unwrap().as_ref(), small.as_slice());
+
+        // Zero internal memory limit must reject header parsing at open time with LimitExceeded
+        let mem_err = ArchiveContainer::open_with_full_limits(&sz_path, 8192, 16_384, 0);
+        assert!(matches!(mem_err, Err(VfsError::LimitExceeded { .. })));
+
+        let _ = std::fs::remove_file(&sz_path);
+    }
+
+    #[test]
+    fn tar_enforces_entry_byte_budget() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tar_path = std::env::temp_dir().join(format!("hv_tar_limit_test_{nanos}.cbt"));
+
+        let big = vec![0x33u8; 2048];
+        let small = vec![0x44u8; 64];
+        {
+            let f = File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(f);
+            for (name, data) in [("1.png", big.as_slice()), ("2.png", small.as_slice())] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                builder.append_data(&mut h, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let tight = ArchiveContainer::open_with_limits(&tar_path, 512, 1024).unwrap();
+        assert!(matches!(
+            tight.read_bytes(0),
+            Err(VfsError::LimitExceeded { .. })
+        ));
+        assert_eq!(tight.read_bytes(1).unwrap().as_ref(), small.as_slice());
+
+        let _ = std::fs::remove_file(&tar_path);
     }
 }

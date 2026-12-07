@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_RGBA_BYTES: usize = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_ANIM_BYTES: usize = 180 * 1024 * 1024;
 /// Default maximum number of decoded animation frames.
 pub const DEFAULT_MAX_ANIM_FRAMES: usize = 300;
+/// Default maximum uncompressed SVG/SVGZ XML document size (16 MiB).
+pub const DEFAULT_MAX_SVG_XML_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -45,6 +47,7 @@ pub struct DecodeBudget {
     pub max_rgba_bytes: usize,
     pub max_anim_bytes: usize,
     pub max_anim_frames: usize,
+    pub max_svg_xml_bytes: usize,
 }
 
 impl Default for DecodeBudget {
@@ -55,6 +58,7 @@ impl Default for DecodeBudget {
             max_rgba_bytes: DEFAULT_MAX_RGBA_BYTES,
             max_anim_bytes: DEFAULT_MAX_ANIM_BYTES,
             max_anim_frames: DEFAULT_MAX_ANIM_FRAMES,
+            max_svg_xml_bytes: DEFAULT_MAX_SVG_XML_BYTES,
         }
     }
 }
@@ -695,9 +699,14 @@ fn decode_jpeg_fast(bytes: &[u8], budget: DecodeBudget) -> Result<(u32, u32, Vec
         .set_max_width(budget.max_dimension as usize)
         .set_max_height(budget.max_dimension as usize);
     let mut decoder = JpegDecoder::new_with_options(bytes, options);
-    decoder
-        .decode_headers()
-        .map_err(|e| DecodeError::DecodeFailed(format!("{e:?}")))?;
+    decoder.decode_headers().map_err(|e| {
+        let msg = format!("{e:?}");
+        if msg.contains("TooLarge") || msg.contains("max_width") || msg.contains("max_height") {
+            DecodeError::BudgetExceeded(msg)
+        } else {
+            DecodeError::DecodeFailed(msg)
+        }
+    })?;
     let info = decoder
         .info()
         .ok_or_else(|| DecodeError::DecodeFailed("missing JPEG header info".to_string()))?;
@@ -952,5 +961,123 @@ mod tests {
         assert_eq!(decoded.height, 16);
         assert!(decoded.frame_delay_ms(0) >= 60);
         assert!(decoded.frame_delay_ms(1) >= 100);
+    }
+
+    #[test]
+    fn svgz_enforces_decompressed_xml_budget_for_full_and_thumbnail() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><desc>{}</desc><rect width="64" height="64" fill="#f5c842"/></svg>"##,
+            "A".repeat(4096)
+        );
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(svg.as_bytes()).unwrap();
+        let svgz = enc.finish().unwrap();
+
+        // Normal budget succeeds for both full decode and thumbnail
+        let full = decode_image_with_options(
+            &svgz,
+            DecodeOptions {
+                ext: Some("svgz"),
+                ..DecodeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full.format_name, "SVG");
+        let (tw, th, _) =
+            decode_thumbnail_with_budget(&svgz, Some("svgz"), 64, DecodeBudget::default()).unwrap();
+        assert_eq!((tw, th), (64, 64));
+
+        // Tight XML budget must reject SVGZ BEFORE usvg parsing for both full & thumbnail
+        let tight = DecodeBudget {
+            max_svg_xml_bytes: 512,
+            ..DecodeBudget::default()
+        };
+        assert!(matches!(
+            decode_image_with_options(
+                &svgz,
+                DecodeOptions {
+                    ext: Some("svgz"),
+                    budget: tight,
+                    ..DecodeOptions::default()
+                }
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(&svgz, Some("svgz"), 64, tight),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn jxl_rust_fallback_checks_header_and_alloc_tracker_before_rendering() {
+        // Minimal valid 44-byte JPEG XL codestream (from jxl-oxide test fixture)
+        const SAMPLE_JXL: &[u8] = &[
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
+            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
+            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
+        ];
+
+        // Normal budget decodes cleanly
+        let (w, h, rgba) =
+            extra_formats::decode_jxl_rust(SAMPLE_JXL, DecodeBudget::default()).unwrap();
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        // Tight dimension budget rejects right after incremental header parse
+        let tight = DecodeBudget {
+            max_dimension: 1,
+            max_pixels: 1,
+            max_rgba_bytes: 4,
+            ..DecodeBudget::default()
+        };
+        assert!(matches!(
+            extra_formats::decode_jxl_rust(SAMPLE_JXL, tight),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn imageio_enforces_per_frame_dimension_and_cumulative_anim_budgets() {
+        use image::{Delay, Frame, codecs::gif::GifEncoder};
+
+        let frames: Vec<Frame> = (0..4u8)
+            .map(|i| {
+                Frame::from_parts(
+                    ImageBuffer::from_pixel(32, 32, Rgba([i * 50, 100, 200, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(60, 1),
+                )
+            })
+            .collect();
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut gif_bytes);
+            enc.encode_frames(frames).unwrap();
+        }
+
+        // Tight single-frame dimension budget -> BudgetExceeded before creating CGImage
+        let tight_dim = DecodeBudget {
+            max_dimension: 16,
+            ..DecodeBudget::default()
+        };
+        assert!(matches!(
+            macos_imageio::decode_with_imageio(&gif_bytes, true, None, tight_dim),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+
+        // Cumulative anim budget allowing only 2 frames (2 * 32 * 32 * 4 = 8192 bytes)
+        let two_frame_budget = DecodeBudget {
+            max_anim_bytes: 32 * 32 * 4 * 2,
+            ..DecodeBudget::default()
+        };
+        let dec =
+            macos_imageio::decode_with_imageio(&gif_bytes, true, None, two_frame_budget).unwrap();
+        assert_eq!(1 + dec.extra_frames.len(), 2);
     }
 }

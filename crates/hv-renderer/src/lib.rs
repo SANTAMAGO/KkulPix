@@ -17,6 +17,14 @@ pub enum RenderError {
     DeviceRequest(String),
     #[error("Image dimensions {0}x{1} exceed maximum GPU texture limit ({2})")]
     TextureTooLarge(u32, u32, u32),
+    #[error(
+        "VRAM budget exceeded: requested {requested_bytes} bytes, available {available_bytes} bytes (limit {budget_bytes} bytes)"
+    )]
+    VramBudgetExceeded {
+        requested_bytes: usize,
+        available_bytes: usize,
+        budget_bytes: usize,
+    },
 }
 
 #[repr(C)]
@@ -42,8 +50,12 @@ pub struct TextureKey {
 }
 
 struct GpuImageTexture {
+    /// Original logical image dimensions (preserved for zoom, aspect ratio & Webtoon scroll).
     width: u32,
     height: u32,
+    /// Actual uploaded Metal texture dimensions (may be downscaled to stay inside VRAM cap).
+    tex_width: u32,
+    tex_height: u32,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
@@ -59,8 +71,9 @@ struct VramEntry<T> {
     value: T,
 }
 
-/// Byte-budgeted LRU texture cache that evicts non-protected entries BEFORE new GPU allocations
-/// so neither steady-state VRAM nor upload-time peak VRAM balloons on large images.
+/// Strictly hard-capped LRU texture cache (`current_bytes <= max_bytes` and `len <= max_textures`).
+/// Evicts non-protected entries BEFORE GPU allocation and returns `false` if room cannot be freed
+/// without breaking the hard cap or evicting protected textures.
 struct VramTextureCache<T> {
     entries: VecDeque<VramEntry<T>>,
     protected: Vec<TextureKey>,
@@ -112,8 +125,29 @@ impl<T> VramTextureCache<T> {
         }
     }
 
+    /// Returns the maximum bytes available for one new texture after evicting all non-protected items.
+    fn available_bytes_after_eviction(&self) -> usize {
+        let mut protected_count = 0usize;
+        let mut protected_bytes = 0usize;
+        for e in &self.entries {
+            if self.is_protected(e.key) {
+                protected_count += 1;
+                protected_bytes = protected_bytes.saturating_add(e.bytes);
+            }
+        }
+        if protected_count >= self.max_textures {
+            return 0;
+        }
+        self.max_bytes.saturating_sub(protected_bytes)
+    }
+
     /// Evicts oldest non-protected entries BEFORE allocating `incoming_bytes` on the GPU.
-    fn make_room_for(&mut self, incoming_bytes: usize) {
+    /// Returns `true` ONLY if inserting `incoming_bytes` will stay strictly within
+    /// `max_bytes` AND `max_textures`; otherwise returns `false` without over-committing.
+    fn make_room_for(&mut self, incoming_bytes: usize) -> bool {
+        if incoming_bytes > self.max_bytes {
+            return false;
+        }
         while self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes
             || self.entries.len() >= self.max_textures
         {
@@ -122,24 +156,31 @@ impl<T> VramTextureCache<T> {
                 .iter()
                 .position(|e| !self.is_protected(e.key))
             else {
-                // Only protected (currently visible) textures remain; never evict them mid-frame.
-                break;
+                // Only protected (currently visible) textures remain; refuse over-allocation.
+                return false;
             };
             if let Some(evicted) = self.entries.remove(victim_pos) {
                 self.current_bytes = self.current_bytes.saturating_sub(evicted.bytes);
             }
         }
+        self.current_bytes.saturating_add(incoming_bytes) <= self.max_bytes
+            && self.entries.len() < self.max_textures
     }
 
-    fn insert(&mut self, key: TextureKey, bytes: usize, value: T) {
+    /// Inserts a texture ONLY if it strictly satisfies the hard byte & count invariants.
+    fn insert(&mut self, key: TextureKey, bytes: usize, value: T) -> bool {
         if let Some(pos) = self.position(key)
             && let Some(prev) = self.entries.remove(pos)
         {
             self.current_bytes = self.current_bytes.saturating_sub(prev.bytes);
         }
+        if !self.make_room_for(bytes) {
+            return false;
+        }
         self.entries.push_back(VramEntry { key, bytes, value });
         self.current_bytes = self.current_bytes.saturating_add(bytes);
         self.peak_bytes = self.peak_bytes.max(self.current_bytes);
+        true
     }
 
     fn get(&self, idx: usize) -> &T {
@@ -149,6 +190,77 @@ impl<T> VramTextureCache<T> {
     fn find(&self, key: TextureKey) -> Option<&T> {
         self.entries.iter().find(|e| e.key == key).map(|e| &e.value)
     }
+}
+
+/// Computes largest aspect-ratio-preserving `(tw, th)` fitting within both `max_dim` and `max_bytes`.
+fn fit_dimensions_to_budget(w: u32, h: u32, max_dim: u32, max_bytes: usize) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || max_dim == 0 || max_bytes < 4 {
+        return None;
+    }
+    let max_pixels = (max_bytes / 4) as f64;
+    let wf = w as f64;
+    let hf = h as f64;
+    let dim_scale = (max_dim as f64 / wf).min(max_dim as f64 / hf).min(1.0);
+    let pix_scale = (max_pixels / (wf * hf)).sqrt().min(1.0);
+    let scale = dim_scale.min(pix_scale);
+
+    let mut tw = ((wf * scale).floor() as u32).clamp(1, max_dim);
+    let mut th = ((hf * scale).floor() as u32).clamp(1, max_dim);
+
+    // Guard against rounding pushing `tw * th * 4` 1 row over `max_bytes`
+    while (tw as usize).saturating_mul(th as usize).saturating_mul(4) > max_bytes {
+        if tw >= th && tw > 1 {
+            tw -= 1;
+        } else if th > 1 {
+            th -= 1;
+        } else {
+            return None;
+        }
+    }
+    Some((tw, th))
+}
+
+/// Fast bilinear downscaler for RGBA8 images so oversized or multi-page Webtoon images
+/// remain visible while strictly respecting the 256 MiB Metal VRAM cap.
+fn downscale_rgba8(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let dw_u = dw as usize;
+    let dh_u = dh as usize;
+    let mut dst = vec![0u8; dw_u * dh_u * 4];
+    if sw_u == 0 || sh_u == 0 || src.len() < sw_u * sh_u * 4 {
+        return dst;
+    }
+
+    let x_scale = sw as f32 / dw as f32;
+    let y_scale = sh as f32 / dh as f32;
+
+    for dy in 0..dh_u {
+        let sy_f = ((dy as f32 + 0.5) * y_scale - 0.5).clamp(0.0, (sh_u - 1) as f32);
+        let y0 = sy_f.floor() as usize;
+        let y1 = (y0 + 1).min(sh_u - 1);
+        let wy = sy_f - y0 as f32;
+
+        for dx in 0..dw_u {
+            let sx_f = ((dx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, (sw_u - 1) as f32);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw_u - 1);
+            let wx = sx_f - x0 as f32;
+
+            let i00 = (y0 * sw_u + x0) * 4;
+            let i10 = (y0 * sw_u + x1) * 4;
+            let i01 = (y1 * sw_u + x0) * 4;
+            let i11 = (y1 * sw_u + x1) * 4;
+            let out_i = (dy * dw_u + dx) * 4;
+
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                dst[out_i + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
 }
 
 /// Result of attempting to render a single frame.
@@ -483,35 +595,136 @@ impl GpuRenderer {
         self.textures.position(key).is_some()
     }
 
-    /// Uploads a decoded RGBA8 image to a Metal texture if not already resident in VRAM,
-    /// evicting non-protected LRU textures BEFORE allocating to stay within the VRAM byte budget.
+    /// Background neighbor pre-upload: skips silently when VRAM cannot accommodate the full-res
+    /// texture without disturbing protected active textures or exceeding the 256 MiB / 12-item cap.
+    pub fn try_ensure_texture_prefetch(&mut self, key: TextureKey, image: &DecodedImage) -> bool {
+        if self.textures.touch(key) {
+            return true;
+        }
+        if image.width == 0
+            || image.height == 0
+            || image.width > self.max_texture_dim
+            || image.height > self.max_texture_dim
+        {
+            return false;
+        }
+        let tex_bytes = (image.width as usize)
+            .saturating_mul(image.height as usize)
+            .saturating_mul(4);
+        if !self.textures.make_room_for(tex_bytes) {
+            return false;
+        }
+        self.upload_texture_raw(
+            key,
+            image.width,
+            image.height,
+            image.width,
+            image.height,
+            &image.rgba,
+        )
+    }
+
+    /// Uploads a decoded RGBA8 image for active display, strictly enforcing the 256 MiB / 12-item
+    /// VRAM hard cap. If the image exceeds `slot_max_bytes` or remaining VRAM, automatically
+    /// uploads a display-scaled copy while preserving original logical dimensions.
     pub fn ensure_texture(
         &mut self,
         key: TextureKey,
         image: &DecodedImage,
     ) -> Result<(), RenderError> {
+        self.ensure_texture_for_display(key, image, None)
+    }
+
+    pub fn ensure_texture_for_display(
+        &mut self,
+        key: TextureKey,
+        image: &DecodedImage,
+        slot_max_bytes: Option<usize>,
+    ) -> Result<(), RenderError> {
         if self.textures.touch(key) {
             return Ok(());
         }
-
-        if image.width > self.max_texture_dim || image.height > self.max_texture_dim {
-            return Err(RenderError::TextureTooLarge(
-                image.width,
-                image.height,
-                self.max_texture_dim,
-            ));
+        if image.width == 0 || image.height == 0 {
+            return Err(RenderError::TextureTooLarge(0, 0, self.max_texture_dim));
         }
 
-        let tex_bytes = (image.width as usize)
+        let raw_bytes = (image.width as usize)
             .saturating_mul(image.height as usize)
             .saturating_mul(4);
+        let budget_cap = slot_max_bytes
+            .unwrap_or(self.textures.max_bytes)
+            .min(self.textures.max_bytes);
 
-        // Evict oldest non-protected textures BEFORE allocating the new Metal texture!
-        self.textures.make_room_for(tex_bytes);
+        // Fast path: upload at full native resolution when it fits within GPU dim & VRAM cap.
+        if image.width <= self.max_texture_dim
+            && image.height <= self.max_texture_dim
+            && raw_bytes <= budget_cap
+            && self.textures.make_room_for(raw_bytes)
+            && self.upload_texture_raw(
+                key,
+                image.width,
+                image.height,
+                image.width,
+                image.height,
+                &image.rgba,
+            )
+        {
+            return Ok(());
+        }
+
+        // Display-downscale fallback: fit within available VRAM after evicting non-protected items.
+        let avail = self
+            .textures
+            .available_bytes_after_eviction()
+            .min(budget_cap);
+        let Some((tw, th)) =
+            fit_dimensions_to_budget(image.width, image.height, self.max_texture_dim, avail)
+        else {
+            return Err(RenderError::VramBudgetExceeded {
+                requested_bytes: raw_bytes,
+                available_bytes: avail,
+                budget_bytes: self.textures.max_bytes,
+            });
+        };
+
+        let scaled_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+        if !self.textures.make_room_for(scaled_bytes) {
+            return Err(RenderError::VramBudgetExceeded {
+                requested_bytes: scaled_bytes,
+                available_bytes: avail,
+                budget_bytes: self.textures.max_bytes,
+            });
+        }
+
+        let scaled_rgba = downscale_rgba8(&image.rgba, image.width, image.height, tw, th);
+        if self.upload_texture_raw(key, image.width, image.height, tw, th, &scaled_rgba) {
+            Ok(())
+        } else {
+            Err(RenderError::VramBudgetExceeded {
+                requested_bytes: scaled_bytes,
+                available_bytes: avail,
+                budget_bytes: self.textures.max_bytes,
+            })
+        }
+    }
+
+    fn upload_texture_raw(
+        &mut self,
+        key: TextureKey,
+        orig_w: u32,
+        orig_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let tex_bytes = (tex_w as usize).saturating_mul(tex_h as usize).saturating_mul(4);
+        if !self.textures.make_room_for(tex_bytes) {
+            return false;
+        }
 
         let extent = wgpu::Extent3d {
-            width: image.width,
-            height: image.height,
+            width: tex_w,
+            height: tex_h,
             depth_or_array_layers: 1,
         };
 
@@ -533,11 +746,11 @@ impl GpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &image.rgba,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * image.width),
-                rows_per_image: Some(image.height),
+                bytes_per_row: Some(4 * tex_w),
+                rows_per_image: Some(tex_h),
             },
             extent,
         );
@@ -562,14 +775,14 @@ impl GpuRenderer {
             key,
             tex_bytes,
             GpuImageTexture {
-                width: image.width,
-                height: image.height,
+                width: orig_w,
+                height: orig_h,
+                tex_width: tex_w,
+                tex_height: tex_h,
                 texture,
                 bind_group,
             },
-        );
-
-        Ok(())
+        )
     }
 
     /// Updates pixels in an already-resident Metal texture without reallocating (for smooth animation frames).
@@ -577,32 +790,51 @@ impl GpuRenderer {
         let Some(tex) = self.textures.find(key) else {
             return;
         };
-        let expected = (tex.width as usize)
+        let orig_expected = (tex.width as usize)
             .saturating_mul(tex.height as usize)
             .saturating_mul(4);
-        if rgba.len() != expected {
+        if rgba.len() != orig_expected {
             return;
         }
         let extent = wgpu::Extent3d {
-            width: tex.width,
-            height: tex.height,
+            width: tex.tex_width,
+            height: tex.tex_height,
             depth_or_array_layers: 1,
         };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * tex.width),
-                rows_per_image: Some(tex.height),
-            },
-            extent,
-        );
+        if tex.tex_width == tex.width && tex.tex_height == tex.height {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * tex.tex_width),
+                    rows_per_image: Some(tex.tex_height),
+                },
+                extent,
+            );
+        } else {
+            let scaled = downscale_rgba8(rgba, tex.width, tex.height, tex.tex_width, tex.tex_height);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &scaled,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * tex.tex_width),
+                    rows_per_image: Some(tex.tex_height),
+                },
+                extent,
+            );
+        }
     }
 
     /// Renders the active image(s) (if any) followed by the egui overlay in a single Metal pass.
@@ -681,7 +913,7 @@ impl GpuRenderer {
                         let uniforms = ImageUniforms {
                             viewport_size: [vw as f32, vh as f32],
                             display_size: [disp_w as f32, disp_h as f32],
-                            raw_size: [tex.width as f32, tex.height as f32],
+                            raw_size: [tex.tex_width as f32, tex.tex_height as f32],
                             pan: [view_state.pan_x, view_state.pan_y],
                             uv_matrix: slot.combined_matrix.as_f32_array(),
                             bg_color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
@@ -746,7 +978,7 @@ impl GpuRenderer {
                         let u_left = ImageUniforms {
                             viewport_size: [vw as f32, vh as f32],
                             display_size: [lw as f32, lh as f32],
-                            raw_size: [l_tex.width as f32, l_tex.height as f32],
+                            raw_size: [l_tex.tex_width as f32, l_tex.tex_height as f32],
                             pan: [view_state.pan_x + l_offset_x, view_state.pan_y],
                             uv_matrix: left.combined_matrix.as_f32_array(),
                             bg_color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
@@ -758,7 +990,7 @@ impl GpuRenderer {
                         let u_right = ImageUniforms {
                             viewport_size: [vw as f32, vh as f32],
                             display_size: [rw as f32, rh as f32],
-                            raw_size: [r_tex.width as f32, r_tex.height as f32],
+                            raw_size: [r_tex.tex_width as f32, r_tex.tex_height as f32],
                             pan: [view_state.pan_x + r_offset_x, view_state.pan_y],
                             uv_matrix: right.combined_matrix.as_f32_array(),
                             bg_color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
@@ -797,7 +1029,7 @@ impl GpuRenderer {
                         let uniforms = ImageUniforms {
                             viewport_size: [vw as f32, vh as f32],
                             display_size: [disp_w as f32, disp_h as f32],
-                            raw_size: [tex.width as f32, tex.height as f32],
+                            raw_size: [tex.tex_width as f32, tex.tex_height as f32],
                             pan: [quad.offset_x, quad.offset_y],
                             uv_matrix: quad.combined_matrix.as_f32_array(),
                             bg_color: [bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0],
@@ -888,9 +1120,9 @@ mod tests {
 
     #[test]
     fn vram_cache_evicts_before_insert_and_protects_active_textures() {
-        // 256 MiB budget, 12 texture cap; each 4096x4096 RGBA texture = 64 MiB
-        let tex_bytes = 4096 * 4096 * 4;
-        let mut cache = VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let tex_bytes = 4096 * 4096 * 4; // 64 MiB each
+        let mut cache =
+            VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
 
         let active_key = TextureKey {
             generation: 1,
@@ -903,15 +1135,96 @@ mod tests {
                 generation: 1,
                 index: i,
             };
-            cache.make_room_for(tex_bytes);
-            cache.insert(key, tex_bytes, i as u32);
+            assert!(cache.insert(key, tex_bytes, i as u32));
         }
 
-        // Steady-state AND peak VRAM bytes must NEVER exceed 256 MiB (4 × 64 MiB),
-        // unlike count-only 12 × 64 MiB = 768 MiB!
         assert_eq!(cache.current_bytes, 256 * 1024 * 1024);
         assert_eq!(cache.peak_bytes, 256 * 1024 * 1024);
-        // Active protected texture must still be resident
         assert!(cache.position(active_key).is_some());
+    }
+
+    #[test]
+    fn vram_cache_refuses_allocation_when_protected_entries_fill_budget() {
+        let tex_bytes = 64 * 1024 * 1024; // 64 MiB each
+        let mut cache =
+            VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+
+        let protected: Vec<TextureKey> = (0..4)
+            .map(|i| TextureKey {
+                generation: 1,
+                index: i,
+            })
+            .collect();
+        cache.set_protected(&protected);
+
+        for (i, &key) in protected.iter().enumerate() {
+            assert!(cache.insert(key, tex_bytes, i as u32));
+        }
+        assert_eq!(cache.current_bytes, 256 * 1024 * 1024);
+
+        // Attempting to add a 5th 64 MiB texture MUST fail instead of pushing cache to 320 MiB!
+        let extra = TextureKey {
+            generation: 1,
+            index: 4,
+        };
+        assert!(!cache.make_room_for(tex_bytes));
+        assert!(!cache.insert(extra, tex_bytes, 4));
+        assert_eq!(cache.current_bytes, 256 * 1024 * 1024);
+        assert_eq!(cache.peak_bytes, 256 * 1024 * 1024);
+        for &key in &protected {
+            assert!(cache.position(key).is_some());
+        }
+    }
+
+    #[test]
+    fn vram_cache_refuses_oversized_single_texture_and_downscales_cleanly() {
+        let mut cache =
+            VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let oversized = 300 * 1024 * 1024; // 300 MiB > 256 MiB cap
+        let key = TextureKey {
+            generation: 1,
+            index: 0,
+        };
+        assert!(!cache.make_room_for(oversized));
+        assert!(!cache.insert(key, oversized, 0));
+        assert_eq!(cache.current_bytes, 0);
+        assert_eq!(cache.peak_bytes, 0);
+
+        // Display downscale calculation fits a 10000x8000 (320 MiB) image strictly inside 256 MiB
+        let (tw, th) = fit_dimensions_to_budget(10_000, 8_000, 16_384, DEFAULT_MAX_VRAM_BYTES)
+            .expect("should fit via downscale");
+        let scaled_bytes = (tw as usize) * (th as usize) * 4;
+        assert!(scaled_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        assert!(cache.insert(key, scaled_bytes, 0));
+        assert!(cache.current_bytes <= DEFAULT_MAX_VRAM_BYTES);
+    }
+
+    #[test]
+    fn vram_cache_holds_eight_webtoon_pages_simultaneously_within_budget() {
+        let mut cache =
+            VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let keys: Vec<TextureKey> = (0..8)
+            .map(|i| TextureKey {
+                generation: 1,
+                index: i,
+            })
+            .collect();
+        cache.set_protected(&keys);
+
+        let per_slot = DEFAULT_MAX_VRAM_BYTES / keys.len(); // 32 MiB each
+        for (i, &key) in keys.iter().enumerate() {
+            let (tw, th) = fit_dimensions_to_budget(4096, 4096, 16_384, per_slot).unwrap();
+            let bytes = (tw as usize) * (th as usize) * 4;
+            assert!(bytes <= per_slot);
+            assert!(cache.insert(key, bytes, i as u32));
+        }
+
+        // All 8 visible Webtoon pages must remain resident simultaneously with zero evictions
+        assert_eq!(cache.entries.len(), 8);
+        assert!(cache.current_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        assert!(cache.peak_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        for &key in &keys {
+            assert!(cache.position(key).is_some());
+        }
     }
 }

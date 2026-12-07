@@ -32,9 +32,15 @@ pub fn parse_ai_metadata(bytes: &[u8]) -> Option<AiGenerationInfo> {
     None
 }
 
+/// Maximum decompressed or raw bytes accepted for a single PNG metadata chunk (4 MiB).
+const MAX_TEXT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total metadata bytes accumulated across all PNG text chunks (8 MiB).
+const MAX_TOTAL_METADATA_BYTES: usize = 8 * 1024 * 1024;
+
 fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut pos = 8usize;
+    let mut total_bytes = 0usize;
 
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
@@ -48,28 +54,37 @@ fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
             break;
         }
         let data = &bytes[data_start..data_end];
+        let remaining = MAX_TOTAL_METADATA_BYTES.saturating_sub(total_bytes);
 
         match chunk_type {
-            b"tEXt" => {
+            b"tEXt" if remaining > 0 => {
                 if let Some(nul) = data.iter().position(|&b| b == 0) {
-                    let key = String::from_utf8_lossy(&data[..nul]).into_owned();
-                    let val = decode_latin1_or_utf8(&data[nul + 1..]);
-                    map.insert(key, val);
+                    let payload = &data[nul + 1..];
+                    if payload.len() <= MAX_TEXT_CHUNK_BYTES && payload.len() <= remaining {
+                        let key = String::from_utf8_lossy(&data[..nul]).into_owned();
+                        let val = decode_latin1_or_utf8(payload);
+                        total_bytes = total_bytes.saturating_add(key.len() + val.len());
+                        map.insert(key, val);
+                    }
                 }
             }
-            b"zTXt" => {
+            b"zTXt" if remaining > 0 => {
                 if let Some(nul) = data.iter().position(|&b| b == 0)
                     && nul + 2 <= data.len()
                     && data[nul + 1] == 0
                 {
                     let key = String::from_utf8_lossy(&data[..nul]).into_owned();
-                    if let Some(val) = zlib_decompress_string(&data[nul + 2..]) {
+                    let limit = MAX_TEXT_CHUNK_BYTES.min(remaining);
+                    if let Some(val) = zlib_decompress_string(&data[nul + 2..], limit) {
+                        total_bytes = total_bytes.saturating_add(key.len() + val.len());
                         map.insert(key, val);
                     }
                 }
             }
-            b"iTXt" => {
-                if let Some((key, val)) = parse_itxt_chunk(data) {
+            b"iTXt" if remaining > 0 => {
+                let limit = MAX_TEXT_CHUNK_BYTES.min(remaining);
+                if let Some((key, val)) = parse_itxt_chunk(data, limit) {
+                    total_bytes = total_bytes.saturating_add(key.len() + val.len());
                     map.insert(key, val);
                 }
             }
@@ -83,7 +98,7 @@ fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
     map
 }
 
-fn parse_itxt_chunk(data: &[u8]) -> Option<(String, String)> {
+fn parse_itxt_chunk(data: &[u8], max_bytes: usize) -> Option<(String, String)> {
     let nul1 = data.iter().position(|&b| b == 0)?;
     let key = String::from_utf8_lossy(&data[..nul1]).into_owned();
     if nul1 + 3 > data.len() {
@@ -98,22 +113,22 @@ fn parse_itxt_chunk(data: &[u8]) -> Option<(String, String)> {
     let text_bytes = &rest[nul3 + 1..];
 
     let val = if comp_flag == 1 && comp_method == 0 {
-        zlib_decompress_string(text_bytes)?
-    } else {
+        zlib_decompress_string(text_bytes, max_bytes)?
+    } else if text_bytes.len() <= max_bytes {
         String::from_utf8_lossy(text_bytes).into_owned()
+    } else {
+        return None;
     };
     Some((key, val))
 }
 
-fn zlib_decompress_string(compressed: &[u8]) -> Option<String> {
-    let mut decoder = ZlibDecoder::new(compressed);
+fn zlib_decompress_string(compressed: &[u8], max_bytes: usize) -> Option<String> {
+    let mut decoder = ZlibDecoder::new(compressed).take((max_bytes as u64).saturating_add(1));
     let mut buf = Vec::new();
-    // Cap decompressed metadata at 4MB to avoid decompression bombs
-    decoder
-        .by_ref()
-        .take(4 * 1024 * 1024)
-        .read_to_end(&mut buf)
-        .ok()?;
+    decoder.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
