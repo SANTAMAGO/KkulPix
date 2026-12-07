@@ -1199,6 +1199,134 @@ mod tests {
     }
 
     #[test]
+    fn svg_rejects_double_gzip_and_non_utf8_without_usvg_re_decompression() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        fn b64_encode(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        }
+
+        let red_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#ff0000"/></svg>"##;
+        let single_gz = gzip_bytes(red_svg);
+        let double_gz = gzip_bytes(&single_gz);
+
+        // 1. Single-gzipped top-level SVGZ still renders red pixels in both full & thumbnail
+        let ok_full = decode_image_with_ext(&single_gz, Some("svgz")).unwrap();
+        assert!(ok_full.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200));
+        let (tw, th, thumb_rgba) =
+            decode_thumbnail_with_budget(&single_gz, Some("svgz"), 32, DecodeBudget::default())
+                .unwrap();
+        assert_eq!((tw, th), (32, 32));
+        assert!(thumb_rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200));
+
+        // 2. Double-gzipped top-level SVGZ must FAIL with DecodeFailed (not decompressed a second
+        //    time by usvg::Tree::from_data) for both full decode and thumbnail!
+        assert!(matches!(
+            decode_image_with_options(
+                &double_gz,
+                DecodeOptions {
+                    ext: Some("svgz"),
+                    ..DecodeOptions::default()
+                }
+            ),
+            Err(DecodeError::DecodeFailed(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(&double_gz, Some("svgz"), 32, DecodeBudget::default()),
+            Err(DecodeError::DecodeFailed(_))
+        ));
+
+        // 3. Invalid UTF-8 top-level SVG fails with DecodeFailed (full & thumbnail)
+        let bad_utf8_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><desc>\xFF\xFE</desc></svg>";
+        assert!(matches!(
+            decode_image_with_ext(bad_utf8_svg, Some("svg")),
+            Err(DecodeError::DecodeFailed(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(bad_utf8_svg, Some("svg"), 32, DecodeBudget::default()),
+            Err(DecodeError::DecodeFailed(_))
+        ));
+
+        // 4. Double-gzipped embedded `data:image/svg+xml` must NOT be decompressed by usvg
+        //    (outer black SVG renders with zero red pixels in both full & thumbnail), while
+        //    a single-gzipped embedded SVGZ DOES render red pixels!
+        let outer_with_single_gz_embed = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                <rect width="32" height="32" fill="#000000"/>
+                <image href="data:image/svg+xml;base64,{}" width="32" height="32"/>
+            </svg>"##,
+            b64_encode(&single_gz)
+        );
+        let ok_embed = decode_image_with_ext(outer_with_single_gz_embed.as_bytes(), Some("svg")).unwrap();
+        assert!(
+            ok_embed.rgba.as_chunks::<4>().0.iter().any(|px| px[0] > 200),
+            "single-gzipped embedded SVGZ must still render"
+        );
+
+        let outer_with_double_gz_embed = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                <rect width="32" height="32" fill="#000000"/>
+                <image href="data:image/svg+xml;base64,{}" width="32" height="32"/>
+            </svg>"##,
+            b64_encode(&double_gz)
+        );
+        let blocked_full =
+            decode_image_with_ext(outer_with_double_gz_embed.as_bytes(), Some("svg")).unwrap();
+        assert!(
+            !blocked_full
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 10),
+            "double-gzipped embedded SVG must NOT be re-decompressed by usvg"
+        );
+        let (_, _, blocked_thumb) = decode_thumbnail_with_budget(
+            outer_with_double_gz_embed.as_bytes(),
+            Some("svg"),
+            32,
+            DecodeBudget::default(),
+        )
+        .unwrap();
+        assert!(
+            !blocked_thumb
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 10),
+            "double-gzipped embedded SVG must NOT be re-decompressed in thumbnail path"
+        );
+    }
+
+    #[test]
     fn jxl_rust_fallback_checks_header_and_alloc_tracker_before_rendering() {
         // Minimal valid 44-byte JPEG XL codestream (from jxl-oxide test fixture)
         const SAMPLE_JXL: &[u8] = &[

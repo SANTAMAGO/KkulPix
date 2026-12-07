@@ -184,6 +184,25 @@ impl SvgBudgetTracker {
             Ok(Cow::Borrowed(bytes))
         }
     }
+
+    /// Consumes XML within the shared budget and validates that the resulting bytes are strictly
+    /// valid UTF-8 so callers only ever invoke `usvg::Tree::from_str` (never `from_data`, which
+    /// could perform an unbounded second gzip decompression outside `SvgBudgetTracker`).
+    fn consume_xml_utf8<'a>(
+        &self,
+        bytes: &'a [u8],
+        context: &str,
+    ) -> Result<Cow<'a, str>, DecodeError> {
+        let xml = self.consume_xml(bytes, context)?;
+        match xml {
+            Cow::Borrowed(slice) => std::str::from_utf8(slice)
+                .map(Cow::Borrowed)
+                .map_err(|e| DecodeError::DecodeFailed(format!("{context} is not valid UTF-8: {e}"))),
+            Cow::Owned(vec) => String::from_utf8(vec)
+                .map(Cow::Owned)
+                .map_err(|e| DecodeError::DecodeFailed(format!("{context} is not valid UTF-8: {e}"))),
+        }
+    }
 }
 
 fn sniff_raster_image_kind(data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
@@ -222,12 +241,12 @@ fn load_bounded_sub_svg(
         return None;
     }
 
-    let xml = match tracker.consume_xml(data, "embedded SVG XML") {
+    let xml = match tracker.consume_xml_utf8(data, "embedded SVG XML") {
         Ok(xml) => xml,
         Err(_) => return None,
     };
 
-    let tree = resvg::usvg::Tree::from_data(&xml, opts).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&xml, opts).ok()?;
     if tracker.is_exceeded() {
         return None;
     }
@@ -237,7 +256,8 @@ fn load_bounded_sub_svg(
 /// Decodes SVG / SVGZ into crisp Retina-ready RGBA8 via `resvg`.
 /// Enforces a single shared cumulative XML size cap (`budget.max_svg_xml_bytes`) and finite
 /// nesting depth (`MAX_SVG_NESTING_DEPTH`) across the top-level SVG and all embedded `data:`
-/// sub-SVGs, blocks all external/local filesystem `<image href="...">` lookups while preserving
+/// sub-SVGs, validates UTF-8 before passing XML to `usvg::Tree::from_str` (never `from_data`),
+/// blocks all external/local filesystem `<image href="...">` lookups while preserving
 /// embedded `data:` URI raster and SVG images, and validates output pixmap dimensions against `budget`.
 pub fn decode_svg(
     bytes: &[u8],
@@ -245,7 +265,7 @@ pub fn decode_svg(
     target_max_edge: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     let tracker = Arc::new(SvgBudgetTracker::new(budget.max_svg_xml_bytes));
-    let xml = tracker.consume_xml(bytes, "top-level SVG XML")?;
+    let xml = tracker.consume_xml_utf8(bytes, "top-level SVG XML")?;
 
     static FONT_DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     let fontdb = FONT_DB.get_or_init(|| {
@@ -291,7 +311,7 @@ pub fn decode_svg(
         }
     });
 
-    let tree_result = resvg::usvg::Tree::from_data(&xml, &options);
+    let tree_result = resvg::usvg::Tree::from_str(&xml, &options);
     if let Some(reason) = tracker.take_exceeded_reason() {
         return Err(DecodeError::BudgetExceeded(reason));
     }
