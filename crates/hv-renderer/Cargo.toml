@@ -1,0 +1,15 @@
+[package]
+name = "hv-renderer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hv-core.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+winit.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

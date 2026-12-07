@@ -1,0 +1,12 @@
+[package]
+name = "hv-decoder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hv-core.workspace = true
+zune-jpeg.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

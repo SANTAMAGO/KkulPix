@@ -1,0 +1,13 @@
+[package]
+name = "hv-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hv-core.workspace = true
+hv-vfs.workspace = true
+hv-decoder.workspace = true
+lru.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true

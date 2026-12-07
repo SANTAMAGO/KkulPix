@@ -1,0 +1,79 @@
+use std::path::Path;
+
+/// File extensions supported by the image decoder pipeline.
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico",
+    "pnm", "pbm", "pgm", "ppm", "qoi", "dds",
+];
+
+/// Archive extensions supported for direct zero-extraction viewing.
+pub const SUPPORTED_ARCHIVE_EXTENSIONS: &[&str] = &[
+    "zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt",
+];
+
+/// Returns true if the given path has a supported image file extension (case-insensitive).
+pub fn is_supported_image(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    SUPPORTED_IMAGE_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns true if the given path has a supported archive file extension (case-insensitive).
+pub fn is_supported_archive(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    SUPPORTED_ARCHIVE_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns true if an entry path inside an archive is a valid visible image
+/// (filters out macOS `__MACOSX/` metadata and dotfiles like `._image.jpg`).
+pub fn is_archive_image_entry(entry_name: &str) -> bool {
+    let normalized = entry_name.replace('\\', "/");
+    if normalized.ends_with('/') {
+        return false;
+    }
+    for segment in normalized.split('/') {
+        if segment == "__MACOSX" || segment.starts_with('.') {
+            return false;
+        }
+    }
+    is_supported_image(Path::new(&normalized))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_checks_are_case_insensitive() {
+        assert!(is_supported_image(Path::new("photo.JPG")));
+        assert!(is_supported_image(Path::new("/tmp/comic/001.WebP")));
+        assert!(is_supported_image(Path::new("sprite.png")));
+        assert!(!is_supported_image(Path::new("notes.txt")));
+        assert!(!is_supported_image(Path::new("no_extension")));
+
+        assert!(is_supported_archive(Path::new("vol01.ZIP")));
+        assert!(is_supported_archive(Path::new("manga.cbz")));
+        assert!(is_supported_archive(Path::new("book.RAR")));
+        assert!(is_supported_archive(Path::new("book.cbr")));
+        assert!(is_supported_archive(Path::new("pack.7z")));
+        assert!(is_supported_archive(Path::new("pack.tar")));
+        assert!(!is_supported_archive(Path::new("photo.jpg")));
+    }
+
+    #[test]
+    fn archive_entry_filter_ignores_macos_metadata() {
+        assert!(is_archive_image_entry("ch01/001.jpg"));
+        assert!(is_archive_image_entry("002.PNG"));
+        assert!(!is_archive_image_entry("__MACOSX/ch01/._001.jpg"));
+        assert!(!is_archive_image_entry("._001.jpg"));
+        assert!(!is_archive_image_entry("ch01/"));
+        assert!(!is_archive_image_entry("ch01/readme.txt"));
+    }
+}
