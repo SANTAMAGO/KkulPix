@@ -23,10 +23,10 @@ pub fn parse_ai_metadata(bytes: &[u8]) -> Option<AiGenerationInfo> {
     }
 
     // 2. EXIF UserComment (used by A1111/Forge when saving JPEG or WebP)
-    if let Some(comment) = extract_exif_user_comment(bytes) {
-        if let Some(info) = parse_text_payload(&comment) {
-            return Some(info);
-        }
+    if let Some(comment) = extract_exif_user_comment(bytes)
+        && let Some(info) = parse_text_payload(&comment)
+    {
+        return Some(info);
     }
 
     None
@@ -163,7 +163,9 @@ fn decode_utf16_auto(bytes: &[u8]) -> Option<String> {
     }
     let big_endian = even_zeros >= odd_zeros;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             if big_endian {
                 u16::from_be_bytes([c[0], c[1]])
@@ -183,10 +185,10 @@ fn decode_utf16_auto(bytes: &[u8]) -> Option<String> {
 
 fn parse_from_png_chunks(chunks: &HashMap<String, String>) -> Option<AiGenerationInfo> {
     // 1. Automatic1111 / Forge / SD.Next (`parameters` chunk)
-    if let Some(params) = chunks.get("parameters") {
-        if let Some(info) = parse_a1111_parameters(params) {
-            return Some(info);
-        }
+    if let Some(params) = chunks.get("parameters")
+        && let Some(info) = parse_a1111_parameters(params)
+    {
+        return Some(info);
     }
 
     // 2. NovelAI (`Software: NovelAI` + `Description` + `Comment` JSON)
@@ -239,10 +241,10 @@ fn parse_from_png_chunks(chunks: &HashMap<String, String>) -> Option<AiGeneratio
     }
 
     // 3. ComfyUI (`prompt` JSON chunk)
-    if let Some(prompt_json) = chunks.get("prompt") {
-        if let Some(info) = parse_comfyui_json(prompt_json) {
-            return Some(info);
-        }
+    if let Some(prompt_json) = chunks.get("prompt")
+        && let Some(info) = parse_comfyui_json(prompt_json)
+    {
+        return Some(info);
     }
 
     // 4. Generic `Description` if it looks like A1111 parameters
@@ -445,7 +447,7 @@ fn extract_json_scalar_field(json: &str, key: &str) -> Option<String> {
     }
     // Number or boolean literal
     let end = after
-        .find(|c: char| matches!(c, ',' | '}' | ']' | '\n' | '\r' | ' '))
+        .find([',', '}', ']', '\n', '\r', ' '])
         .unwrap_or(after.len());
     let token = after[..end].trim();
     if token.is_empty() || token.starts_with('[') || token.starts_with('{') {

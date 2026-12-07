@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 hv-core.workspace = true
 alphanumeric-sort.workspace = true
-memmap2.workspace = true
 zip.workspace = true
 unrar.workspace = true
 sevenz-rust2.workspace = true

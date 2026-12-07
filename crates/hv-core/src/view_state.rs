@@ -268,6 +268,7 @@ impl ViewState {
     }
 
     /// Zooms smoothly by `factor` anchored at physical cursor coordinates `(cursor_x, cursor_y)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn zoom_at(
         &mut self,
         factor: f32,
@@ -358,10 +359,12 @@ mod tests {
 
     #[test]
     fn clamp_pan_centers_small_image() {
-        let mut vs = ViewState::default();
-        vs.fit_mode = FitMode::Original100;
-        vs.pan_x = 200.0;
-        vs.pan_y = -150.0;
+        let mut vs = ViewState {
+            fit_mode: FitMode::Original100,
+            pan_x: 200.0,
+            pan_y: -150.0,
+            ..ViewState::default()
+        };
         vs.clamp_pan(400, 300, 1000, 800);
         assert_eq!(vs.pan_x, 0.0);
         assert_eq!(vs.pan_y, 0.0);

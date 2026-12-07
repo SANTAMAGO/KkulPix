@@ -129,3 +129,85 @@ pub fn current_monitor_color_profile(
 ) -> Option<MonitorColorProfile> {
     None
 }
+
+/// Atomically renames `from` to `to`, failing with `ErrorKind::AlreadyExists` if `to` already exists.
+/// On macOS, uses the kernel `renamex_np(..., RENAME_EXCL)` syscall so existing files can never be
+/// silently overwritten even under concurrent access.
+#[cfg(target_os = "macos")]
+pub fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    let c_from = CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Source path contains interior NUL byte",
+        )
+    })?;
+    let c_to = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Destination path contains interior NUL byte",
+        )
+    })?;
+
+    let rc = unsafe { renamex_np(c_from.as_ptr(), c_to.as_ptr(), RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Destination file already exists",
+        ));
+    }
+    std::fs::rename(from, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn rename_without_overwrite_preserves_existing_file_and_succeeds_when_free() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_rename_test_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file_a = dir.join("a.txt");
+        let file_b = dir.join("b.txt");
+        let file_c = dir.join("c.txt");
+        std::fs::write(&file_a, b"original-A").unwrap();
+        std::fs::write(&file_b, b"original-B").unwrap();
+
+        // Collision must fail atomically with AlreadyExists and preserve both files untouched.
+        let err = rename_without_overwrite(&file_a, &file_b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file_a).unwrap(), b"original-A");
+        assert_eq!(std::fs::read(&file_b).unwrap(), b"original-B");
+
+        // Non-colliding rename must succeed.
+        rename_without_overwrite(&file_a, &file_c).unwrap();
+        assert!(!file_a.exists());
+        assert_eq!(std::fs::read(&file_c).unwrap(), b"original-A");
+        assert_eq!(std::fs::read(&file_b).unwrap(), b"original-B");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

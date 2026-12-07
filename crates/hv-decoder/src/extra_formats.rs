@@ -1,9 +1,12 @@
 //! Specialized decoders for SVG, PSD, JXL (pure Rust fallback), EXR/HDR ACES tone-mapping,
 //! and Clip Studio Paint (`.clip`) composite preview extraction via system `libsqlite3`.
 
-use crate::DecodeError;
+use crate::{DecodeBudget, DecodeError};
 use std::io::Cursor;
 use std::sync::OnceLock;
+
+/// Maximum embedded PNG preview size extracted from a `.clip` SQLite database (64 MiB).
+pub const MAX_CLIP_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 
 /// Checks if bytes look like a Clip Studio Paint (`.clip`) container (`CSFCHUNK`).
 pub fn is_clip(bytes: &[u8]) -> bool {
@@ -13,6 +16,16 @@ pub fn is_clip(bytes: &[u8]) -> bool {
 /// Checks if bytes look like a Photoshop `.psd` file (`8BPS`).
 pub fn is_psd(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && &bytes[..4] == b"8BPS"
+}
+
+/// Parses width and height from a standard PSD header (`8BPS`, bytes 14..22) without decoding pixels.
+pub fn peek_psd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || &bytes[..4] != b"8BPS" {
+        return None;
+    }
+    let height = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let width = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    Some((width, height))
 }
 
 /// Checks if bytes look like a JPEG XL codestream or ISOBMFF JXL container.
@@ -45,7 +58,13 @@ pub fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
 }
 
 /// Decodes SVG / SVGZ into crisp Retina-ready RGBA8 via `resvg`.
-pub fn decode_svg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+/// Blocks all external/local filesystem `<image href="...">` lookups while preserving
+/// embedded `data:` URI images.
+pub fn decode_svg(
+    bytes: &[u8],
+    budget: DecodeBudget,
+    target_max_edge: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     static FONT_DB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     let fontdb = FONT_DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
@@ -53,10 +72,13 @@ pub fn decode_svg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
         std::sync::Arc::new(db)
     });
 
-    let options = resvg::usvg::Options {
+    let mut options = resvg::usvg::Options {
         fontdb: std::sync::Arc::clone(fontdb),
         ..Default::default()
     };
+    // Security (P2): never read arbitrary local files referenced by SVG `<image href="..."/>`.
+    // Embedded `data:` URIs remain supported via `image_href_resolver.resolve_data`.
+    options.image_href_resolver.resolve_string = Box::new(|_href, _opts| None);
 
     let tree = resvg::usvg::Tree::from_data(bytes, &options)
         .map_err(|e| DecodeError::DecodeFailed(format!("SVG parse error: {e}")))?;
@@ -65,16 +87,23 @@ pub fn decode_svg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     let src_w = sz.width().max(1.0);
     let src_h = sz.height().max(1.0);
 
-    // Rasterize small SVGs up to 2048px max edge for razor-sharp HiDPI viewing,
-    // while capping massive viewBoxes at 4096px.
-    let target_max = if src_w.max(src_h) < 1024.0 {
-        2048.0_f32
-    } else {
-        src_w.max(src_h).min(4096.0)
+    let max_dim_u32 = budget.max_dimension.clamp(1, 4096);
+    let max_dim = max_dim_u32 as f32;
+    let target_max = match target_max_edge {
+        Some(edge) => (edge.max(16) as f32).min(max_dim),
+        None => {
+            if src_w.max(src_h) < 1024.0 {
+                2048.0_f32.min(max_dim)
+            } else {
+                src_w.max(src_h).min(max_dim)
+            }
+        }
     };
     let scale = target_max / src_w.max(src_h);
-    let out_w = ((src_w * scale).round() as u32).clamp(1, 4096);
-    let out_h = ((src_h * scale).round() as u32).clamp(1, 4096);
+    let out_w = ((src_w * scale).round() as u32).clamp(1, max_dim_u32);
+    let out_h = ((src_h * scale).round() as u32).clamp(1, max_dim_u32);
+
+    budget.validate_dimensions(out_w, out_h)?;
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(out_w, out_h)
         .ok_or_else(|| DecodeError::DecodeFailed("failed to allocate SVG pixmap".to_string()))?;
@@ -87,7 +116,7 @@ pub fn decode_svg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
 
     // tiny-skia renders premultiplied RGBA; convert to straight RGBA8
     let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = a as u32;
@@ -100,33 +129,57 @@ pub fn decode_svg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     Ok((out_w, out_h, rgba))
 }
 
-/// Decodes Photoshop `.psd` composite image via pure-Rust `psd` crate.
-pub fn decode_psd(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    let psd = psd::Psd::from_bytes(bytes)
-        .map_err(|e| DecodeError::DecodeFailed(format!("PSD decode error: {e}")))?;
-    let w = psd.width();
-    let h = psd.height();
-    let rgba = psd.rgba();
-    Ok((w, h, rgba))
+/// Decodes Photoshop `.psd` composite image via pure-Rust `psd` crate, validating header
+/// dimensions against `budget` first and isolating panics inside `catch_unwind`.
+pub fn decode_psd(bytes: &[u8], budget: DecodeBudget) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    if let Some((w, h)) = peek_psd_dimensions(bytes) {
+        budget.validate_dimensions(w, h)?;
+    }
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let psd = psd::Psd::from_bytes(bytes)
+            .map_err(|e| DecodeError::DecodeFailed(format!("PSD decode error: {e}")))?;
+        let w = psd.width();
+        let h = psd.height();
+        budget.validate_dimensions(w, h)?;
+        let rgba = psd.rgba();
+        Ok::<(u32, u32, Vec<u8>), DecodeError>((w, h, rgba))
+    }));
+
+    match caught {
+        Ok(res) => res,
+        Err(_) => Err(DecodeError::DecodeFailed(
+            "PSD parser panicked on malformed input".to_string(),
+        )),
+    }
 }
 
-/// Pure-Rust JPEG XL fallback decoder via `jxl-oxide`.
-pub fn decode_jxl_rust(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+/// Pure-Rust JPEG XL fallback decoder via `jxl-oxide`, enforcing `budget` before rendering.
+pub fn decode_jxl_rust(
+    bytes: &[u8],
+    budget: DecodeBudget,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
     let image = jxl_oxide::JxlImage::builder()
         .read(Cursor::new(bytes))
         .map_err(|e| DecodeError::DecodeFailed(format!("JXL header error: {e}")))?;
+
+    let header = image.image_header();
+    let w = header.size.width;
+    let h = header.size.height;
+    let rgba_bytes = budget.validate_dimensions(w, h)?;
 
     let render = image
         .render_frame(0)
         .map_err(|e| DecodeError::DecodeFailed(format!("JXL render error: {e}")))?;
 
     let fb = render.image_all_channels();
-    let w = fb.width() as u32;
-    let h = fb.height() as u32;
+    let rw = fb.width() as u32;
+    let rh = fb.height() as u32;
+    let _ = budget.validate_dimensions(rw, rh)?;
     let channels = fb.channels();
     let buf = fb.buf();
 
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    let mut rgba = Vec::with_capacity(rgba_bytes);
     for px in buf.chunks_exact(channels) {
         let (r, g, b, a) = match channels {
             1 => (px[0], px[0], px[0], 1.0),
@@ -140,7 +193,7 @@ pub fn decode_jxl_rust(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), DecodeError>
         rgba.push((a.clamp(0.0, 1.0) * 255.0).round() as u8);
     }
 
-    Ok((w, h, rgba))
+    Ok((rw, rh, rgba))
 }
 
 /// Converts floating-point linear HDR pixels (from OpenEXR / Radiance HDR) into
@@ -151,7 +204,7 @@ pub fn tonemap_hdr_to_rgba8(dynamic: image::DynamicImage) -> (u32, u32, Vec<u8>)
     let raw = rgba32f.into_raw();
     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
 
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         let r = linear_to_srgb_u8(aces_filmic(px[0].max(0.0)));
         let g = linear_to_srgb_u8(aces_filmic(px[1].max(0.0)));
         let b = linear_to_srgb_u8(aces_filmic(px[2].max(0.0)));
@@ -193,45 +246,34 @@ fn float_srgb_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Extracts the embedded high-resolution composite PNG preview from a Clip Studio Paint (`.clip`) file.
-/// `.clip` files embed a SQLite3 database (`CanvasPreview.ImageData`) inside a `CSFCHUNK` container.
 #[cfg(target_os = "macos")]
-pub fn extract_clip_preview_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    use std::ffi::{CStr, c_char, c_int, c_uchar, c_void};
+mod sqlite_ffi {
+    use std::ffi::{c_char, c_int, c_uchar, c_void};
 
-    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
-    let offset = bytes
-        .windows(SQLITE_MAGIC.len())
-        .position(|w| w == SQLITE_MAGIC)
-        .ok_or_else(|| DecodeError::DecodeFailed("No SQLite database found in .clip file".to_string()))?;
-
-    let sqlite_slice = &bytes[offset..];
-    let db_len = sqlite_slice.len() as i64;
-
-    const SQLITE_OK: c_int = 0;
-    const SQLITE_ROW: c_int = 100;
-    const SQLITE_OPEN_READONLY: c_int = 0x00000001;
-    const SQLITE_OPEN_MEMORY: c_int = 0x00000080;
-    const SQLITE_DESERIALIZE_READONLY: u32 = 4;
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_ROW: c_int = 100;
+    pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
+    pub const SQLITE_OPEN_MEMORY: c_int = 0x00000080;
+    pub const SQLITE_DESERIALIZE_READONLY: u32 = 4;
 
     #[repr(C)]
-    struct Sqlite3 {
+    pub struct Sqlite3 {
         _private: [u8; 0],
     }
     #[repr(C)]
-    struct Sqlite3Stmt {
+    pub struct Sqlite3Stmt {
         _private: [u8; 0],
     }
 
     #[link(name = "sqlite3")]
     unsafe extern "C" {
-        fn sqlite3_open_v2(
+        pub fn sqlite3_open_v2(
             filename: *const c_char,
             pp_db: *mut *mut Sqlite3,
             flags: c_int,
             z_vfs: *const c_char,
         ) -> c_int;
-        fn sqlite3_deserialize(
+        pub fn sqlite3_deserialize(
             db: *mut Sqlite3,
             z_schema: *const c_char,
             p_data: *mut c_uchar,
@@ -239,85 +281,174 @@ pub fn extract_clip_preview_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
             sz_buf: i64,
             m_flags: u32,
         ) -> c_int;
-        fn sqlite3_prepare_v2(
+        pub fn sqlite3_prepare_v2(
             db: *mut Sqlite3,
             z_sql: *const c_char,
             n_byte: c_int,
             pp_stmt: *mut *mut Sqlite3Stmt,
             pz_tail: *mut *const c_char,
         ) -> c_int;
-        fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
-        fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const c_void;
-        fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, i_col: c_int) -> c_int;
-        fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
-        fn sqlite3_close(db: *mut Sqlite3) -> c_int;
+        pub fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const c_void;
+        pub fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, i_col: c_int) -> c_int;
+        pub fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+        pub fn sqlite3_close(db: *mut Sqlite3) -> c_int;
     }
 
-    let mut db: *mut Sqlite3 = std::ptr::null_mut();
-    let mem_name = CStr::from_bytes_with_nul(b":memory:\0").unwrap();
-    let main_schema = CStr::from_bytes_with_nul(b"main\0").unwrap();
-    let query =
-        CStr::from_bytes_with_nul(b"SELECT ImageData FROM CanvasPreview WHERE ImageData IS NOT NULL LIMIT 1\0")
-            .unwrap();
+    /// RAII guard for a `sqlite3*` handle; unconditionally calls `sqlite3_close` on drop
+    /// if the handle is non-null (even when `sqlite3_open_v2` returned an error).
+    pub struct SqliteDbGuard {
+        raw: *mut Sqlite3,
+    }
 
-    unsafe {
-        let rc = sqlite3_open_v2(
-            mem_name.as_ptr(),
-            &mut db,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_MEMORY,
-            std::ptr::null(),
-        );
-        if rc != SQLITE_OK || db.is_null() {
-            return Err(DecodeError::DecodeFailed(format!(
-                "sqlite3_open_v2 failed ({rc})"
-            )));
+    impl SqliteDbGuard {
+        pub fn open_v2(filename: &std::ffi::CStr, flags: c_int) -> Result<Self, c_int> {
+            let mut db: *mut Sqlite3 = std::ptr::null_mut();
+            let rc = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut db, flags, std::ptr::null()) };
+            // Construct RAII guard immediately so even a failed open with non-null `db` is closed!
+            let guard = Self { raw: db };
+            if rc != SQLITE_OK || guard.raw.is_null() {
+                drop(guard);
+                return Err(rc);
+            }
+            Ok(guard)
         }
 
+        pub fn as_ptr(&self) -> *mut Sqlite3 {
+            self.raw
+        }
+    }
+
+    impl Drop for SqliteDbGuard {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    sqlite3_close(self.raw);
+                }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// RAII guard for a `sqlite3_stmt*` prepared statement.
+    pub struct SqliteStmtGuard {
+        raw: *mut Sqlite3Stmt,
+    }
+
+    impl SqliteStmtGuard {
+        pub fn prepare(db: &SqliteDbGuard, sql: &std::ffi::CStr) -> Result<Self, c_int> {
+            let mut stmt: *mut Sqlite3Stmt = std::ptr::null_mut();
+            let rc = unsafe {
+                sqlite3_prepare_v2(db.as_ptr(), sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+            };
+            let guard = Self { raw: stmt };
+            if rc != SQLITE_OK || guard.raw.is_null() {
+                drop(guard);
+                return Err(rc);
+            }
+            Ok(guard)
+        }
+
+        pub fn as_ptr(&self) -> *mut Sqlite3Stmt {
+            self.raw
+        }
+    }
+
+    impl Drop for SqliteStmtGuard {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe {
+                    sqlite3_finalize(self.raw);
+                }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Extracts the embedded high-resolution composite PNG preview from a Clip Studio Paint (`.clip`) file.
+/// `.clip` files embed a SQLite3 database (`CanvasPreview.ImageData`) inside a `CSFCHUNK` container.
+#[cfg(target_os = "macos")]
+pub fn extract_clip_preview_png(bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    use sqlite_ffi::*;
+    use std::ffi::c_uchar;
+
+    const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+    let offset = bytes
+        .windows(SQLITE_MAGIC.len())
+        .position(|w| w == SQLITE_MAGIC)
+        .ok_or_else(|| {
+            DecodeError::DecodeFailed("No SQLite database found in .clip file".to_string())
+        })?;
+
+    let sqlite_slice = &bytes[offset..];
+    let db_len = sqlite_slice.len() as i64;
+
+    let db = SqliteDbGuard::open_v2(c":memory:", SQLITE_OPEN_READONLY | SQLITE_OPEN_MEMORY)
+        .map_err(|rc| DecodeError::DecodeFailed(format!("sqlite3_open_v2 failed ({rc})")))?;
+
+    unsafe {
         // Safety: SQLITE_DESERIALIZE_READONLY guarantees SQLite never mutates or frees `sqlite_slice`.
         let rc = sqlite3_deserialize(
-            db,
-            main_schema.as_ptr(),
+            db.as_ptr(),
+            c"main".as_ptr(),
             sqlite_slice.as_ptr() as *mut c_uchar,
             db_len,
             db_len,
             SQLITE_DESERIALIZE_READONLY,
         );
         if rc != SQLITE_OK {
-            sqlite3_close(db);
             return Err(DecodeError::DecodeFailed(format!(
                 "sqlite3_deserialize failed ({rc})"
             )));
         }
 
-        let mut stmt: *mut Sqlite3Stmt = std::ptr::null_mut();
-        let rc = sqlite3_prepare_v2(db, query.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
-        if rc != SQLITE_OK || stmt.is_null() {
-            sqlite3_close(db);
-            return Err(DecodeError::DecodeFailed(
-                "CLIP CanvasPreview table not found".to_string(),
-            ));
-        }
+        let stmt = SqliteStmtGuard::prepare(
+            &db,
+            c"SELECT ImageData FROM CanvasPreview WHERE ImageData IS NOT NULL LIMIT 1",
+        )
+        .map_err(|_| DecodeError::DecodeFailed("CLIP CanvasPreview table not found".to_string()))?;
 
-        let mut png_bytes: Option<Vec<u8>> = None;
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            let blob_ptr = sqlite3_column_blob(stmt, 0);
-            let blob_len = sqlite3_column_bytes(stmt, 0);
+        if sqlite3_step(stmt.as_ptr()) == SQLITE_ROW {
+            let blob_ptr = sqlite3_column_blob(stmt.as_ptr(), 0);
+            let blob_len = sqlite3_column_bytes(stmt.as_ptr(), 0);
             if !blob_ptr.is_null() && blob_len > 0 {
-                let slice = std::slice::from_raw_parts(blob_ptr as *const u8, blob_len as usize);
-                png_bytes = Some(slice.to_vec());
+                let len = blob_len as usize;
+                if len > MAX_CLIP_PREVIEW_BYTES {
+                    return Err(DecodeError::BudgetExceeded(format!(
+                        "CLIP preview size {len} exceeds {MAX_CLIP_PREVIEW_BYTES} byte limit"
+                    )));
+                }
+                let slice = std::slice::from_raw_parts(blob_ptr as *const u8, len);
+                return Ok(slice.to_vec());
             }
         }
 
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-
-        png_bytes.ok_or_else(|| {
-            DecodeError::DecodeFailed("No preview image inside .clip CanvasPreview".to_string())
-        })
+        Err(DecodeError::DecodeFailed(
+            "No preview image inside .clip CanvasPreview".to_string(),
+        ))
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn extract_clip_preview_png(_bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Err(DecodeError::UnsupportedFormat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sqlite_open_failure_with_non_null_handle_is_cleaned_up_by_raii() {
+        // Opening a non-existent path with READONLY makes SQLite allocate a handle and return
+        // SQLITE_CANTOPEN (14) with a non-null `db` pointer; `SqliteDbGuard::open_v2` must
+        // close it cleanly via RAII without leaking.
+        let res = sqlite_ffi::SqliteDbGuard::open_v2(
+            c"/nonexistent_dir_kkulpix_test/does_not_exist.sqlite",
+            sqlite_ffi::SQLITE_OPEN_READONLY,
+        );
+        assert!(res.is_err());
+    }
 }

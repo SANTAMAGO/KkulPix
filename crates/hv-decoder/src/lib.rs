@@ -6,7 +6,7 @@ pub mod extra_formats;
 pub mod macos_imageio;
 
 use hv_core::{DecodedImage, ExifOrientation};
-use image::{ImageFormat, ImageReader};
+use image::{ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 use std::time::Instant;
 use thiserror::Error;
@@ -14,21 +14,107 @@ use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
+/// Default maximum width or height for decoded images (matches Metal 16K texture limit).
+pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Default maximum pixel count for a single image (128 megapixels).
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 128_000_000;
+/// Default maximum RGBA8 buffer size for a single image frame (512 MiB).
+pub const DEFAULT_MAX_RGBA_BYTES: usize = 512 * 1024 * 1024;
+/// Default maximum total RGBA8 memory across all frames of an animation (180 MiB).
+pub const DEFAULT_MAX_ANIM_BYTES: usize = 180 * 1024 * 1024;
+/// Default maximum number of decoded animation frames.
+pub const DEFAULT_MAX_ANIM_FRAMES: usize = 300;
+
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("Empty image buffer")]
     EmptyBuffer,
     #[error("Unsupported or unrecognized image format")]
     UnsupportedFormat,
+    #[error("Image exceeds decode memory/dimension budget: {0}")]
+    BudgetExceeded(String),
     #[error("Image decode failed: {0}")]
     DecodeFailed(String),
 }
 
-/// Optional parameters governing image decoding and per-monitor ICC color management.
-#[derive(Debug, Clone, Copy, Default)]
+/// Memory and dimension guardrails checked BEFORE allocating pixel buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeBudget {
+    pub max_dimension: u32,
+    pub max_pixels: u64,
+    pub max_rgba_bytes: usize,
+    pub max_anim_bytes: usize,
+    pub max_anim_frames: usize,
+}
+
+impl Default for DecodeBudget {
+    fn default() -> Self {
+        Self {
+            max_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
+            max_pixels: DEFAULT_MAX_IMAGE_PIXELS,
+            max_rgba_bytes: DEFAULT_MAX_RGBA_BYTES,
+            max_anim_bytes: DEFAULT_MAX_ANIM_BYTES,
+            max_anim_frames: DEFAULT_MAX_ANIM_FRAMES,
+        }
+    }
+}
+
+impl DecodeBudget {
+    /// Validates image dimensions against `max_dimension`, `max_pixels`, and `max_rgba_bytes`
+    /// and returns the exact RGBA8 byte size when within budget.
+    pub fn validate_dimensions(&self, width: u32, height: u32) -> Result<usize, DecodeError> {
+        if width == 0 || height == 0 {
+            return Err(DecodeError::DecodeFailed(format!(
+                "invalid image dimensions {width}x{height}"
+            )));
+        }
+        if width > self.max_dimension || height > self.max_dimension {
+            return Err(DecodeError::BudgetExceeded(format!(
+                "{width}x{height} exceeds max dimension {}",
+                self.max_dimension
+            )));
+        }
+        let pixels = (width as u64).saturating_mul(height as u64);
+        if pixels > self.max_pixels {
+            return Err(DecodeError::BudgetExceeded(format!(
+                "{width}x{height} ({pixels} px) exceeds max pixels {}",
+                self.max_pixels
+            )));
+        }
+        let rgba_u64 = pixels.checked_mul(4).ok_or_else(|| {
+            DecodeError::BudgetExceeded("RGBA byte size arithmetic overflow".to_string())
+        })?;
+        let rgba_bytes = usize::try_from(rgba_u64).map_err(|_| {
+            DecodeError::BudgetExceeded("RGBA byte size exceeds usize".to_string())
+        })?;
+        if rgba_bytes > self.max_rgba_bytes {
+            return Err(DecodeError::BudgetExceeded(format!(
+                "{width}x{height} ({rgba_bytes} bytes) exceeds max RGBA budget {} bytes",
+                self.max_rgba_bytes
+            )));
+        }
+        Ok(rgba_bytes)
+    }
+}
+
+/// Optional parameters governing image decoding, budget guardrails, and per-monitor ICC management.
+#[derive(Debug, Clone, Copy)]
 pub struct DecodeOptions<'a> {
     pub ext: Option<&'a str>,
     pub monitor_icc: Option<&'a [u8]>,
+    pub budget: DecodeBudget,
+    pub decode_animation: bool,
+}
+
+impl Default for DecodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            ext: None,
+            monitor_icc: None,
+            budget: DecodeBudget::default(),
+            decode_animation: true,
+        }
+    }
 }
 
 /// Decodes raw image bytes into RGBA8 without a filename extension hint.
@@ -42,17 +128,17 @@ pub fn decode_image_with_ext(bytes: &[u8], ext: Option<&str>) -> Result<DecodedI
         bytes,
         DecodeOptions {
             ext,
-            monitor_icc: None,
+            ..DecodeOptions::default()
         },
     )
 }
 
-/// Decodes raw image bytes into RGBA8 using a tiered hybrid pipeline with optional
-/// per-monitor ICC/ICM color management:
+/// Decodes raw image bytes into RGBA8 using a tiered hybrid pipeline with strict
+/// pre-allocation pixel budgets and optional per-monitor ICC/ICM color management:
 /// - Tier 1 (Fast Path): `zune-jpeg` ARM64 NEON SIMD directly to RGBA8 + `moxcms` ICC conversion
-/// - Tier 2 (Specialized): Clip Studio Paint (`.clip`), SVG/SVGZ (`resvg`), PSD (`psd`),
-///   OpenEXR/Radiance HDR (ACES filmic tone-mapping), JXL (`ImageIO` / `jxl-oxide`),
-///   and Camera RAW / HEIC / AVIF via macOS `ImageIO` hardware ColorSync conversion
+/// - Tier 2 (Specialized): Clip Studio Paint (`.clip`), SVG/SVGZ (`resvg` with local file blocking),
+///   PSD (macOS `ImageIO` first + panic-isolated Rust fallback), OpenEXR/Radiance HDR (ACES),
+///   JXL (`ImageIO` / `jxl-oxide`), and Camera RAW / HEIC / AVIF via macOS `ImageIO`
 /// - Tier 3 (General): `image` crate (PNG, WebP, GIF, BMP, TIFF, TGA, ICO, PNM, QOI, DDS) + `moxcms`
 /// - Tier 4 (Fallback): macOS `ImageIO` catch-all
 pub fn decode_image_with_options(
@@ -65,6 +151,8 @@ pub fn decode_image_with_options(
 
     let ext = opts.ext;
     let monitor_icc = opts.monitor_icc.filter(|icc| !icc.is_empty());
+    let budget = opts.budget;
+    let decode_anim = opts.decode_animation;
 
     let start = Instant::now();
     let (exif_orientation, exif) = exif_parser::parse_exif(bytes);
@@ -75,51 +163,59 @@ pub fn decode_image_with_options(
         .and_then(color_profile::icc_profile_description);
 
     // Tier 1 Fast Path: JPEG magic bytes (SOI marker 0xFF 0xD8 0xFF)
-    if is_jpeg(bytes)
-        && let Ok((width, height, mut rgba)) = decode_jpeg_fast(bytes)
-    {
-        if let Some(dst_icc) = monitor_icc {
-            let _ = color_profile::convert_rgba8_to_monitor_icc(
-                &mut rgba,
-                embedded_icc.as_deref(),
-                dst_icc,
-            );
+    if is_jpeg(bytes) {
+        match decode_jpeg_fast(bytes, budget) {
+            Ok((width, height, mut rgba)) => {
+                if let Some(dst_icc) = monitor_icc {
+                    let _ = color_profile::convert_rgba8_to_monitor_icc(
+                        &mut rgba,
+                        embedded_icc.as_deref(),
+                        dst_icc,
+                    );
+                }
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    rgba,
+                    orientation: exif_orientation,
+                    format_name: "JPEG",
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: embedded_profile_name,
+                    frame0_delay_ms: 0,
+                    extra_frames: Vec::new(),
+                });
+            }
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
         }
-        return Ok(DecodedImage {
-            width,
-            height,
-            rgba,
-            orientation: exif_orientation,
-            format_name: "JPEG",
-            file_size: bytes.len() as u64,
-            decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-            exif,
-            ai_info,
-            color_profile_name: embedded_profile_name,
-            frame0_delay_ms: 0,
-            extra_frames: Vec::new(),
-        });
     }
 
     // Multi-frame animation path via macOS ImageIO (Animated AVIF, GIF, WebP, APNG, HEICS)
     #[cfg(target_os = "macos")]
-    if is_potentially_animated(bytes, ext)
-        && let Ok(io_dec) = macos_imageio::decode_with_imageio(bytes, true, monitor_icc)
-    {
-        return Ok(DecodedImage {
-            width: io_dec.width,
-            height: io_dec.height,
-            rgba: io_dec.rgba,
-            orientation: prefer_orientation(exif_orientation, io_dec.orientation),
-            format_name: io_dec.format_name,
-            file_size: bytes.len() as u64,
-            decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-            exif,
-            ai_info,
-            color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
-            frame0_delay_ms: io_dec.frame0_delay_ms,
-            extra_frames: io_dec.extra_frames,
-        });
+    if decode_anim && is_potentially_animated(bytes, ext) {
+        match macos_imageio::decode_with_imageio(bytes, true, monitor_icc, budget) {
+            Ok(io_dec) => {
+                return Ok(DecodedImage {
+                    width: io_dec.width,
+                    height: io_dec.height,
+                    rgba: io_dec.rgba,
+                    orientation: prefer_orientation(exif_orientation, io_dec.orientation),
+                    format_name: io_dec.format_name,
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
+                    frame0_delay_ms: io_dec.frame0_delay_ms,
+                    extra_frames: io_dec.extra_frames,
+                });
+            }
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
+        }
     }
 
     // Clip Studio Paint (.clip) -> extract embedded high-res PNG preview
@@ -130,6 +226,8 @@ pub fn decode_image_with_options(
             DecodeOptions {
                 ext: Some("png"),
                 monitor_icc,
+                budget,
+                decode_animation: false,
             },
         )?;
         decoded.format_name = "CLIP";
@@ -138,9 +236,9 @@ pub fn decode_image_with_options(
         return Ok(decoded);
     }
 
-    // SVG / SVGZ vector rasterization via resvg (rendered in sRGB -> converted to monitor ICC)
+    // SVG / SVGZ vector rasterization via resvg (local file hrefs blocked)
     if extra_formats::is_svg(bytes, ext) {
-        let (width, height, mut rgba) = extra_formats::decode_svg(bytes)?;
+        let (width, height, mut rgba) = extra_formats::decode_svg(bytes, budget, None)?;
         if let Some(dst_icc) = monitor_icc {
             let _ = color_profile::convert_rgba8_to_monitor_icc(&mut rgba, None, dst_icc);
         }
@@ -160,48 +258,57 @@ pub fn decode_image_with_options(
         });
     }
 
-    // Photoshop PSD (pure Rust fast path, falling back to macOS ImageIO for complex PSDs)
+    // Photoshop PSD: validate header dimensions first; on macOS prefer safe native ImageIO
+    // before falling back to panic-isolated `psd` crate so malformed PSDs never crash the app.
     if extra_formats::is_psd(bytes) {
-        if let Ok((width, height, mut rgba)) = extra_formats::decode_psd(bytes) {
-            if let Some(dst_icc) = monitor_icc {
-                let _ = color_profile::convert_rgba8_to_monitor_icc(
-                    &mut rgba,
-                    embedded_icc.as_deref(),
-                    dst_icc,
-                );
-            }
-            return Ok(DecodedImage {
-                width,
-                height,
-                rgba,
-                orientation: exif_orientation,
-                format_name: "PSD",
-                file_size: bytes.len() as u64,
-                decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-                exif,
-                ai_info,
-                color_profile_name: embedded_profile_name,
-                frame0_delay_ms: 0,
-                extra_frames: Vec::new(),
-            });
+        if let Some((w, h)) = extra_formats::peek_psd_dimensions(bytes) {
+            budget.validate_dimensions(w, h)?;
         }
+
         #[cfg(target_os = "macos")]
-        if let Ok(io_dec) = macos_imageio::decode_with_imageio(bytes, false, monitor_icc) {
-            return Ok(DecodedImage {
-                width: io_dec.width,
-                height: io_dec.height,
-                rgba: io_dec.rgba,
-                orientation: prefer_orientation(exif_orientation, io_dec.orientation),
-                format_name: "PSD",
-                file_size: bytes.len() as u64,
-                decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-                exif,
-                ai_info,
-                color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
-                frame0_delay_ms: 0,
-                extra_frames: Vec::new(),
-            });
+        match macos_imageio::decode_with_imageio(bytes, false, monitor_icc, budget) {
+            Ok(io_dec) => {
+                return Ok(DecodedImage {
+                    width: io_dec.width,
+                    height: io_dec.height,
+                    rgba: io_dec.rgba,
+                    orientation: prefer_orientation(exif_orientation, io_dec.orientation),
+                    format_name: "PSD",
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
+                    frame0_delay_ms: 0,
+                    extra_frames: Vec::new(),
+                });
+            }
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
         }
+
+        let (width, height, mut rgba) = extra_formats::decode_psd(bytes, budget)?;
+        if let Some(dst_icc) = monitor_icc {
+            let _ = color_profile::convert_rgba8_to_monitor_icc(
+                &mut rgba,
+                embedded_icc.as_deref(),
+                dst_icc,
+            );
+        }
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba,
+            orientation: exif_orientation,
+            format_name: "PSD",
+            file_size: bytes.len() as u64,
+            decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+            exif,
+            ai_info,
+            color_profile_name: embedded_profile_name,
+            frame0_delay_ms: 0,
+            extra_frames: Vec::new(),
+        });
     }
 
     // OpenEXR & Radiance HDR with ACES filmic tone mapping
@@ -211,12 +318,17 @@ pub fn decode_image_with_options(
         } else {
             "HDR"
         };
-        let reader = ImageReader::new(Cursor::new(bytes))
+        let mut reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|e| DecodeError::DecodeFailed(e.to_string()))?;
+        apply_image_limits(&mut reader, budget, true);
+        if let Ok((w, h)) = peek_image_dimensions(bytes) {
+            budget.validate_dimensions(w, h)?;
+        }
         let dynamic = reader
             .decode()
             .map_err(|e| DecodeError::DecodeFailed(e.to_string()))?;
+        budget.validate_dimensions(dynamic.width(), dynamic.height())?;
         let (width, height, mut rgba) = extra_formats::tonemap_hdr_to_rgba8(dynamic);
         if let Some(dst_icc) = monitor_icc {
             let _ = color_profile::convert_rgba8_to_monitor_icc(&mut rgba, None, dst_icc);
@@ -240,23 +352,27 @@ pub fn decode_image_with_options(
     // JPEG XL: prefer macOS 14+ ImageIO, fall back to pure-Rust jxl-oxide
     if extra_formats::is_jxl(bytes) || matches!(ext, Some(e) if e.eq_ignore_ascii_case("jxl")) {
         #[cfg(target_os = "macos")]
-        if let Ok(io_dec) = macos_imageio::decode_with_imageio(bytes, false, monitor_icc) {
-            return Ok(DecodedImage {
-                width: io_dec.width,
-                height: io_dec.height,
-                rgba: io_dec.rgba,
-                orientation: prefer_orientation(exif_orientation, io_dec.orientation),
-                format_name: "JXL",
-                file_size: bytes.len() as u64,
-                decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-                exif,
-                ai_info,
-                color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
-                frame0_delay_ms: 0,
-                extra_frames: Vec::new(),
-            });
+        match macos_imageio::decode_with_imageio(bytes, false, monitor_icc, budget) {
+            Ok(io_dec) => {
+                return Ok(DecodedImage {
+                    width: io_dec.width,
+                    height: io_dec.height,
+                    rgba: io_dec.rgba,
+                    orientation: prefer_orientation(exif_orientation, io_dec.orientation),
+                    format_name: "JXL",
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
+                    frame0_delay_ms: 0,
+                    extra_frames: Vec::new(),
+                });
+            }
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
         }
-        let (width, height, mut rgba) = extra_formats::decode_jxl_rust(bytes)?;
+        let (width, height, mut rgba) = extra_formats::decode_jxl_rust(bytes, budget)?;
         if let Some(dst_icc) = monitor_icc {
             let _ = color_profile::convert_rgba8_to_monitor_icc(&mut rgba, None, dst_icc);
         }
@@ -277,65 +393,78 @@ pub fn decode_image_with_options(
     }
 
     // Camera RAW & HEIC/HEIF/HIF/AVIF: route directly to macOS ImageIO hardware decoder
-    // (critical for TIFF-based RAW formats like CR2/NEF/ARW/DNG so full RAW is decoded instead of embedded preview)
     #[cfg(target_os = "macos")]
-    if is_prefer_imageio_format(bytes, ext)
-        && let Ok(io_dec) = macos_imageio::decode_with_imageio(bytes, true, monitor_icc)
-    {
-        return Ok(DecodedImage {
-            width: io_dec.width,
-            height: io_dec.height,
-            rgba: io_dec.rgba,
-            orientation: prefer_orientation(exif_orientation, io_dec.orientation),
-            format_name: io_dec.format_name,
-            file_size: bytes.len() as u64,
-            decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-            exif,
-            ai_info,
-            color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
-            frame0_delay_ms: io_dec.frame0_delay_ms,
-            extra_frames: io_dec.extra_frames,
-        });
+    if is_prefer_imageio_format(bytes, ext) {
+        match macos_imageio::decode_with_imageio(bytes, decode_anim, monitor_icc, budget) {
+            Ok(io_dec) => {
+                return Ok(DecodedImage {
+                    width: io_dec.width,
+                    height: io_dec.height,
+                    rgba: io_dec.rgba,
+                    orientation: prefer_orientation(exif_orientation, io_dec.orientation),
+                    format_name: io_dec.format_name,
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: io_dec.color_profile_name.or(embedded_profile_name),
+                    frame0_delay_ms: io_dec.frame0_delay_ms,
+                    extra_frames: io_dec.extra_frames,
+                });
+            }
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
+        }
     }
 
     // Tier 3 General Path via `image` crate (PNG, WebP, GIF, BMP, TIFF, TGA, ICO, PNM, QOI, DDS)
-    if let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+    if let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
         && reader.format().is_some()
     {
         let format_name = format_label(reader.format());
-        if let Ok(dynamic) = reader.decode() {
-            let rgba_img = dynamic.to_rgba8();
-            let (width, height) = rgba_img.dimensions();
-            let mut rgba = rgba_img.into_raw();
-            if let Some(dst_icc) = monitor_icc {
-                let _ = color_profile::convert_rgba8_to_monitor_icc(
-                    &mut rgba,
-                    embedded_icc.as_deref(),
-                    dst_icc,
-                );
+        if let Ok((w, h)) = peek_image_dimensions(bytes) {
+            budget.validate_dimensions(w, h)?;
+        }
+        apply_image_limits(&mut reader, budget, false);
+        match reader.decode() {
+            Ok(dynamic) => {
+                budget.validate_dimensions(dynamic.width(), dynamic.height())?;
+                let rgba_img = dynamic.to_rgba8();
+                let (width, height) = rgba_img.dimensions();
+                let mut rgba = rgba_img.into_raw();
+                if let Some(dst_icc) = monitor_icc {
+                    let _ = color_profile::convert_rgba8_to_monitor_icc(
+                        &mut rgba,
+                        embedded_icc.as_deref(),
+                        dst_icc,
+                    );
+                }
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    rgba,
+                    orientation: exif_orientation,
+                    format_name,
+                    file_size: bytes.len() as u64,
+                    decode_ms: start.elapsed().as_secs_f32() * 1000.0,
+                    exif,
+                    ai_info,
+                    color_profile_name: embedded_profile_name,
+                    frame0_delay_ms: 0,
+                    extra_frames: Vec::new(),
+                });
             }
-            return Ok(DecodedImage {
-                width,
-                height,
-                rgba,
-                orientation: exif_orientation,
-                format_name,
-                file_size: bytes.len() as u64,
-                decode_ms: start.elapsed().as_secs_f32() * 1000.0,
-                exif,
-                ai_info,
-                color_profile_name: embedded_profile_name,
-                frame0_delay_ms: 0,
-                extra_frames: Vec::new(),
-            });
+            Err(image::ImageError::Limits(lim)) => {
+                return Err(DecodeError::BudgetExceeded(lim.to_string()));
+            }
+            Err(_) => {}
         }
     }
 
     // Tier 4 Catch-all Fallback: macOS ImageIO
     #[cfg(target_os = "macos")]
     {
-        let io_dec = macos_imageio::decode_with_imageio(bytes, true, monitor_icc)
-            .map_err(DecodeError::DecodeFailed)?;
+        let io_dec = macos_imageio::decode_with_imageio(bytes, decode_anim, monitor_icc, budget)?;
         Ok(DecodedImage {
             width: io_dec.width,
             height: io_dec.height,
@@ -354,6 +483,29 @@ pub fn decode_image_with_options(
 
     #[cfg(not(target_os = "macos"))]
     Err(DecodeError::UnsupportedFormat)
+}
+
+fn peek_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), image::ImageError> {
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.into_dimensions()
+}
+
+fn apply_image_limits<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut ImageReader<R>,
+    budget: DecodeBudget,
+    is_hdr_f32: bool,
+) {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(budget.max_dimension);
+    limits.max_image_height = Some(budget.max_dimension);
+    // HDR formats decode to 16 bytes/px (RGBA32F) before tone mapping to 4 bytes/px.
+    let alloc_cap = if is_hdr_f32 {
+        (budget.max_rgba_bytes as u64).saturating_mul(4)
+    } else {
+        budget.max_rgba_bytes as u64
+    };
+    limits.max_alloc = Some(alloc_cap);
+    reader.limits(limits);
 }
 
 #[cfg(target_os = "macos")]
@@ -441,13 +593,60 @@ pub fn decode_thumbnail(bytes: &[u8], max_edge: u32) -> Result<(u32, u32, Vec<u8
 }
 
 /// Decodes an image (with optional extension hint) into a fast aspect-preserving RGBA8 thumbnail.
+/// Only frame 0 is ever decoded, and macOS ImageIO downscales directly to `max_edge` in hardware.
 pub fn decode_thumbnail_with_ext(
     bytes: &[u8],
     ext: Option<&str>,
     max_edge: u32,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    let decoded = decode_image_with_ext(bytes, ext)?;
+    decode_thumbnail_with_budget(bytes, ext, max_edge, DecodeBudget::default())
+}
+
+/// Decodes a thumbnail while enforcing an explicit `DecodeBudget`.
+pub fn decode_thumbnail_with_budget(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_edge: u32,
+    budget: DecodeBudget,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::EmptyBuffer);
+    }
+
     let max_edge = max_edge.max(16);
+
+    // SVG: rasterize directly at thumbnail size without allocating a 2048px pixmap
+    if extra_formats::is_svg(bytes, ext) {
+        return extra_formats::decode_svg(bytes, budget, Some(max_edge));
+    }
+
+    // Clip Studio Paint (.clip): extract preview PNG and thumbnail it directly
+    if extra_formats::is_clip(bytes) || matches!(ext, Some(e) if e.eq_ignore_ascii_case("clip")) {
+        let preview_png = extra_formats::extract_clip_preview_png(bytes)?;
+        return decode_thumbnail_with_budget(&preview_png, Some("png"), max_edge, budget);
+    }
+
+    // Fast macOS ImageIO hardware thumbnail path: decodes ONLY frame 0 directly at `max_edge`
+    // with EXIF transform already applied (dramatically lowers peak RSS on animated GIF/WebP/PNG/JPEG).
+    #[cfg(target_os = "macos")]
+    if !extra_formats::is_exr(bytes) && !extra_formats::is_hdr(bytes) {
+        match macos_imageio::decode_thumbnail_with_imageio(bytes, max_edge, budget) {
+            Ok(thumb) => return Ok(thumb),
+            Err(err @ DecodeError::BudgetExceeded(_)) => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    // Fallback: decode ONLY frame 0 (`decode_animation: false`) and downscale
+    let decoded = decode_image_with_options(
+        bytes,
+        DecodeOptions {
+            ext,
+            monitor_icc: None,
+            budget,
+            decode_animation: false,
+        },
+    )?;
 
     let rgba_buf = image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba)
         .ok_or_else(|| DecodeError::DecodeFailed("invalid RGBA dimensions".to_string()))?;
@@ -490,26 +689,32 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
 }
 
-fn decode_jpeg_fast(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+fn decode_jpeg_fast(bytes: &[u8], budget: DecodeBudget) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(budget.max_dimension as usize)
+        .set_max_height(budget.max_dimension as usize);
     let mut decoder = JpegDecoder::new_with_options(bytes, options);
-    let pixels = decoder.decode().map_err(|e| format!("{e:?}"))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| DecodeError::DecodeFailed(format!("{e:?}")))?;
     let info = decoder
         .info()
-        .ok_or_else(|| "missing JPEG header info".to_string())?;
+        .ok_or_else(|| DecodeError::DecodeFailed("missing JPEG header info".to_string()))?;
     let width = info.width as u32;
     let height = info.height as u32;
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    let expected = budget.validate_dimensions(width, height)?;
+
+    let pixels = decoder
+        .decode()
+        .map_err(|e| DecodeError::DecodeFailed(format!("{e:?}")))?;
 
     if pixels.len() != expected {
-        return Err(format!(
+        return Err(DecodeError::DecodeFailed(format!(
             "unexpected RGBA buffer size: got {}, expected {}",
             pixels.len(),
             expected
-        ));
+        )));
     }
     Ok((width, height, pixels))
 }
@@ -567,6 +772,108 @@ mod tests {
     }
 
     #[test]
+    fn enforces_decode_budget_before_allocating_pixels() {
+        let img = ImageBuffer::from_pixel(64, 48, Rgba([10u8, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let tight_budget = DecodeBudget {
+            max_dimension: 32,
+            max_pixels: 1024,
+            max_rgba_bytes: 4096,
+            ..DecodeBudget::default()
+        };
+
+        let err = decode_image_with_options(
+            &png_bytes,
+            DecodeOptions {
+                ext: Some("png"),
+                budget: tight_budget,
+                ..DecodeOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DecodeError::BudgetExceeded(_)));
+
+        // Same image must succeed under a sufficient budget
+        let ok = decode_image_with_options(
+            &png_bytes,
+            DecodeOptions {
+                ext: Some("png"),
+                budget: DecodeBudget {
+                    max_dimension: 64,
+                    max_pixels: 64 * 48,
+                    max_rgba_bytes: 64 * 48 * 4,
+                    ..DecodeBudget::default()
+                },
+                ..DecodeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.width, 64);
+        assert_eq!(ok.height, 48);
+    }
+
+    #[test]
+    fn malformed_psd_returns_error_without_panicking_and_subsequent_decode_works() {
+        // Craft a malformed PSD header with truncated/corrupt sections
+        let mut corrupt_psd = Vec::new();
+        corrupt_psd.extend_from_slice(b"8BPS"); // Signature
+        corrupt_psd.extend_from_slice(&1u16.to_be_bytes()); // Version 1
+        corrupt_psd.extend_from_slice(&[0u8; 6]); // Reserved
+        corrupt_psd.extend_from_slice(&3u16.to_be_bytes()); // 3 channels
+        corrupt_psd.extend_from_slice(&16u32.to_be_bytes()); // Height = 16
+        corrupt_psd.extend_from_slice(&16u32.to_be_bytes()); // Width = 16
+        corrupt_psd.extend_from_slice(&8u16.to_be_bytes()); // Depth = 8
+        corrupt_psd.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        // Corrupt color mode length claiming 999999 bytes
+        corrupt_psd.extend_from_slice(&999_999u32.to_be_bytes());
+
+        let err = decode_image_with_ext(&corrupt_psd, Some("psd"));
+        assert!(err.is_err());
+
+        // Subsequent valid image must still decode cleanly
+        let valid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##;
+        let ok = decode_image_with_ext(valid_svg, Some("svg")).unwrap();
+        assert_eq!(ok.format_name, "SVG");
+    }
+
+    #[test]
+    fn svg_blocks_local_file_image_href() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Write a bright red PNG to a temp file on disk
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let secret_png = std::env::temp_dir().join(format!("kkulpix_svg_secret_{nanos}.png"));
+        let red_img = ImageBuffer::from_pixel(32, 32, Rgba([255u8, 0, 0, 255]));
+        red_img.save(&secret_png).unwrap();
+
+        // SVG attempts to include the local PNG file over a pure black background
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <rect width="64" height="64" fill="#000000"/>
+                <image href="{}" width="64" height="64"/>
+            </svg>"##,
+            secret_png.display()
+        );
+        let decoded = decode_image_with_ext(svg.as_bytes(), Some("svg")).unwrap();
+        let _ = std::fs::remove_file(&secret_png);
+
+        // No red pixels from the local file may appear anywhere in the rendered SVG
+        let has_red = decoded
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 10);
+        assert!(!has_red, "SVG loaded external local file via href!");
+    }
+
+    #[test]
     fn decodes_svg_vector_graphics() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
             <rect width="100" height="50" fill="#f5c842"/>
@@ -575,7 +882,10 @@ mod tests {
         assert_eq!(decoded.format_name, "SVG");
         assert_eq!(decoded.width, 2048);
         assert_eq!(decoded.height, 1024);
-        assert_eq!(decoded.rgba.len(), (decoded.width * decoded.height * 4) as usize);
+        assert_eq!(
+            decoded.rgba.len(),
+            (decoded.width * decoded.height * 4) as usize
+        );
     }
 
     #[test]
@@ -597,11 +907,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_imageio_decodes_to_rgba8() {
-        let img = ImageBuffer::from_fn(32, 24, |x, y| Rgba([(x * 8) as u8, (y * 10) as u8, 200, 255]));
+        let img =
+            ImageBuffer::from_fn(32, 24, |x, y| Rgba([(x * 8) as u8, (y * 10) as u8, 200, 255]));
         let mut png_bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .unwrap();
-        let decoded = macos_imageio::decode_with_imageio(&png_bytes, false, None).unwrap();
+        let decoded =
+            macos_imageio::decode_with_imageio(&png_bytes, false, None, DecodeBudget::default())
+                .unwrap();
         assert_eq!(decoded.width, 32);
         assert_eq!(decoded.height, 24);
         assert_eq!(decoded.rgba.len(), 32 * 24 * 4);

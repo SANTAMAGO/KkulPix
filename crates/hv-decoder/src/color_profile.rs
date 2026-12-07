@@ -5,21 +5,33 @@ use flate2::read::ZlibDecoder;
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use std::io::Read;
 
-/// Extracts an embedded ICC color profile from JPEG (`APP2`), PNG (`iCCP`), or WebP (`ICCP`).
+/// Maximum allowed size of an embedded ICC color profile (4 MiB).
+pub const MAX_ICC_PROFILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Extracts an embedded ICC color profile from JPEG (`APP2`), PNG (`iCCP`), or WebP (`ICCP`)
+/// using the default `MAX_ICC_PROFILE_BYTES` limit.
 pub fn extract_embedded_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+    extract_embedded_icc_with_limit(bytes, MAX_ICC_PROFILE_BYTES)
+}
+
+/// Extracts an embedded ICC color profile while strictly capping decompressed/reassembled bytes.
+pub fn extract_embedded_icc_with_limit(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if max_bytes < 128 {
+        return None;
+    }
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return extract_png_iccp(bytes);
+        return extract_png_iccp(bytes, max_bytes);
     }
     if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        return extract_jpeg_icc(bytes);
+        return extract_jpeg_icc(bytes, max_bytes);
     }
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return extract_webp_iccp(bytes);
+        return extract_webp_iccp(bytes, max_bytes);
     }
     None
 }
 
-fn extract_png_iccp(bytes: &[u8]) -> Option<Vec<u8>> {
+fn extract_png_iccp(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let mut pos = 8usize;
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
@@ -41,10 +53,13 @@ fn extract_png_iccp(bytes: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             let compressed = &data[nul + 2..];
-            let mut decoder = ZlibDecoder::new(compressed);
+            let mut decoder = ZlibDecoder::new(compressed).take((max_bytes as u64).saturating_add(1));
             let mut out = Vec::new();
             decoder.read_to_end(&mut out).ok()?;
-            return if out.len() >= 128 { Some(out) } else { None };
+            if out.len() > max_bytes || out.len() < 128 {
+                return None;
+            }
+            return Some(out);
         }
 
         if chunk_type == b"IDAT" || chunk_type == b"IEND" {
@@ -55,7 +70,7 @@ fn extract_png_iccp(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn extract_jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+fn extract_jpeg_icc(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     const HEADER: &[u8; 12] = b"ICC_PROFILE\0";
 
     let mut pos = 2usize;
@@ -124,8 +139,11 @@ fn extract_jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let total_len: usize = ordered.iter().flatten().map(|c| c.len()).sum();
-    if total_len < 128 {
+    let total_len: usize = ordered
+        .iter()
+        .flatten()
+        .try_fold(0usize, |acc, c| acc.checked_add(c.len()))?;
+    if total_len < 128 || total_len > max_bytes {
         return None;
     }
     let mut icc = Vec::with_capacity(total_len);
@@ -135,7 +153,7 @@ fn extract_jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(icc)
 }
 
-fn extract_webp_iccp(bytes: &[u8]) -> Option<Vec<u8>> {
+fn extract_webp_iccp(bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
         let fourcc = &bytes[pos..pos + 4];
@@ -145,8 +163,11 @@ fn extract_webp_iccp(bytes: &[u8]) -> Option<Vec<u8>> {
         if data_end > bytes.len() {
             break;
         }
-        if fourcc == b"ICCP" && chunk_len >= 128 {
-            return Some(bytes[data_start..data_end].to_vec());
+        if fourcc == b"ICCP" {
+            if chunk_len >= 128 && chunk_len <= max_bytes {
+                return Some(bytes[data_start..data_end].to_vec());
+            }
+            return None;
         }
         // Chunks in RIFF are padded to even byte boundaries
         pos = data_end + (chunk_len & 1);
@@ -206,7 +227,9 @@ pub fn icc_profile_description(icc: &[u8]) -> Option<String> {
             let str_end = str_off.checked_add(str_len)?;
             if str_end <= tag.len() && str_len >= 2 {
                 let u16s: Vec<u16> = tag[str_off..str_end]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
                 let s = String::from_utf16_lossy(&u16s)
@@ -321,5 +344,36 @@ mod tests {
         assert_eq!(extracted.len(), 160);
         assert_eq!(&extracted[..80], payload_a.as_slice());
         assert_eq!(&extracted[80..], payload_b.as_slice());
+    }
+
+    #[test]
+    fn png_iccp_decompression_enforces_byte_limit() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        // Highly compressible 16 KiB payload (simulates an iCCP zlib decompression bomb)
+        let raw_icc = vec![0x55u8; 16_384];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&raw_icc).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        // Build minimal PNG with iCCP chunk
+        let mut chunk_data = Vec::new();
+        chunk_data.extend_from_slice(b"bomb\0");
+        chunk_data.push(0); // zlib deflate
+        chunk_data.extend_from_slice(&compressed);
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"iCCP");
+        png.extend_from_slice(&chunk_data);
+        png.extend_from_slice(&[0u8; 4]); // CRC placeholder (not validated by parser)
+
+        // Tight 1 KiB limit must reject the 16 KiB decompressed profile
+        assert!(extract_embedded_icc_with_limit(&png, 1024).is_none());
+        // Generous 32 KiB limit must succeed
+        let ok = extract_embedded_icc_with_limit(&png, 32_768).unwrap();
+        assert_eq!(ok.len(), 16_384);
     }
 }

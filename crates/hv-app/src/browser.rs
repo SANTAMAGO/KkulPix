@@ -4,14 +4,20 @@ use egui::{
     TextureOptions, Vec2,
 };
 use hv_vfs::{
-    ArchiveFormat, BrowserEntry, BrowserEntryKind, BrowserSort, list_directory,
-    read_zip_first_image_bytes,
+    ArchiveFormat, BrowserEntry, BrowserEntryKind, BrowserSort, DEFAULT_MAX_ENTRY_BYTES,
+    list_directory, read_zip_first_image_bytes,
 };
-use std::collections::{HashMap, HashSet};
+use lru::LruCache;
+use std::collections::HashSet;
+use std::io::Read;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use winit::event_loop::EventLoopProxy;
+
+/// Maximum resident egui thumbnail textures held in memory by the File Manager.
+const MAX_BROWSER_THUMBNAILS: usize = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserViewMode {
@@ -33,6 +39,7 @@ pub enum BrowserAction {
 pub struct RenameDialogState {
     pub original_path: PathBuf,
     pub new_name: String,
+    pub error_message: Option<String>,
 }
 
 pub struct FileBrowserState {
@@ -47,8 +54,8 @@ pub struct FileBrowserState {
     pub rename_dialog: Option<RenameDialogState>,
     pub grid_columns: usize,
 
-    // Async thumbnail subsystem
-    thumbnails: HashMap<PathBuf, TextureHandle>,
+    // Async thumbnail subsystem (strictly bounded LRU cache enforced on every insert)
+    thumbnails: LruCache<PathBuf, TextureHandle>,
     in_flight: HashSet<PathBuf>,
     failed_thumbs: HashSet<PathBuf>,
     generation: Arc<AtomicU64>,
@@ -61,6 +68,9 @@ impl FileBrowserState {
         let thumb_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(3)
             .thread_name(|i| format!("hv-thumb-{i}"))
+            .panic_handler(|_| {
+                tracing::error!("Recovered from unexpected panic in thumbnail worker thread");
+            })
             .build()
             .expect("failed to build thumbnail thread pool");
 
@@ -75,7 +85,7 @@ impl FileBrowserState {
             search_focused: false,
             rename_dialog: None,
             grid_columns: 4,
-            thumbnails: HashMap::new(),
+            thumbnails: LruCache::new(NonZeroUsize::new(MAX_BROWSER_THUMBNAILS).unwrap()),
             in_flight: HashSet::new(),
             failed_thumbs: HashSet::new(),
             generation: Arc::new(AtomicU64::new(1)),
@@ -91,10 +101,6 @@ impl FileBrowserState {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.in_flight.clear();
         self.failed_thumbs.clear();
-        // Keep thumbnail cache bounded to ~250 entries across folders
-        if self.thumbnails.len() > 250 {
-            self.thumbnails.clear();
-        }
         self.search_query.clear();
 
         match list_directory(&target, false, self.sort) {
@@ -107,7 +113,7 @@ impl FileBrowserState {
                             e.path == canon_hf || e.path.file_name() == canon_hf.file_name()
                         })
                     })
-                    .or_else(|| if entries.is_empty() { None } else { Some(0) });
+                    .or(if entries.is_empty() { None } else { Some(0) });
                 self.entries = entries;
                 self.last_error = None;
             }
@@ -164,7 +170,9 @@ impl FileBrowserState {
                     image,
                     TextureOptions::LINEAR,
                 );
-                self.thumbnails.insert(path, handle);
+                // Strictly bounded LRU insert: automatically evicts and drops the oldest
+                // TextureHandle when exceeding MAX_BROWSER_THUMBNAILS, even within one folder.
+                let _ = self.thumbnails.push(path, handle);
             }
             None => {
                 self.failed_thumbs.insert(path);
@@ -173,7 +181,7 @@ impl FileBrowserState {
     }
 
     fn request_thumbnail(&mut self, path: &Path, is_archive: bool) {
-        if self.thumbnails.contains_key(path)
+        if self.thumbnails.contains(path)
             || self.in_flight.contains(path)
             || self.failed_thumbs.contains(path)
         {
@@ -207,10 +215,14 @@ impl FileBrowserState {
             let raw_bytes = if is_archive {
                 read_zip_first_image_bytes(&path_buf)
             } else {
-                std::fs::read(&path_buf).ok()
+                read_file_bounded(&path_buf, DEFAULT_MAX_ENTRY_BYTES)
             };
             let result = raw_bytes.and_then(|bytes| {
-                hv_decoder::decode_thumbnail_with_ext(&bytes, ext_hint.as_deref(), 240).ok()
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    hv_decoder::decode_thumbnail_with_ext(&bytes, ext_hint.as_deref(), 240).ok()
+                }))
+                .ok()
+                .flatten()
             });
 
             if gen_atomic.load(Ordering::Acquire) != expected_gen {
@@ -281,6 +293,7 @@ impl FileBrowserState {
             self.rename_dialog = Some(RenameDialogState {
                 original_path: entry.path,
                 new_name: entry.name,
+                error_message: None,
             });
         }
     }
@@ -294,7 +307,7 @@ impl FileBrowserState {
     fn trash_entry(&mut self, entry: &BrowserEntry, fallback_idx: usize) -> Option<String> {
         match hv_platform_macos::move_to_trash(&entry.path) {
             Ok(()) => {
-                self.thumbnails.remove(&entry.path);
+                self.thumbnails.pop(&entry.path);
                 let dir = self.current_dir.clone();
                 self.navigate_to(dir, None);
                 if !self.entries.is_empty() {
@@ -830,7 +843,7 @@ impl FileBrowserState {
                                             if matches!(
                                                 entry.kind,
                                                 BrowserEntryKind::Image | BrowserEntryKind::Archive
-                                            ) && !self.thumbnails.contains_key(&entry.path)
+                                            ) && !self.thumbnails.contains(&entry.path)
                                             {
                                                 thumbs_to_request.push((
                                                     entry.path.clone(),
@@ -902,7 +915,7 @@ impl FileBrowserState {
                                     if matches!(
                                         entry.kind,
                                         BrowserEntryKind::Image | BrowserEntryKind::Archive
-                                    ) && !self.thumbnails.contains_key(&entry.path)
+                                    ) && !self.thumbnails.contains(&entry.path)
                                     {
                                         thumbs_to_request.push((
                                             entry.path.clone(),
@@ -968,6 +981,7 @@ impl FileBrowserState {
                     self.rename_dialog = Some(RenameDialogState {
                         original_path: entry.path,
                         new_name: entry.name,
+                        error_message: None,
                     });
                 }
                 if let Some(entry) = activated_entry
@@ -1007,6 +1021,17 @@ impl FileBrowserState {
                                         .desired_width(ui.available_width()),
                                 );
                                 resp.request_focus();
+                                if resp.changed() {
+                                    dlg.error_message = None;
+                                }
+                                if let Some(ref err_msg) = dlg.error_message {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(err_msg)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(255, 140, 140)),
+                                    );
+                                }
                                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                     commit_rename = true;
                                 }
@@ -1033,27 +1058,46 @@ impl FileBrowserState {
 
             if cancel_rename {
                 self.rename_dialog = None;
-            } else if commit_rename && let Some(dlg) = self.rename_dialog.take() {
-                let trimmed = dlg.new_name.trim();
-                if !trimmed.is_empty()
-                    && !trimmed.contains('/')
-                    && let Some(parent) = dlg.original_path.parent()
+            } else if commit_rename && let Some(mut dlg) = self.rename_dialog.take() {
+                let trimmed = dlg.new_name.trim().to_string();
+                if trimmed.is_empty()
+                    || trimmed.contains('/')
+                    || trimmed.contains('\\')
+                    || trimmed == "."
+                    || trimmed == ".."
                 {
-                    let target = parent.join(trimmed);
+                    let msg = "Invalid filename".to_string();
+                    dlg.error_message = Some(msg.clone());
+                    self.rename_dialog = Some(dlg);
+                    action = Some(BrowserAction::Toast(msg));
+                } else if let Some(parent) = dlg.original_path.parent() {
+                    let target = parent.join(&trimmed);
                     if target != dlg.original_path {
-                        match std::fs::rename(&dlg.original_path, &target) {
+                        match hv_platform_macos::rename_without_overwrite(
+                            &dlg.original_path,
+                            &target,
+                        ) {
                             Ok(()) => {
-                                self.thumbnails.remove(&dlg.original_path);
+                                self.thumbnails.pop(&dlg.original_path);
                                 let dir = self.current_dir.clone();
                                 self.navigate_to(dir, Some(&target));
                                 action = Some(BrowserAction::Toast(format!(
                                     "Renamed to: {trimmed}"
                                 )));
                             }
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let msg = format!(
+                                    "File already exists: '{trimmed}' (existing file preserved)"
+                                );
+                                dlg.error_message = Some(msg.clone());
+                                self.rename_dialog = Some(dlg);
+                                action = Some(BrowserAction::Toast(msg));
+                            }
                             Err(err) => {
-                                action = Some(BrowserAction::Toast(format!(
-                                    "Rename failed: {err}"
-                                )));
+                                let msg = format!("Rename failed: {err}");
+                                dlg.error_message = Some(msg.clone());
+                                self.rename_dialog = Some(dlg);
+                                action = Some(BrowserAction::Toast(msg));
                             }
                         }
                     }
@@ -1063,6 +1107,24 @@ impl FileBrowserState {
 
         action
     }
+}
+
+/// Reads a local file for thumbnail generation with a strict byte limit.
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 || len > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(4 * 1024 * 1024));
+    file.by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
 }
 
 fn paint_grid_card(
@@ -1360,5 +1422,24 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_thumbnail_lru_never_exceeds_cap_within_single_folder() {
+        let mut cache: LruCache<PathBuf, u32> =
+            LruCache::new(NonZeroUsize::new(MAX_BROWSER_THUMBNAILS).unwrap());
+        for i in 0..600u32 {
+            let p = PathBuf::from(format!("/folder/img_{i:04}.jpg"));
+            let _ = cache.push(p, i);
+            assert!(cache.len() <= MAX_BROWSER_THUMBNAILS);
+        }
+        assert_eq!(cache.len(), MAX_BROWSER_THUMBNAILS);
+        assert!(!cache.contains(&PathBuf::from("/folder/img_0000.jpg")));
+        assert!(cache.contains(&PathBuf::from("/folder/img_0599.jpg")));
     }
 }

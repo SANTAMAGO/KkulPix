@@ -860,11 +860,16 @@ impl KkulPixApp {
                     generation,
                     index: sec_idx,
                 };
-                if let Some(ref mut renderer) = self.renderer
-                    && renderer.ensure_texture(key, &sec).is_err()
-                {
-                    self.secondary_decoded = None;
-                    return;
+                if let Some(ref mut renderer) = self.renderer {
+                    let primary_key = TextureKey {
+                        generation,
+                        index: self.current_index,
+                    };
+                    renderer.set_protected_textures(&[primary_key, key]);
+                    if renderer.ensure_texture(key, &sec).is_err() {
+                        self.secondary_decoded = None;
+                        return;
+                    }
                 }
                 self.secondary_decoded = Some(sec);
                 self.recompute_view_bounds(reset_view);
@@ -897,6 +902,7 @@ impl KkulPixApp {
         };
 
         if let Some(ref mut renderer) = self.renderer {
+            renderer.set_protected_textures(&[key]);
             if let Err(err) = renderer.ensure_texture(key, &decoded) {
                 self.active_error = Some(err.to_string());
                 self.active_decoded = Some(decoded);
@@ -979,6 +985,18 @@ impl KkulPixApp {
         };
 
         let generation = self.cache.generation();
+        let mut protected = Vec::with_capacity(2);
+        protected.push(TextureKey {
+            generation,
+            index: self.current_index,
+        });
+        if self.secondary_decoded.is_some() {
+            protected.push(TextureKey {
+                generation,
+                index: self.current_index + 1,
+            });
+        }
+        renderer.set_protected_textures(&protected);
         let total = folder.len();
         let mut neighbors = Vec::with_capacity(4);
         for d in 1..=3 {

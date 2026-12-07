@@ -5,9 +5,14 @@ pub mod folder;
 pub mod navigator;
 pub mod supported;
 
-pub use archive::{ArchiveContainer, ArchiveFormat, read_zip_first_image_bytes};
+pub use archive::{
+    ArchiveContainer, ArchiveFormat, DEFAULT_MAX_SOLID_BUFFER_BYTES, read_zip_first_image_bytes,
+    read_zip_first_image_bytes_with_limit,
+};
 pub use browser::{BrowserEntry, BrowserEntryKind, BrowserSort, list_directory};
-pub use container::{ImageBytes, ImageContainer, VfsError};
+pub use container::{
+    DEFAULT_MAX_COVER_BYTES, DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError,
+};
 pub use folder::FolderContainer;
 pub use navigator::{ContainerDirection, find_adjacent_container, find_adjacent_folder};
 pub use supported::{

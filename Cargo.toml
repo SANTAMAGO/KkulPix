@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 authors = ["KkulPix Contributors"]
@@ -58,9 +58,8 @@ jxl-oxide = "0.12"
 flate2 = "1.1"
 moxcms = "0.8"
 
-# VFS, sorting, memory mapping & caching
+# VFS, sorting & caching
 alphanumeric-sort = "1.5"
-memmap2 = "0.9"
 lru = "0.16"
 rayon = "1.10"
 crossbeam-channel = "0.5"

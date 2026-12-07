@@ -1,22 +1,25 @@
 //! Apple Silicon native hardware-accelerated decoding via macOS `ImageIO` (`CGImageSource`).
-//! Handles still & animated formats:
-//! - Still: HEIC/HEIF/HIF, AVIF, JXL (macOS 14+), and hundreds of Camera RAW formats
+//! Handles still & animated formats with strict pre-allocation pixel budgets:
+//! - Still: HEIC/HEIF/HIF, AVIF, JXL (macOS 14+), PSD, and hundreds of Camera RAW formats
 //! - Animated: Animated AVIF/AVIS, Animated GIF, Animated WebP, APNG, HEICS
+//! - Thumbnails: Hardware-downscaled frame-0 decoding via `CGImageSourceCreateThumbnailAtIndex`
 
+use crate::{DecodeBudget, DecodeError};
 use hv_core::{AnimationFrame, ExifOrientation};
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CGPoint, CGRect, CGSize,
-    ConcreteType,
+    CFBoolean, CFData, CFDictionary, CFGetTypeID, CFNumber, CFNumberType, CFString, CGPoint,
+    CGRect, CGSize, ConcreteType, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapInfo, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
-use objc2_image_io::{CGImageSource, kCGImagePropertyOrientation};
+use objc2_image_io::{
+    CGImageSource, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+};
 use std::ffi::c_void;
-
-const MAX_ANIM_FRAMES: usize = 300;
-const MAX_ANIM_BYTES: usize = 180 * 1024 * 1024;
 
 pub struct ImageIoDecoded {
     pub width: u32,
@@ -29,27 +32,34 @@ pub struct ImageIoDecoded {
     pub extra_frames: Vec<AnimationFrame>,
 }
 
-/// Decodes raw image bytes into straight RGBA8 using macOS `ImageIO`.
+/// Decodes raw image bytes into straight RGBA8 using macOS `ImageIO` while enforcing `budget`
+/// BEFORE allocating pixel buffers.
 /// When `target_icc` is provided, CoreGraphics hardware-converts pixels directly from the
 /// image's embedded color space into the active monitor's ICC color space.
-/// When `decode_animation` is true and the source contains multiple frames,
-/// decodes all frames (up to safety limits) along with per-frame delay timings.
 pub fn decode_with_imageio(
     bytes: &[u8],
     decode_animation: bool,
     target_icc: Option<&[u8]>,
-) -> Result<ImageIoDecoded, String> {
+    budget: DecodeBudget,
+) -> Result<ImageIoDecoded, DecodeError> {
     if bytes.is_empty() {
-        return Err("empty input".to_string());
+        return Err(DecodeError::EmptyBuffer);
     }
 
     let cf_data = CFData::from_bytes(bytes);
     let source = unsafe { CGImageSource::with_data(&cf_data, None) }
-        .ok_or_else(|| "CGImageSourceCreateWithData failed".to_string())?;
+        .ok_or_else(|| DecodeError::DecodeFailed("CGImageSourceCreateWithData failed".to_string()))?;
 
     let count = unsafe { source.count() };
     if count == 0 {
-        return Err("ImageIO found 0 images in data".to_string());
+        return Err(DecodeError::DecodeFailed(
+            "ImageIO found 0 images in data".to_string(),
+        ));
+    }
+
+    // Validate header dimensions BEFORE ImageIO decodes frame 0 into memory.
+    if let Some((hdr_w, hdr_h)) = read_dimensions(&source) {
+        budget.validate_dimensions(hdr_w, hdr_h)?;
     }
 
     let base_format = unsafe { source.r#type() }
@@ -58,38 +68,40 @@ pub fn decode_with_imageio(
 
     let orientation = read_orientation(&source).unwrap_or(ExifOrientation::Normal);
 
-    let target_cs = target_icc
-        .filter(|icc| !icc.is_empty())
-        .and_then(|icc| {
-            let icc_cf = CFData::from_bytes(icc);
-            unsafe { CGColorSpace::with_icc_data(Some(icc_cf.as_ref())) }
-        });
+    let target_cs = target_icc.filter(|icc| !icc.is_empty()).and_then(|icc| {
+        let icc_cf = CFData::from_bytes(icc);
+        unsafe { CGColorSpace::with_icc_data(Some(icc_cf.as_ref())) }
+    });
 
     let color_space = target_cs
         .or_else(|| unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) })
         .or_else(CGColorSpace::new_device_rgb)
-        .ok_or_else(|| "failed to create target CGColorSpace".to_string())?;
+        .ok_or_else(|| {
+            DecodeError::DecodeFailed("failed to create target CGColorSpace".to_string())
+        })?;
 
     let (width, height, frame0_rgba, color_profile_name) =
-        render_frame_to_rgba8(&source, 0, &color_space, None)?;
+        render_frame_to_rgba8(&source, 0, &color_space, None, budget)?;
 
     let mut frame0_delay_ms = 0u32;
     let mut extra_frames = Vec::new();
 
-    if decode_animation && count > 1 {
+    if decode_animation && count > 1 && budget.max_anim_frames > 1 {
         frame0_delay_ms = read_frame_delay_ms(&source, 0);
-        let frame_bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        let max_by_mem = if frame_bytes > 0 {
-            (MAX_ANIM_BYTES / frame_bytes).max(1)
-        } else {
-            1
-        };
-        let target_frames = count.min(MAX_ANIM_FRAMES).min(max_by_mem);
+        let frame_bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let max_by_mem = budget
+            .max_anim_bytes
+            .checked_div(frame_bytes)
+            .unwrap_or(1)
+            .max(1);
+        let target_frames = count.min(budget.max_anim_frames).min(max_by_mem);
 
         extra_frames.reserve(target_frames.saturating_sub(1));
         for idx in 1..target_frames {
             if let Ok((_, _, rgba, _)) =
-                render_frame_to_rgba8(&source, idx, &color_space, Some((width, height)))
+                render_frame_to_rgba8(&source, idx, &color_space, Some((width, height)), budget)
             {
                 let delay_ms = read_frame_delay_ms(&source, idx);
                 extra_frames.push(AnimationFrame { rgba, delay_ms });
@@ -121,70 +133,159 @@ pub fn decode_with_imageio(
     })
 }
 
+/// Hardware-accelerated single-frame downscaled thumbnail decoder using
+/// `CGImageSourceCreateThumbnailAtIndex` (decodes ONLY frame 0 directly at `max_edge`,
+/// with EXIF orientation applied by ImageIO).
+pub fn decode_thumbnail_with_imageio(
+    bytes: &[u8],
+    max_edge: u32,
+    budget: DecodeBudget,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::EmptyBuffer);
+    }
+
+    let cf_data = CFData::from_bytes(bytes);
+    let source = unsafe { CGImageSource::with_data(&cf_data, None) }
+        .ok_or_else(|| DecodeError::DecodeFailed("CGImageSourceCreateWithData failed".to_string()))?;
+
+    let count = unsafe { source.count() };
+    if count == 0 {
+        return Err(DecodeError::DecodeFailed(
+            "ImageIO found 0 images in data".to_string(),
+        ));
+    }
+
+    // Reject pathological source dimensions before creating the thumbnail.
+    if let Some((hdr_w, hdr_h)) = read_dimensions(&source) {
+        budget.validate_dimensions(hdr_w, hdr_h)?;
+    }
+
+    let max_edge_i32 = max_edge.clamp(16, budget.max_dimension.min(4096)) as i32;
+    let cf_max_px = CFNumber::new_i32(max_edge_i32);
+    let cf_true = CFBoolean::new(true);
+
+    let keys: [*const c_void; 3] = unsafe {
+        [
+            kCGImageSourceCreateThumbnailFromImageAlways as *const CFString as *const c_void,
+            kCGImageSourceCreateThumbnailWithTransform as *const CFString as *const c_void,
+            kCGImageSourceThumbnailMaxPixelSize as *const CFString as *const c_void,
+        ]
+    };
+    let values: [*const c_void; 3] = [
+        cf_true as *const CFBoolean as *const c_void,
+        cf_true as *const CFBoolean as *const c_void,
+        cf_max_px.as_ref() as *const CFNumber as *const c_void,
+    ];
+
+    let options = unsafe {
+        CFDictionary::new(
+            None,
+            keys.as_ptr() as *mut *const c_void,
+            values.as_ptr() as *mut *const c_void,
+            3,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
+    }
+    .ok_or_else(|| DecodeError::DecodeFailed("failed to build ImageIO thumbnail options".to_string()))?;
+
+    let cg_image = unsafe { source.thumbnail_at_index(0, Some(&options)) }
+        .ok_or_else(|| DecodeError::DecodeFailed("CGImageSourceCreateThumbnailAtIndex failed".to_string()))?;
+
+    let color_space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }
+        .or_else(CGColorSpace::new_device_rgb)
+        .ok_or_else(|| DecodeError::DecodeFailed("failed to create sRGB CGColorSpace".to_string()))?;
+
+    rasterize_cgimage(&cg_image, &color_space, None, budget)
+}
+
 fn render_frame_to_rgba8(
     source: &CGImageSource,
     index: usize,
     color_space: &CGColorSpace,
     expected_dims: Option<(u32, u32)>,
-) -> Result<(u32, u32, Vec<u8>, Option<String>), String> {
-    let cg_image = unsafe { source.image_at_index(index, None) }
-        .ok_or_else(|| format!("CGImageSourceCreateImageAtIndex({index}) failed"))?;
+    budget: DecodeBudget,
+) -> Result<(u32, u32, Vec<u8>, Option<String>), DecodeError> {
+    let cg_image = unsafe { source.image_at_index(index, None) }.ok_or_else(|| {
+        DecodeError::DecodeFailed(format!("CGImageSourceCreateImageAtIndex({index}) failed"))
+    })?;
 
     let source_profile_name = if index == 0 {
         CGImage::color_space(Some(&cg_image)).and_then(|cs| {
             CGColorSpace::icc_data(Some(&cs))
                 .and_then(|data| crate::color_profile::icc_profile_description(&data.to_vec()))
-                .or_else(|| CGColorSpace::name(Some(&cs)).map(|n| clean_cg_profile_name(&n.to_string())))
+                .or_else(|| {
+                    CGColorSpace::name(Some(&cs)).map(|n| clean_cg_profile_name(&n.to_string()))
+                })
         })
     } else {
         None
     };
 
-    let raw_w = CGImage::width(Some(&cg_image));
-    let raw_h = CGImage::height(Some(&cg_image));
+    let (w, h, rgba) = rasterize_cgimage(&cg_image, color_space, expected_dims, budget)?;
+    Ok((w, h, rgba, source_profile_name))
+}
+
+fn rasterize_cgimage(
+    cg_image: &CGImage,
+    color_space: &CGColorSpace,
+    expected_dims: Option<(u32, u32)>,
+    budget: DecodeBudget,
+) -> Result<(u32, u32, Vec<u8>), DecodeError> {
+    let raw_w = CGImage::width(Some(cg_image));
+    let raw_h = CGImage::height(Some(cg_image));
     if raw_w == 0 || raw_h == 0 {
-        return Err("ImageIO returned 0x0 image".to_string());
+        return Err(DecodeError::DecodeFailed(
+            "ImageIO returned 0x0 image".to_string(),
+        ));
     }
 
     let (width, height) = match expected_dims {
-        Some((ew, eh)) => (ew as usize, eh as usize),
-        None => (raw_w, raw_h),
+        Some((ew, eh)) => (ew, eh),
+        None => {
+            let w32 = u32::try_from(raw_w).map_err(|_| {
+                DecodeError::BudgetExceeded(format!("image width {raw_w} exceeds u32"))
+            })?;
+            let h32 = u32::try_from(raw_h).map_err(|_| {
+                DecodeError::BudgetExceeded(format!("image height {raw_h} exceeds u32"))
+            })?;
+            (w32, h32)
+        }
     };
 
-    let bytes_per_row = width
+    // Enforce max dimension, max pixel count, and max RGBA byte budget BEFORE allocating!
+    let total_bytes = budget.validate_dimensions(width, height)?;
+    let bytes_per_row = (width as usize)
         .checked_mul(4)
-        .ok_or_else(|| "width overflow".to_string())?;
-    let total_bytes = bytes_per_row
-        .checked_mul(height)
-        .ok_or_else(|| "buffer size overflow".to_string())?;
+        .ok_or_else(|| DecodeError::BudgetExceeded("width overflow".to_string()))?;
 
     let mut rgba = vec![0u8; total_bytes];
 
-    let bitmap_info =
-        CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
 
     let ctx = unsafe {
         CGBitmapContextCreate(
             rgba.as_mut_ptr() as *mut c_void,
-            width,
-            height,
+            width as usize,
+            height as usize,
             8,
             bytes_per_row,
             Some(color_space),
             bitmap_info,
         )
     }
-    .ok_or_else(|| "CGBitmapContextCreate failed".to_string())?;
+    .ok_or_else(|| DecodeError::DecodeFailed("CGBitmapContextCreate failed".to_string()))?;
 
     let rect = CGRect::new(
         CGPoint::new(0.0, 0.0),
         CGSize::new(width as f64, height as f64),
     );
-    CGContext::draw_image(Some(&ctx), rect, Some(&cg_image));
+    CGContext::draw_image(Some(&ctx), rect, Some(cg_image));
     drop(ctx);
 
     unpremultiply_rgba8(&mut rgba);
-    Ok((width as u32, height as u32, rgba, source_profile_name))
+    Ok((width, height, rgba))
 }
 
 fn clean_cg_profile_name(raw: &str) -> String {
@@ -193,9 +294,20 @@ fn clean_cg_profile_name(raw: &str) -> String {
         .to_string()
 }
 
-fn read_orientation(source: &CGImageSource) -> Option<ExifOrientation> {
+fn read_dimensions(source: &CGImageSource) -> Option<(u32, u32)> {
     let props = unsafe { source.properties_at_index(0, None) }?;
-    let key_ptr: *const CFString = unsafe { kCGImagePropertyOrientation };
+    let w = read_cf_i64_prop(&props, unsafe { kCGImagePropertyPixelWidth })?;
+    let h = read_cf_i64_prop(&props, unsafe { kCGImagePropertyPixelHeight })?;
+    let w32 = u32::try_from(w).ok()?;
+    let h32 = u32::try_from(h).ok()?;
+    if w32 > 0 && h32 > 0 {
+        Some((w32, h32))
+    } else {
+        None
+    }
+}
+
+fn read_cf_i64_prop(props: &CFDictionary, key_ptr: *const CFString) -> Option<i64> {
     let val_ptr = unsafe { props.value(key_ptr as *const c_void) };
     if val_ptr.is_null() {
         return None;
@@ -205,15 +317,16 @@ fn read_orientation(source: &CGImageSource) -> Option<ExifOrientation> {
         return None;
     }
     let num: &CFNumber = unsafe { &*(val_ptr as *const CFNumber) };
-    let mut orient_val: i32 = 1;
-    let ok = unsafe {
-        num.value(
-            CFNumberType::SInt32Type,
-            &mut orient_val as *mut i32 as *mut c_void,
-        )
-    };
-    if ok && (1..=8).contains(&orient_val) {
-        Some(ExifOrientation::from_u16(orient_val as u16))
+    let mut val: i64 = 0;
+    let ok = unsafe { num.value(CFNumberType::SInt64Type, &mut val as *mut i64 as *mut c_void) };
+    ok.then_some(val)
+}
+
+fn read_orientation(source: &CGImageSource) -> Option<ExifOrientation> {
+    let props = unsafe { source.properties_at_index(0, None) }?;
+    let val = read_cf_i64_prop(&props, unsafe { kCGImagePropertyOrientation })?;
+    if (1..=8).contains(&val) {
+        Some(ExifOrientation::from_u16(val as u16))
     } else {
         None
     }
@@ -243,8 +356,9 @@ fn read_frame_delay_ms(source: &CGImageSource, index: usize) -> u32 {
 
         for delay_key in delay_keys {
             let cf_delay_key = CFString::from_str(delay_key);
-            let num_ptr =
-                unsafe { sub_dict.value(cf_delay_key.as_ref() as *const CFString as *const c_void) };
+            let num_ptr = unsafe {
+                sub_dict.value(cf_delay_key.as_ref() as *const CFString as *const c_void)
+            };
             if num_ptr.is_null() {
                 continue;
             }
@@ -270,7 +384,7 @@ fn read_frame_delay_ms(source: &CGImageSource, index: usize) -> u32 {
 }
 
 fn unpremultiply_rgba8(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
             let af = a as u32;

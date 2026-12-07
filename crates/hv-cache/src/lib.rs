@@ -47,10 +47,12 @@ impl CacheInner {
         self.errors.remove(&key);
 
         let added_bytes = image.byte_size();
-        if let Some(prev) = self.lru.put(key, image) {
-            self.current_bytes = self.current_bytes.saturating_sub(prev.byte_size());
+        // Use `push` instead of `put` so both duplicate-key replacements AND capacity-cap
+        // auto-evictions return the evicted entry and keep `current_bytes` exact.
+        if let Some((_, evicted)) = self.lru.push(key, image) {
+            self.current_bytes = self.current_bytes.saturating_sub(evicted.byte_size());
         }
-        self.current_bytes += added_bytes;
+        self.current_bytes = self.current_bytes.saturating_add(added_bytes);
 
         // Evict least-recently-used entries until under memory budget,
         // preserving at least the active image.
@@ -108,6 +110,9 @@ impl ImageCacheManager {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|idx| format!("hv-decoder-{idx}"))
+            .panic_handler(|_| {
+                tracing::error!("Recovered from unexpected panic in hv-decoder worker thread");
+            })
             .build()
             .expect("failed to build decoder thread pool");
 
@@ -285,14 +290,20 @@ impl ImageCacheManager {
                     if gen_atomic.load(Ordering::Acquire) != key.generation {
                         return Err("cancelled".to_string());
                     }
-                    hv_decoder::decode_image_with_options(
-                        bytes.as_ref(),
-                        hv_decoder::DecodeOptions {
-                            ext: ext_hint.as_deref(),
-                            monitor_icc: monitor_icc.as_deref().map(|v| v.as_slice()),
-                        },
-                    )
-                    .map_err(|e| e.to_string())
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hv_decoder::decode_image_with_options(
+                            bytes.as_ref(),
+                            hv_decoder::DecodeOptions {
+                                ext: ext_hint.as_deref(),
+                                monitor_icc: monitor_icc.as_deref().map(|v| v.as_slice()),
+                                ..hv_decoder::DecodeOptions::default()
+                            },
+                        )
+                    }));
+                    match caught {
+                        Ok(res) => res.map_err(|e| e.to_string()),
+                        Err(_) => Err("Decoder panicked on malformed image".to_string()),
+                    }
                 });
 
             if gen_atomic.load(Ordering::Acquire) != key.generation {
@@ -381,5 +392,44 @@ mod tests {
         assert!(matches!(cache.get(3), CacheLookup::Hit(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lru_byte_accounting_matches_retained_entries_after_capacity_eviction() {
+        let mut inner = CacheInner::new(512 * 1024 * 1024);
+        let active_key = CacheKey {
+            generation: 1,
+            index: 299,
+        };
+
+        // Insert 300 entries (exceeding the 256-entry LruCache capacity cap)
+        for i in 0..300 {
+            let img = Arc::new(DecodedImage {
+                width: 16,
+                height: 16,
+                rgba: vec![0u8; 16 * 16 * 4],
+                orientation: hv_core::ExifOrientation::Normal,
+                format_name: "PNG",
+                file_size: 1024,
+                decode_ms: 0.1,
+                exif: hv_core::ExifSummary::default(),
+                ai_info: None,
+                color_profile_name: None,
+                frame0_delay_ms: 0,
+                extra_frames: Vec::new(),
+            });
+            inner.insert(
+                CacheKey {
+                    generation: 1,
+                    index: i,
+                },
+                img,
+                active_key,
+            );
+        }
+
+        assert_eq!(inner.lru.len(), 256);
+        let actual_sum: usize = inner.lru.iter().map(|(_, v)| v.byte_size()).sum();
+        assert_eq!(inner.current_bytes, actual_sum);
     }
 }

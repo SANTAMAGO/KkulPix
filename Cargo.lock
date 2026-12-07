@@ -1398,7 +1398,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hv-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "egui",
@@ -1409,6 +1409,7 @@ dependencies = [
  "hv-platform-macos",
  "hv-renderer",
  "hv-vfs",
+ "lru",
  "rayon",
  "tracing",
  "tracing-subscriber",
@@ -1417,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "hv-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "hv-core",
@@ -1430,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "hv-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -1440,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "hv-decoder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "hv-core",
@@ -1460,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "hv-platform-macos"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1472,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "hv-renderer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1487,11 +1488,10 @@ dependencies = [
 
 [[package]]
 name = "hv-vfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alphanumeric-sort",
  "hv-core",
- "memmap2",
  "sevenz-rust2",
  "tar",
  "thiserror 2.0.21",

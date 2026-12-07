@@ -1,21 +1,29 @@
-use crate::container::{ImageBytes, ImageContainer, VfsError};
+use crate::container::{DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError, read_bounded};
 use crate::supported::is_supported_image;
 use hv_core::{ContainerKind, ImageEntry};
-use memmap2::Mmap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-/// Local directory container with natural-sorted image entries and mmap reads.
+/// Local directory container with natural-sorted image entries and safe bounded file reads.
 #[derive(Debug, Clone)]
 pub struct FolderContainer {
     root_dir: PathBuf,
     entries: Vec<ImageEntry>,
+    max_entry_bytes: usize,
 }
 
 impl FolderContainer {
     /// Opens a folder directly or opens the parent folder of a target image file.
     /// Returns `(FolderContainer, initial_index)`.
     pub fn open_from_path(path: impl AsRef<Path>) -> Result<(Self, usize), VfsError> {
+        Self::open_from_path_with_limit(path, DEFAULT_MAX_ENTRY_BYTES)
+    }
+
+    /// Opens a folder with a custom maximum per-file read byte limit.
+    pub fn open_from_path_with_limit(
+        path: impl AsRef<Path>,
+        max_entry_bytes: usize,
+    ) -> Result<(Self, usize), VfsError> {
         let path = path.as_ref();
         if !path.exists() {
             return Err(VfsError::NotFound(path.display().to_string()));
@@ -37,7 +45,7 @@ impl FolderContainer {
             return Err(VfsError::EmptyContainer(root_dir.display().to_string()));
         }
 
-        // Natural sort: 1.jpg < 2.jpg < 10.jpg (matching Honeyview & Finder)
+        // Natural sort: 1.jpg < 2.jpg < 10.jpg (matching Finder & KkulPix)
         entries.sort_by(|a, b| alphanumeric_sort::compare_str(&a.name, &b.name));
 
         let initial_index = target_file
@@ -49,7 +57,14 @@ impl FolderContainer {
             })
             .unwrap_or(0);
 
-        Ok((Self { root_dir, entries }, initial_index))
+        Ok((
+            Self {
+                root_dir,
+                entries,
+                max_entry_bytes,
+            },
+            initial_index,
+        ))
     }
 
     /// Removes an entry at `index` (e.g. after moving a file to Trash) and returns
@@ -94,18 +109,16 @@ impl ImageContainer for FolderContainer {
             .get(index)
             .ok_or(VfsError::IndexOutOfBounds(index))?;
 
-        let file = File::open(&entry.path)?;
+        let mut file = File::open(&entry.path)?;
         let len = file.metadata()?.len();
         if len == 0 {
             return Ok(ImageBytes::Owned(Vec::new()));
         }
 
-        // Memory-map local files for zero-copy decoding; fall back to regular read on failure.
-        // Safety: we only read bytes from the immutable mapping while decoding.
-        match unsafe { Mmap::map(&file) } {
-            Ok(mmap) => Ok(ImageBytes::Mmap(mmap)),
-            Err(_) => Ok(ImageBytes::Owned(std::fs::read(&entry.path)?)),
-        }
+        // Safe bounded regular file read from the open file handle (avoids mmap UB/SIGBUS
+        // if another process concurrently modifies or truncates the file).
+        let buf = read_bounded(&mut file, self.max_entry_bytes, Some(len), &entry.name)?;
+        Ok(ImageBytes::Owned(buf))
     }
 }
 
@@ -179,6 +192,28 @@ mod tests {
         let names: Vec<&str> = container.entries().iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["1.jpg", "2.jpg", "10.jpg", "20.png"]);
         assert_eq!(idx, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_folder_read_enforces_size_limit_without_mmap() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hv_folder_limit_test_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("1.png"), vec![1u8; 32]).unwrap();
+        std::fs::write(dir.join("2.png"), vec![2u8; 2048]).unwrap();
+
+        let (container, _) = FolderContainer::open_from_path_with_limit(&dir, 256).unwrap();
+        assert_eq!(container.read_bytes(0).unwrap().as_ref(), &[1u8; 32]);
+        assert!(matches!(
+            container.read_bytes(1),
+            Err(VfsError::LimitExceeded { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

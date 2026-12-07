@@ -1,14 +1,17 @@
-use crate::container::{ImageBytes, ImageContainer, VfsError};
+use crate::container::{
+    DEFAULT_MAX_COVER_BYTES, DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError,
+    read_bounded,
+};
 use crate::supported::is_archive_image_entry;
 use hv_core::{ContainerKind, ImageEntry};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Maximum uncompressed bytes to buffer in RAM for solid/sequential archives (RAR, solid 7z).
-const MAX_SOLID_BUFFER_BYTES: usize = 384 * 1024 * 1024;
+pub const DEFAULT_MAX_SOLID_BUFFER_BYTES: usize = 384 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -52,7 +55,7 @@ enum ArchiveBackend {
         buffered: Mutex<SolidBuffer>,
     },
     SevenZ {
-        reader: Mutex<sevenz_rust2::ArchiveReader<File>>,
+        reader: Box<Mutex<sevenz_rust2::ArchiveReader<File>>>,
         inner_names: Vec<String>,
         is_solid: bool,
         buffered: Mutex<SolidBuffer>,
@@ -71,8 +74,8 @@ struct SolidBuffer {
 }
 
 impl SolidBuffer {
-    fn insert_if_room(&mut self, key: String, data: Vec<u8>) {
-        if self.total_bytes.saturating_add(data.len()) <= MAX_SOLID_BUFFER_BYTES {
+    fn insert_if_room(&mut self, key: String, data: Vec<u8>, max_solid_bytes: usize) {
+        if self.total_bytes.saturating_add(data.len()) <= max_solid_bytes {
             self.total_bytes += data.len();
             self.map.insert(key, data);
         }
@@ -80,15 +83,25 @@ impl SolidBuffer {
 }
 
 /// Virtual container reading images directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR archives
-/// without extracting files to disk.
+/// without extracting files to disk, enforcing strict per-entry and solid-cache byte limits.
 pub struct ArchiveContainer {
     archive_path: PathBuf,
     entries: Vec<ImageEntry>,
     backend: ArchiveBackend,
+    max_entry_bytes: usize,
+    max_solid_bytes: usize,
 }
 
 impl ArchiveContainer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VfsError> {
+        Self::open_with_limits(path, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_SOLID_BUFFER_BYTES)
+    }
+
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
         let path = path.as_ref();
         if !path.exists() {
             return Err(VfsError::NotFound(path.display().to_string()));
@@ -99,14 +112,18 @@ impl ArchiveContainer {
         })?;
 
         match format {
-            ArchiveFormat::Zip => Self::open_zip(canonical),
-            ArchiveFormat::Rar => Self::open_rar(canonical),
-            ArchiveFormat::SevenZ => Self::open_sevenz(canonical),
-            ArchiveFormat::Tar => Self::open_tar(canonical),
+            ArchiveFormat::Zip => Self::open_zip(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::Rar => Self::open_rar(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::SevenZ => Self::open_sevenz(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::Tar => Self::open_tar(canonical, max_entry_bytes, max_solid_bytes),
         }
     }
 
-    fn open_zip(path: PathBuf) -> Result<Self, VfsError> {
+    fn open_zip(
+        path: PathBuf,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| VfsError::Archive(format!("ZIP open error: {e}")))?;
@@ -150,10 +167,16 @@ impl ArchiveContainer {
                 archive: Mutex::new(archive),
                 zip_indices,
             },
+            max_entry_bytes,
+            max_solid_bytes,
         })
     }
 
-    fn open_rar(path: PathBuf) -> Result<Self, VfsError> {
+    fn open_rar(
+        path: PathBuf,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
         let mut open_archive = unrar::Archive::new(&path)
             .open_for_listing()
             .map_err(|e| VfsError::Archive(format!("RAR open error: {e}")))?;
@@ -203,10 +226,16 @@ impl ArchiveContainer {
                 inner_names,
                 buffered: Mutex::new(SolidBuffer::default()),
             },
+            max_entry_bytes,
+            max_solid_bytes,
         })
     }
 
-    fn open_sevenz(path: PathBuf) -> Result<Self, VfsError> {
+    fn open_sevenz(
+        path: PathBuf,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
         let reader = sevenz_rust2::ArchiveReader::open(&path, sevenz_rust2::Password::empty())
             .map_err(|e| VfsError::Archive(format!("7Z open error: {e}")))?;
 
@@ -241,15 +270,21 @@ impl ArchiveContainer {
             archive_path: path,
             entries,
             backend: ArchiveBackend::SevenZ {
-                reader: Mutex::new(reader),
+                reader: Box::new(Mutex::new(reader)),
                 inner_names,
                 is_solid,
                 buffered: Mutex::new(SolidBuffer::default()),
             },
+            max_entry_bytes,
+            max_solid_bytes,
         })
     }
 
-    fn open_tar(path: PathBuf) -> Result<Self, VfsError> {
+    fn open_tar(
+        path: PathBuf,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+    ) -> Result<Self, VfsError> {
         let file = File::open(&path)?;
         let mut archive = tar::Archive::new(file);
         let mut items: Vec<(String, u64, u64)> = Vec::new();
@@ -295,6 +330,8 @@ impl ArchiveContainer {
                 file: Mutex::new(seek_file),
                 ranges,
             },
+            max_entry_bytes,
+            max_solid_bytes,
         })
     }
 }
@@ -325,20 +362,24 @@ impl ImageContainer for ArchiveContainer {
             return Err(VfsError::IndexOutOfBounds(index));
         }
 
+        let max_entry = self.max_entry_bytes;
+        let max_solid = self.max_solid_bytes;
+
         match &self.backend {
             ArchiveBackend::Zip {
                 archive,
                 zip_indices,
             } => {
                 let zidx = zip_indices[index];
+                let entry_label = &self.entries[index].name;
                 let mut guard = archive
                     .lock()
                     .map_err(|_| VfsError::Archive("ZIP lock poisoned".to_string()))?;
                 let mut file = guard
                     .by_index(zidx)
                     .map_err(|e| VfsError::Archive(format!("ZIP read error: {e}")))?;
-                let mut buf = Vec::with_capacity(file.size().min(32 * 1024 * 1024) as usize);
-                file.read_to_end(&mut buf)?;
+                let hint = file.size();
+                let buf = read_bounded(&mut file, max_entry, Some(hint), entry_label)?;
                 Ok(ImageBytes::Owned(buf))
             }
             ArchiveBackend::Rar {
@@ -350,11 +391,17 @@ impl ImageContainer for ArchiveContainer {
                 if let Ok(guard) = buffered.lock()
                     && let Some(cached) = guard.map.get(target_name)
                 {
+                    if cached.len() > max_entry {
+                        return Err(VfsError::LimitExceeded {
+                            label: target_name.clone(),
+                            limit: max_entry,
+                        });
+                    }
                     return Ok(ImageBytes::Owned(cached.clone()));
                 }
 
-                // Stream through RAR; cache encountered image entries up to MAX_SOLID_BUFFER_BYTES
-                // so subsequent page flips are instant even for solid RAR archives.
+                // Stream through RAR while checking declared unpacked_size BEFORE reading
+                // and enforcing both per-entry and solid-buffer budgets.
                 let mut open_archive = unrar::Archive::new(archive_path)
                     .open_for_processing()
                     .map_err(|e| VfsError::Archive(format!("RAR process error: {e}")))?;
@@ -367,19 +414,40 @@ impl ImageContainer for ArchiveContainer {
                     match open_archive.read_header() {
                         Ok(Some(header)) => {
                             let name = header.entry().filename.to_string_lossy().into_owned();
+                            let unpacked = header.entry().unpacked_size;
                             let is_target = name == *target_name;
                             let is_dir = header.entry().is_directory();
                             let is_img = !is_dir && is_archive_image_entry(&name);
 
-                            if is_target || (is_img && batch_bytes < MAX_SOLID_BUFFER_BYTES) {
+                            if is_target && unpacked > max_entry as u64 {
+                                return Err(VfsError::LimitExceeded {
+                                    label: name,
+                                    limit: max_entry,
+                                });
+                            }
+
+                            let can_buffer = is_img
+                                && unpacked <= max_entry as u64
+                                && (batch_bytes as u64).saturating_add(unpacked) <= max_solid as u64;
+
+                            if is_target || can_buffer {
                                 let (data, next) = header
                                     .read()
                                     .map_err(|e| VfsError::Archive(format!("RAR read error: {e}")))?;
                                 open_archive = next;
+                                if data.len() > max_entry {
+                                    if is_target {
+                                        return Err(VfsError::LimitExceeded {
+                                            label: name,
+                                            limit: max_entry,
+                                        });
+                                    }
+                                    continue;
+                                }
                                 if is_target {
                                     found = Some(data.clone());
                                 }
-                                if batch_bytes.saturating_add(data.len()) <= MAX_SOLID_BUFFER_BYTES {
+                                if batch_bytes.saturating_add(data.len()) <= max_solid {
                                     batch_bytes += data.len();
                                     new_entries.push((name, data));
                                 }
@@ -399,7 +467,7 @@ impl ImageContainer for ArchiveContainer {
 
                 if let Ok(mut guard) = buffered.lock() {
                     for (k, v) in new_entries {
-                        guard.insert_if_room(k, v);
+                        guard.insert_if_room(k, v, max_solid);
                     }
                 }
 
@@ -417,6 +485,12 @@ impl ImageContainer for ArchiveContainer {
                 if let Ok(guard) = buffered.lock()
                     && let Some(cached) = guard.map.get(target_name)
                 {
+                    if cached.len() > max_entry {
+                        return Err(VfsError::LimitExceeded {
+                            label: target_name.clone(),
+                            limit: max_entry,
+                        });
+                    }
                     return Ok(ImageBytes::Owned(cached.clone()));
                 }
 
@@ -424,40 +498,70 @@ impl ImageContainer for ArchiveContainer {
                     .lock()
                     .map_err(|_| VfsError::Archive("7Z lock poisoned".to_string()))?;
 
-                if !*is_solid {
-                    let data = guard
-                        .read_file(target_name)
-                        .map_err(|e| VfsError::Archive(format!("7Z read error: {e}")))?;
-                    return Ok(ImageBytes::Owned(data));
+                // Check declared uncompressed size before decompressing.
+                if let Some(meta) = guard.archive().files.iter().find(|f| f.name == *target_name)
+                    && meta.size > max_entry as u64
+                {
+                    return Err(VfsError::LimitExceeded {
+                        label: target_name.clone(),
+                        limit: max_entry,
+                    });
                 }
 
-                // Solid 7z: extract and buffer all image entries in one pass (within budget).
+                // Stream entries through `read_bounded` so decompression aborts immediately
+                // if actual decompressed size exceeds `max_entry`.
                 let mut found: Option<Vec<u8>> = None;
+                let mut limit_err: Option<VfsError> = None;
                 let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
                 let mut batch_bytes = 0usize;
+                let buffer_siblings = *is_solid;
 
-                guard
-                    .for_each_entries(|entry, r| {
-                        if !entry.is_directory && is_archive_image_entry(&entry.name) {
-                            let mut data = Vec::with_capacity(
-                                (entry.size as usize).min(16 * 1024 * 1024),
-                            );
-                            r.read_to_end(&mut data)?;
-                            if entry.name == *target_name {
-                                found = Some(data.clone());
+                let iter_res = guard.for_each_entries(|entry, r| {
+                    if entry.is_directory {
+                        return Ok(true);
+                    }
+                    let is_target = entry.name == *target_name;
+                    let is_img = is_archive_image_entry(&entry.name);
+                    let can_buffer = buffer_siblings
+                        && is_img
+                        && entry.size <= max_entry as u64
+                        && (batch_bytes as u64).saturating_add(entry.size) <= max_solid as u64;
+
+                    if is_target || can_buffer {
+                        match read_bounded(r, max_entry, Some(entry.size), &entry.name) {
+                            Ok(data) => {
+                                if is_target {
+                                    found = Some(data.clone());
+                                }
+                                if buffer_siblings
+                                    && batch_bytes.saturating_add(data.len()) <= max_solid
+                                {
+                                    batch_bytes += data.len();
+                                    collected.push((entry.name.clone(), data));
+                                }
+                                if is_target && !buffer_siblings {
+                                    return Ok(false);
+                                }
                             }
-                            if batch_bytes.saturating_add(data.len()) <= MAX_SOLID_BUFFER_BYTES {
-                                batch_bytes += data.len();
-                                collected.push((entry.name.clone(), data));
+                            Err(err) => {
+                                if is_target {
+                                    limit_err = Some(err);
+                                    return Ok(false);
+                                }
                             }
                         }
-                        Ok(true)
-                    })
-                    .map_err(|e| VfsError::Archive(format!("7Z solid read error: {e}")))?;
+                    }
+                    Ok(true)
+                });
 
-                if let Ok(mut bguard) = buffered.lock() {
+                if let Some(err) = limit_err {
+                    return Err(err);
+                }
+                iter_res.map_err(|e| VfsError::Archive(format!("7Z read error: {e}")))?;
+
+                if buffer_siblings && let Ok(mut bguard) = buffered.lock() {
                     for (k, v) in collected {
-                        bguard.insert_if_room(k, v);
+                        bguard.insert_if_room(k, v, max_solid);
                     }
                 }
 
@@ -467,25 +571,44 @@ impl ImageContainer for ArchiveContainer {
             }
             ArchiveBackend::Tar { file, ranges } => {
                 let (offset, size) = ranges[index];
+                let entry_label = &self.entries[index].name;
+                if size > max_entry as u64 {
+                    return Err(VfsError::LimitExceeded {
+                        label: entry_label.clone(),
+                        limit: max_entry,
+                    });
+                }
                 let mut guard = file
                     .lock()
                     .map_err(|_| VfsError::Archive("TAR lock poisoned".to_string()))?;
                 guard.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; size as usize];
-                guard.read_exact(&mut buf)?;
+                let mut limited = std::io::Read::take(&mut *guard, size);
+                let buf = read_bounded(&mut limited, max_entry, Some(size), entry_label)?;
                 Ok(ImageBytes::Owned(buf))
             }
         }
     }
 }
 
-/// Fast first-image cover probe for ZIP archives (used for File Manager thumbnail previews).
+/// Fast first-image cover probe for ZIP archives (used for File Manager thumbnail previews),
+/// enforcing `DEFAULT_MAX_COVER_BYTES` during decompression.
 pub fn read_zip_first_image_bytes(path: &Path) -> Option<Vec<u8>> {
+    read_zip_first_image_bytes_with_limit(path, DEFAULT_MAX_COVER_BYTES)
+        .ok()
+        .flatten()
+}
+
+/// First-image cover probe for ZIP archives with an explicit maximum decompressed byte limit.
+pub fn read_zip_first_image_bytes_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, VfsError> {
     if ArchiveFormat::from_path(path) != Some(ArchiveFormat::Zip) {
-        return None;
+        return Ok(None);
     }
-    let file = File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let file = File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| VfsError::Archive(format!("ZIP cover open error: {e}")))?;
     let mut best: Option<(String, usize)> = None;
     for idx in 0..archive.len() {
         let Ok(raw) = archive.by_index_raw(idx) else {
@@ -507,11 +630,15 @@ pub fn read_zip_first_image_bytes(path: &Path) -> Option<Vec<u8>> {
             }
         }
     }
-    let (_, idx) = best?;
-    let mut entry = archive.by_index(idx).ok()?;
-    let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-    entry.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let Some((name, idx)) = best else {
+        return Ok(None);
+    };
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| VfsError::Archive(format!("ZIP cover read error: {e}")))?;
+    let hint = entry.size();
+    let buf = read_bounded(&mut entry, max_bytes, Some(hint), &name)?;
+    Ok(Some(buf))
 }
 
 #[cfg(test)]
@@ -552,6 +679,51 @@ mod tests {
         assert_eq!(container.read_bytes(0).unwrap().as_ref(), b"img1");
         assert_eq!(container.read_bytes(1).unwrap().as_ref(), b"img2");
         assert_eq!(container.read_bytes(2).unwrap().as_ref(), b"img10");
+
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn enforces_decompression_budget_on_zip_entries_and_cover_thumbnails() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("hv_zip_limit_test_{nanos}.cbz"));
+
+        let small_payload = vec![0x42u8; 64];
+        let large_payload = vec![0x99u8; 4096];
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            zw.start_file("1.png", opts).unwrap();
+            zw.write_all(&large_payload).unwrap();
+            zw.start_file("2.png", opts).unwrap();
+            zw.write_all(&small_payload).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let limited = ArchiveContainer::open_with_limits(&zip_path, 512, 1024).unwrap();
+        // Entry 0 (4096 bytes) exceeds 512-byte budget -> LimitExceeded
+        assert!(matches!(
+            limited.read_bytes(0),
+            Err(VfsError::LimitExceeded { .. })
+        ));
+        // Entry 1 (64 bytes) is within budget -> succeeds even after previous error
+        assert_eq!(limited.read_bytes(1).unwrap().as_ref(), small_payload.as_slice());
+
+        // Cover thumbnail probe also enforces the byte budget
+        assert!(matches!(
+            read_zip_first_image_bytes_with_limit(&zip_path, 512),
+            Err(VfsError::LimitExceeded { .. })
+        ));
+        let cover_ok = read_zip_first_image_bytes_with_limit(&zip_path, 8192)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cover_ok, large_payload);
 
         let _ = std::fs::remove_file(&zip_path);
     }

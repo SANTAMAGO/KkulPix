@@ -42,11 +42,113 @@ pub struct TextureKey {
 }
 
 struct GpuImageTexture {
-    key: TextureKey,
     width: u32,
     height: u32,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+/// Default Metal VRAM budget for resident image textures (256 MiB).
+pub const DEFAULT_MAX_VRAM_BYTES: usize = 256 * 1024 * 1024;
+/// Default maximum number of resident Metal image textures.
+pub const DEFAULT_MAX_VRAM_TEXTURES: usize = 12;
+
+struct VramEntry<T> {
+    key: TextureKey,
+    bytes: usize,
+    value: T,
+}
+
+/// Byte-budgeted LRU texture cache that evicts non-protected entries BEFORE new GPU allocations
+/// so neither steady-state VRAM nor upload-time peak VRAM balloons on large images.
+struct VramTextureCache<T> {
+    entries: VecDeque<VramEntry<T>>,
+    protected: Vec<TextureKey>,
+    current_bytes: usize,
+    peak_bytes: usize,
+    max_bytes: usize,
+    max_textures: usize,
+}
+
+impl<T> VramTextureCache<T> {
+    fn new(max_bytes: usize, max_textures: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            protected: Vec::new(),
+            current_bytes: 0,
+            peak_bytes: 0,
+            max_bytes: max_bytes.max(1),
+            max_textures: max_textures.max(1),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.protected.clear();
+        self.current_bytes = 0;
+    }
+
+    fn set_protected(&mut self, keys: &[TextureKey]) {
+        self.protected.clear();
+        self.protected.extend_from_slice(keys);
+    }
+
+    fn is_protected(&self, key: TextureKey) -> bool {
+        self.protected.contains(&key)
+    }
+
+    fn position(&self, key: TextureKey) -> Option<usize> {
+        self.entries.iter().position(|e| e.key == key)
+    }
+
+    fn touch(&mut self, key: TextureKey) -> bool {
+        if let Some(pos) = self.position(key) {
+            if let Some(item) = self.entries.remove(pos) {
+                self.entries.push_back(item);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evicts oldest non-protected entries BEFORE allocating `incoming_bytes` on the GPU.
+    fn make_room_for(&mut self, incoming_bytes: usize) {
+        while self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes
+            || self.entries.len() >= self.max_textures
+        {
+            let Some(victim_pos) = self
+                .entries
+                .iter()
+                .position(|e| !self.is_protected(e.key))
+            else {
+                // Only protected (currently visible) textures remain; never evict them mid-frame.
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(victim_pos) {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: TextureKey, bytes: usize, value: T) {
+        if let Some(pos) = self.position(key)
+            && let Some(prev) = self.entries.remove(pos)
+        {
+            self.current_bytes = self.current_bytes.saturating_sub(prev.bytes);
+        }
+        self.entries.push_back(VramEntry { key, bytes, value });
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.current_bytes);
+    }
+
+    fn get(&self, idx: usize) -> &T {
+        &self.entries[idx].value
+    }
+
+    fn find(&self, key: TextureKey) -> Option<&T> {
+        self.entries.iter().find(|e| e.key == key).map(|e| &e.value)
+    }
 }
 
 /// Result of attempting to render a single frame.
@@ -104,9 +206,8 @@ pub struct GpuRenderer {
     uniform_bind_groups: Vec<wgpu::BindGroup>,
     texture_bind_group_layout: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
-    /// VRAM LRU cache (up to 12 textures) for sub-millisecond single, two-page, and webtoon scrolling.
-    textures: VecDeque<GpuImageTexture>,
-    max_vram_textures: usize,
+    /// Byte-budgeted VRAM LRU cache (max 256 MiB / 12 textures) protecting active visible textures.
+    textures: VramTextureCache<GpuImageTexture>,
     egui_renderer: egui_wgpu::Renderer,
     max_texture_dim: u32,
 }
@@ -340,8 +441,7 @@ impl GpuRenderer {
             uniform_bind_groups,
             texture_bind_group_layout,
             linear_sampler,
-            textures: VecDeque::new(),
-            max_vram_textures: 12,
+            textures: VramTextureCache::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES),
             egui_renderer,
             max_texture_dim,
         })
@@ -364,20 +464,33 @@ impl GpuRenderer {
         self.textures.clear();
     }
 
-    pub fn has_texture(&self, key: TextureKey) -> bool {
-        self.textures.iter().any(|t| t.key == key)
+    /// Marks currently displayed texture keys as protected from LRU VRAM eviction.
+    pub fn set_protected_textures(&mut self, keys: &[TextureKey]) {
+        self.textures.set_protected(keys);
     }
 
-    /// Uploads a decoded RGBA8 image to a Metal texture if not already resident in VRAM.
+    /// Currently resident Metal texture pixel bytes.
+    pub fn vram_bytes(&self) -> usize {
+        self.textures.current_bytes
+    }
+
+    /// Peak resident Metal texture pixel bytes observed since startup.
+    pub fn peak_vram_bytes(&self) -> usize {
+        self.textures.peak_bytes
+    }
+
+    pub fn has_texture(&self, key: TextureKey) -> bool {
+        self.textures.position(key).is_some()
+    }
+
+    /// Uploads a decoded RGBA8 image to a Metal texture if not already resident in VRAM,
+    /// evicting non-protected LRU textures BEFORE allocating to stay within the VRAM byte budget.
     pub fn ensure_texture(
         &mut self,
         key: TextureKey,
         image: &DecodedImage,
     ) -> Result<(), RenderError> {
-        if let Some(pos) = self.textures.iter().position(|t| t.key == key) {
-            if let Some(item) = self.textures.remove(pos) {
-                self.textures.push_back(item);
-            }
+        if self.textures.touch(key) {
             return Ok(());
         }
 
@@ -388,6 +501,13 @@ impl GpuRenderer {
                 self.max_texture_dim,
             ));
         }
+
+        let tex_bytes = (image.width as usize)
+            .saturating_mul(image.height as usize)
+            .saturating_mul(4);
+
+        // Evict oldest non-protected textures BEFORE allocating the new Metal texture!
+        self.textures.make_room_for(tex_bytes);
 
         let extent = wgpu::Extent3d {
             width: image.width,
@@ -438,24 +558,23 @@ impl GpuRenderer {
             ],
         });
 
-        self.textures.push_back(GpuImageTexture {
+        self.textures.insert(
             key,
-            width: image.width,
-            height: image.height,
-            texture,
-            bind_group,
-        });
-
-        while self.textures.len() > self.max_vram_textures {
-            self.textures.pop_front();
-        }
+            tex_bytes,
+            GpuImageTexture {
+                width: image.width,
+                height: image.height,
+                texture,
+                bind_group,
+            },
+        );
 
         Ok(())
     }
 
     /// Updates pixels in an already-resident Metal texture without reallocating (for smooth animation frames).
     pub fn update_texture_pixels(&mut self, key: TextureKey, rgba: &[u8]) {
-        let Some(tex) = self.textures.iter().find(|t| t.key == key) else {
+        let Some(tex) = self.textures.find(key) else {
             return;
         };
         let expected = (tex.width as usize)
@@ -551,8 +670,8 @@ impl GpuRenderer {
         if let Some(draw_layout) = layout {
             match draw_layout {
                 ImageDrawLayout::Single(slot) => {
-                    if let Some(tex_idx) = self.textures.iter().position(|t| t.key == slot.key) {
-                        let tex = &self.textures[tex_idx];
+                    if let Some(tex_idx) = self.textures.position(slot.key) {
+                        let tex = self.textures.get(tex_idx);
                         let (disp_w, disp_h) = if slot.combined_matrix.swaps_axes() {
                             (tex.height, tex.width)
                         } else {
@@ -585,12 +704,12 @@ impl GpuRenderer {
                     right,
                     gap_px,
                 } => {
-                    let left_idx = self.textures.iter().position(|t| t.key == left.key);
-                    let right_idx = self.textures.iter().position(|t| t.key == right.key);
+                    let left_idx = self.textures.position(left.key);
+                    let right_idx = self.textures.position(right.key);
 
                     if let (Some(l_idx), Some(r_idx)) = (left_idx, right_idx) {
-                        let l_tex = &self.textures[l_idx];
-                        let r_tex = &self.textures[r_idx];
+                        let l_tex = self.textures.get(l_idx);
+                        let r_tex = self.textures.get(r_idx);
                         let (lw, lh) = if left.combined_matrix.swaps_axes() {
                             (l_tex.height, l_tex.width)
                         } else {
@@ -666,11 +785,10 @@ impl GpuRenderer {
                 }
                 ImageDrawLayout::Strip(quads) => {
                     for quad in quads.iter().take(MAX_DRAW_SLOTS) {
-                        let Some(tex_idx) = self.textures.iter().position(|t| t.key == quad.key)
-                        else {
+                        let Some(tex_idx) = self.textures.position(quad.key) else {
                             continue;
                         };
-                        let tex = &self.textures[tex_idx];
+                        let tex = self.textures.get(tex_idx);
                         let (disp_w, disp_h) = if quad.combined_matrix.swaps_axes() {
                             (tex.height, tex.width)
                         } else {
@@ -745,7 +863,7 @@ impl GpuRenderer {
                 render_pass.set_pipeline(&self.image_pipeline);
                 for &(u_slot, tex_idx) in &draw_calls[..draw_count] {
                     render_pass.set_bind_group(0, &self.uniform_bind_groups[u_slot], &[]);
-                    render_pass.set_bind_group(1, &self.textures[tex_idx].bind_group, &[]);
+                    render_pass.set_bind_group(1, &self.textures.get(tex_idx).bind_group, &[]);
                     render_pass.draw(0..3, 0..1);
                 }
             }
@@ -761,5 +879,39 @@ impl GpuRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(output);
         FrameStatus::Presented
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_cache_evicts_before_insert_and_protects_active_textures() {
+        // 256 MiB budget, 12 texture cap; each 4096x4096 RGBA texture = 64 MiB
+        let tex_bytes = 4096 * 4096 * 4;
+        let mut cache = VramTextureCache::<u32>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+
+        let active_key = TextureKey {
+            generation: 1,
+            index: 0,
+        };
+        cache.set_protected(&[active_key]);
+
+        for i in 0..12 {
+            let key = TextureKey {
+                generation: 1,
+                index: i,
+            };
+            cache.make_room_for(tex_bytes);
+            cache.insert(key, tex_bytes, i as u32);
+        }
+
+        // Steady-state AND peak VRAM bytes must NEVER exceed 256 MiB (4 × 64 MiB),
+        // unlike count-only 12 × 64 MiB = 768 MiB!
+        assert_eq!(cache.current_bytes, 256 * 1024 * 1024);
+        assert_eq!(cache.peak_bytes, 256 * 1024 * 1024);
+        // Active protected texture must still be resident
+        assert!(cache.position(active_key).is_some());
     }
 }
