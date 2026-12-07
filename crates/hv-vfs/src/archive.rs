@@ -63,6 +63,8 @@ enum ArchiveBackend {
         inner_names: Vec<String>,
         is_solid: bool,
         buffered: Mutex<SolidBuffer>,
+        #[cfg(test)]
+        last_visited: std::sync::atomic::AtomicUsize,
     },
     Tar {
         file: Mutex<File>,
@@ -326,6 +328,8 @@ impl ArchiveContainer {
                 inner_names,
                 is_solid,
                 buffered: Mutex::new(SolidBuffer::default()),
+                #[cfg(test)]
+                last_visited: std::sync::atomic::AtomicUsize::new(0),
             },
             max_entry_bytes,
             max_solid_bytes,
@@ -479,6 +483,8 @@ impl ImageContainer for ArchiveContainer {
                 inner_names,
                 is_solid,
                 buffered,
+                #[cfg(test)]
+                last_visited,
             } => {
                 let target_name = &inner_names[index];
                 if let Ok(guard) = buffered.lock()
@@ -490,6 +496,8 @@ impl ImageContainer for ArchiveContainer {
                             limit: max_entry,
                         });
                     }
+                    #[cfg(test)]
+                    last_visited.store(0, std::sync::atomic::Ordering::Relaxed);
                     return Ok(ImageBytes::Owned(cached.clone()));
                 }
 
@@ -507,17 +515,25 @@ impl ImageContainer for ArchiveContainer {
                     });
                 }
 
-                // Stream entries through `read_bounded` using `EntryDecision::Stop` so we stop
-                // immediately without draining excess data on target completion or limit error.
+                // Stream entries through `read_bounded` and ALWAYS return `EntryDecision::Stop`
+                // as soon as the target entry finishes (including CRC32 verification inside
+                // `Crc32VerifyingReader` at EOF) or hits a limit/integrity error, so solid 7Z
+                // never decompresses trailing entries or subsequent blocks past the target.
                 let mut found: Option<Vec<u8>> = None;
-                let mut limit_err: Option<VfsError> = None;
+                let mut callback_err: Option<VfsError> = None;
                 let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
                 let mut batch_bytes = 0usize;
                 let buffer_siblings = *is_solid;
+                #[cfg(test)]
+                let mut visited_count = 0usize;
 
                 let iter_res = guard.for_each_entries_with_decision(|entry, r| {
                     if entry.is_directory {
                         return Ok(sevenz_rust2::EntryDecision::Continue);
+                    }
+                    #[cfg(test)]
+                    {
+                        visited_count += 1;
                     }
                     let is_target = entry.name == *target_name;
                     let is_img = is_archive_image_entry(&entry.name);
@@ -535,26 +551,36 @@ impl ImageContainer for ArchiveContainer {
                                     batch_bytes += data.len();
                                     collected.push((entry.name.clone(), data));
                                 }
-                                if !buffer_siblings {
-                                    return Ok(sevenz_rust2::EntryDecision::Stop);
-                                }
+                                return Ok(sevenz_rust2::EntryDecision::Stop);
                             }
                             Err(err) => {
-                                limit_err = Some(err);
+                                callback_err = Some(err);
                                 return Ok(sevenz_rust2::EntryDecision::Stop);
                             }
                         }
                     } else if can_buffer {
                         let cap = max_entry.min(remaining_solid);
-                        if let Ok(data) = read_bounded(r, cap, Some(entry.size), &entry.name) {
-                            batch_bytes += data.len();
-                            collected.push((entry.name.clone(), data));
+                        match read_bounded(r, cap, Some(entry.size), &entry.name) {
+                            Ok(data) => {
+                                batch_bytes += data.len();
+                                collected.push((entry.name.clone(), data));
+                            }
+                            Err(VfsError::LimitExceeded { .. }) => {
+                                // Oversized sibling image is skipped from solid cache.
+                            }
+                            Err(err) => {
+                                callback_err = Some(err);
+                                return Ok(sevenz_rust2::EntryDecision::Stop);
+                            }
                         }
                     }
                     Ok(sevenz_rust2::EntryDecision::Continue)
                 });
 
-                if let Some(err) = limit_err {
+                #[cfg(test)]
+                last_visited.store(visited_count, std::sync::atomic::Ordering::Relaxed);
+
+                if let Some(err) = callback_err {
                     return Err(err);
                 }
                 iter_res.map_err(|e| match e {
@@ -1285,6 +1311,199 @@ mod tests {
         assert!(matches!(mem_err, Err(VfsError::LimitExceeded { .. })));
 
         let _ = std::fs::remove_file(&sz_path);
+    }
+
+    /// Builds a valid multi-block SOLID 7z archive (each block is a single Folder with multiple
+    /// substreams so `archive.is_solid == true`). Optionally corrupts the stored CRC32 of one entry.
+    fn build_minimal_solid_7z(
+        blocks: &[&[(&str, &[u8])]],
+        corrupt_crc_for: Option<&str>,
+    ) -> Vec<u8> {
+        fn push_u64_7z(out: &mut Vec<u8>, v: u64) {
+            if v < 0x80 {
+                out.push(v as u8);
+            } else if v < 0x4000 {
+                out.push(0x80 | ((v >> 8) as u8));
+                out.push((v & 0xFF) as u8);
+            } else {
+                out.push(0xC0 | ((v >> 16) as u8));
+                out.push((v & 0xFF) as u8);
+                out.push(((v >> 8) & 0xFF) as u8);
+            }
+        }
+
+        let mut packed_data = Vec::new();
+        let mut block_sizes = Vec::with_capacity(blocks.len());
+        let mut all_files: Vec<(&str, &[u8])> = Vec::new();
+        for &block in blocks {
+            let mut bsize = 0u64;
+            for &(name, data) in block {
+                packed_data.extend_from_slice(data);
+                bsize += data.len() as u64;
+                all_files.push((name, data));
+            }
+            block_sizes.push(bsize);
+        }
+
+        let mut hdr = Vec::new();
+        hdr.push(0x01); // kHeader
+        hdr.push(0x04); // kMainStreamsInfo
+
+        // kPackInfo
+        hdr.push(0x06);
+        push_u64_7z(&mut hdr, 0); // PackPos = 0
+        push_u64_7z(&mut hdr, blocks.len() as u64); // NumPackStreams = NumFolders
+        hdr.push(0x09); // kSize
+        for &sz in &block_sizes {
+            push_u64_7z(&mut hdr, sz);
+        }
+        hdr.push(0x00); // kEnd PackInfo
+
+        // kUnpackInfo
+        hdr.push(0x07);
+        hdr.push(0x0B); // kFolder
+        push_u64_7z(&mut hdr, blocks.len() as u64); // NumFolders
+        hdr.push(0x00); // External = 0
+        for _ in blocks {
+            push_u64_7z(&mut hdr, 1); // NumCoders = 1
+            hdr.push(0x01); // CodecIdSize=1, simple Copy coder
+            hdr.push(0x00); // Copy codec ID = [0x00]
+        }
+        hdr.push(0x0C); // kCodersUnpackSize
+        for &sz in &block_sizes {
+            push_u64_7z(&mut hdr, sz);
+        }
+        hdr.push(0x00); // kEnd UnpackInfo
+
+        // kSubStreamsInfo (makes archive solid when any folder has > 1 substream)
+        hdr.push(0x08);
+        hdr.push(0x0D); // kNumUnPackStream
+        for &block in blocks {
+            push_u64_7z(&mut hdr, block.len() as u64);
+        }
+        hdr.push(0x09); // kSize (explicit sizes for first N-1 streams per folder)
+        for &block in blocks {
+            for &(_, data) in &block[..block.len().saturating_sub(1)] {
+                push_u64_7z(&mut hdr, data.len() as u64);
+            }
+        }
+        hdr.push(0x0A); // kCRC
+        hdr.push(0x01); // AllAreDefined = 1
+        for &(name, data) in &all_files {
+            let mut crc = crc32_ieee(data);
+            if corrupt_crc_for == Some(name) {
+                crc ^= 0xFFFF_FFFF;
+            }
+            hdr.extend_from_slice(&crc.to_le_bytes());
+        }
+        hdr.push(0x00); // kEnd SubStreamsInfo
+        hdr.push(0x00); // kEnd MainStreamsInfo
+
+        // kFilesInfo
+        hdr.push(0x05);
+        push_u64_7z(&mut hdr, all_files.len() as u64);
+        let mut names_payload = vec![0x00u8]; // External = 0
+        for &(name, _) in &all_files {
+            for u in name.encode_utf16() {
+                names_payload.extend_from_slice(&u.to_le_bytes());
+            }
+            names_payload.extend_from_slice(&0u16.to_le_bytes());
+        }
+        hdr.push(0x11); // kName
+        push_u64_7z(&mut hdr, names_payload.len() as u64);
+        hdr.extend_from_slice(&names_payload);
+        hdr.push(0x00); // kEnd FilesInfo
+        hdr.push(0x00); // kEnd Header
+
+        let next_header_offset = packed_data.len() as u64;
+        let next_header_size = hdr.len() as u64;
+        let next_header_crc = crc32_ieee(&hdr);
+
+        let mut start_hdr_body = Vec::new();
+        start_hdr_body.extend_from_slice(&next_header_offset.to_le_bytes());
+        start_hdr_body.extend_from_slice(&next_header_size.to_le_bytes());
+        start_hdr_body.extend_from_slice(&next_header_crc.to_le_bytes());
+        let start_hdr_crc = crc32_ieee(&start_hdr_body);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
+        out.extend_from_slice(&[0x00, 0x04]);
+        out.extend_from_slice(&start_hdr_crc.to_le_bytes());
+        out.extend_from_slice(&start_hdr_body);
+        out.extend_from_slice(&packed_data);
+        out.extend_from_slice(&hdr);
+        out
+    }
+
+    #[test]
+    fn solid_sevenz_stops_after_target_entry_without_visiting_trailing_entries_or_blocks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sz_path = std::env::temp_dir().join(format!("hv_7z_solid_stop_test_{nanos}.cb7"));
+        let corrupt_path =
+            std::env::temp_dir().join(format!("hv_7z_solid_crc_test_{nanos}.cb7"));
+
+        let b1 = vec![0xA1u8; 64];
+        let b2 = vec![0xB2u8; 96];
+        let b3 = vec![0xC3u8; 128];
+        let b4 = vec![0xD4u8; 160];
+        let blocks: &[&[(&str, &[u8])]] = &[
+            &[("1.png", b1.as_slice()), ("2.png", b2.as_slice())],
+            &[("3.png", b3.as_slice()), ("4.png", b4.as_slice())],
+        ];
+        std::fs::write(&sz_path, build_minimal_solid_7z(blocks, None)).unwrap();
+
+        let arc =
+            ArchiveContainer::open_with_full_limits(&sz_path, 8192, 16_384, 64 * 1024).unwrap();
+        let ArchiveBackend::SevenZ {
+            is_solid,
+            last_visited,
+            ..
+        } = &arc.backend
+        else {
+            panic!("expected SevenZ backend");
+        };
+        assert!(*is_solid, "test fixture must be a real solid 7Z archive");
+
+        // 1. Reading page 0 ("1.png") MUST stop immediately after entry 0 without visiting 2.png or block 2
+        assert_eq!(arc.read_bytes(0).unwrap().as_ref(), b1.as_slice());
+        assert_eq!(
+            last_visited.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "solid 7Z must stop immediately after target entry"
+        );
+
+        // 2. Reading page 2 ("3.png", first entry of block 2) stops after 3.png without visiting 4.png
+        assert_eq!(arc.read_bytes(2).unwrap().as_ref(), b3.as_slice());
+        assert_eq!(
+            last_visited.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "solid 7Z must not visit trailing entry 4.png after finding 3.png"
+        );
+
+        // 3. Preceding entry "2.png" was buffered on the way to "3.png" (0 visits needed now!)
+        assert_eq!(arc.read_bytes(1).unwrap().as_ref(), b2.as_slice());
+        assert_eq!(last_visited.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // 4. Last entry "4.png" still reads cleanly
+        assert_eq!(arc.read_bytes(3).unwrap().as_ref(), b4.as_slice());
+
+        // 5. Corrupt CRC on trailing entry "2.png": reading "1.png" succeeds (2.png not touched),
+        //    while reading "2.png" itself MUST fail with an error (CRC32 integrity preserved!).
+        std::fs::write(&corrupt_path, build_minimal_solid_7z(blocks, Some("2.png"))).unwrap();
+        let corrupt_arc =
+            ArchiveContainer::open_with_full_limits(&corrupt_path, 8192, 16_384, 64 * 1024)
+                .unwrap();
+        assert_eq!(corrupt_arc.read_bytes(0).unwrap().as_ref(), b1.as_slice());
+        assert!(
+            corrupt_arc.read_bytes(1).is_err(),
+            "corrupted target entry CRC must still return an error"
+        );
+
+        let _ = std::fs::remove_file(&sz_path);
+        let _ = std::fs::remove_file(&corrupt_path);
     }
 
     #[test]

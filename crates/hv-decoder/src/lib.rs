@@ -1013,6 +1013,192 @@ mod tests {
     }
 
     #[test]
+    fn nested_embedded_svg_enforces_shared_xml_budget_and_depth_while_rendering_normal_data_uris() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        fn b64_encode(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(n & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        }
+
+        // 1. Normal SVG with both embedded `data:image/svg+xml` (green) and `data:image/png` (blue)
+        let inner_green_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>"##;
+        let blue_png_img = ImageBuffer::from_pixel(16, 16, Rgba([0u8, 0, 255, 255]));
+        let mut blue_png = Vec::new();
+        blue_png_img
+            .write_to(&mut Cursor::new(&mut blue_png), ImageFormat::Png)
+            .unwrap();
+
+        let normal_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">
+                <image href="data:image/svg+xml;base64,{}" x="0" y="0" width="16" height="16"/>
+                <image href="data:image/png;base64,{}" x="16" y="0" width="16" height="16"/>
+            </svg>"##,
+            b64_encode(inner_green_svg),
+            b64_encode(&blue_png)
+        );
+        let normal_full = decode_image_with_ext(normal_svg.as_bytes(), Some("svg")).unwrap();
+        let has_green = normal_full
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[1] > 200 && px[0] < 30);
+        let has_blue = normal_full
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[2] > 200 && px[0] < 30);
+        assert!(has_green, "embedded data:image/svg+xml must render");
+        assert!(has_blue, "embedded data:image/png must render");
+        let (tw, th, _) = decode_thumbnail_with_budget(
+            normal_svg.as_bytes(),
+            Some("svg"),
+            32,
+            DecodeBudget::default(),
+        )
+        .unwrap();
+        assert_eq!((tw, th), (32, 16));
+
+        // 2. Embedded gzipped SVGZ bomb inside a tiny outer SVG must fail with BudgetExceeded
+        // for BOTH full decode and thumbnail when exceeding `max_svg_xml_bytes`.
+        let inner_large_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><desc>{}</desc><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+            "Z".repeat(4096)
+        );
+        let inner_svgz_b64 = b64_encode(&gzip_bytes(inner_large_svg.as_bytes()));
+        let outer_with_embedded_svgz = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><image href="data:image/svg+xml;base64,{inner_svgz_b64}" width="32" height="32"/></svg>"##
+        );
+        assert!(
+            outer_with_embedded_svgz.len() < 1024,
+            "outer SVG itself must be smaller than the test budget"
+        );
+        let tight_embed = DecodeBudget {
+            max_svg_xml_bytes: 2048,
+            ..DecodeBudget::default()
+        };
+        assert!(matches!(
+            decode_image_with_options(
+                outer_with_embedded_svgz.as_bytes(),
+                DecodeOptions {
+                    ext: Some("svg"),
+                    budget: tight_embed,
+                    ..DecodeOptions::default()
+                }
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(
+                outer_with_embedded_svgz.as_bytes(),
+                Some("svg"),
+                64,
+                tight_embed
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+
+        // 3. Multiple embedded SVGZs that individually fit the budget but CUMULATIVELY exceed it
+        // must fail with BudgetExceeded (shared tracker, not per-SVG fresh budget).
+        let medium_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><desc>{}</desc><rect width="16" height="16" fill="#00ff00"/></svg>"##,
+            "M".repeat(900)
+        );
+        let medium_svgz_b64 = b64_encode(&gzip_bytes(medium_svg.as_bytes()));
+        let multi_embed_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <image href="data:image/svg+xml;base64,{medium_svgz_b64}" x="0" y="0" width="16" height="16"/>
+                <image href="data:image/svg+xml;base64,{medium_svgz_b64}" x="16" y="0" width="16" height="16"/>
+                <image href="data:image/svg+xml;base64,{medium_svgz_b64}" x="32" y="0" width="16" height="16"/>
+            </svg>"##
+        );
+        // Outer (~600B) + 1 embedded (~1000B) fits in 2400B, but outer + 3 embedded (~3600B) exceeds it!
+        let cumulative_budget = DecodeBudget {
+            max_svg_xml_bytes: 2400,
+            ..DecodeBudget::default()
+        };
+        assert!(matches!(
+            decode_image_with_options(
+                multi_embed_svg.as_bytes(),
+                DecodeOptions {
+                    ext: Some("svg"),
+                    budget: cumulative_budget,
+                    ..DecodeOptions::default()
+                }
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(
+                multi_embed_svg.as_bytes(),
+                Some("svg"),
+                64,
+                cumulative_budget
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+
+        // 4. Deeply nested embedded SVGs (> MAX_SVG_NESTING_DEPTH) must fail with BudgetExceeded
+        let mut nested = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff00ff"/></svg>"##,
+        );
+        for _ in 0..=(extra_formats::MAX_SVG_NESTING_DEPTH + 1) {
+            let encoded = b64_encode(&gzip_bytes(nested.as_bytes()));
+            nested = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image href="data:image/svg+xml;base64,{encoded}" width="16" height="16"/></svg>"##
+            );
+        }
+        assert!(matches!(
+            decode_image_with_options(
+                nested.as_bytes(),
+                DecodeOptions {
+                    ext: Some("svg"),
+                    ..DecodeOptions::default()
+                }
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            decode_thumbnail_with_budget(
+                nested.as_bytes(),
+                Some("svg"),
+                64,
+                DecodeBudget::default()
+            ),
+            Err(DecodeError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
     fn jxl_rust_fallback_checks_header_and_alloc_tracker_before_rendering() {
         // Minimal valid 44-byte JPEG XL codestream (from jxl-oxide test fixture)
         const SAMPLE_JXL: &[u8] = &[

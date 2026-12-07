@@ -32,12 +32,22 @@ pub fn parse_ai_metadata(bytes: &[u8]) -> Option<AiGenerationInfo> {
     None
 }
 
-/// Maximum decompressed or raw bytes accepted for a single PNG metadata chunk (4 MiB).
+/// Maximum PNG text chunk keyword length per the W3C PNG specification (1–79 bytes).
+const MAX_PNG_KEYWORD_BYTES: usize = 79;
+/// Maximum final stored UTF-8 bytes (`key.len() + val.len()`) accepted for a single PNG metadata chunk (4 MiB).
 const MAX_TEXT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum total metadata bytes accumulated across all PNG text chunks (8 MiB).
+/// Maximum total final stored UTF-8 metadata bytes accumulated across all PNG text chunks (8 MiB).
 const MAX_TOTAL_METADATA_BYTES: usize = 8 * 1024 * 1024;
 
 fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
+    extract_png_text_chunks_with_limits(bytes, MAX_TEXT_CHUNK_BYTES, MAX_TOTAL_METADATA_BYTES)
+}
+
+fn extract_png_text_chunks_with_limits(
+    bytes: &[u8],
+    max_chunk_bytes: usize,
+    max_total_bytes: usize,
+) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut pos = 8usize;
     let mut total_bytes = 0usize;
@@ -54,38 +64,35 @@ fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
             break;
         }
         let data = &bytes[data_start..data_end];
-        let remaining = MAX_TOTAL_METADATA_BYTES.saturating_sub(total_bytes);
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        let chunk_budget = max_chunk_bytes.min(remaining);
 
         match chunk_type {
-            b"tEXt" if remaining > 0 => {
-                if let Some(nul) = data.iter().position(|&b| b == 0) {
-                    let payload = &data[nul + 1..];
-                    if payload.len() <= MAX_TEXT_CHUNK_BYTES && payload.len() <= remaining {
-                        let key = String::from_utf8_lossy(&data[..nul]).into_owned();
-                        let val = decode_latin1_or_utf8(payload);
-                        total_bytes = total_bytes.saturating_add(key.len() + val.len());
+            b"tEXt" if chunk_budget > 0 => {
+                if let Some((key, val)) = parse_text_chunk(data, chunk_budget) {
+                    let stored = key.len().saturating_add(val.len());
+                    if stored <= chunk_budget {
+                        total_bytes = total_bytes.saturating_add(stored);
                         map.insert(key, val);
                     }
                 }
             }
-            b"zTXt" if remaining > 0 => {
-                if let Some(nul) = data.iter().position(|&b| b == 0)
-                    && nul + 2 <= data.len()
-                    && data[nul + 1] == 0
-                {
-                    let key = String::from_utf8_lossy(&data[..nul]).into_owned();
-                    let limit = MAX_TEXT_CHUNK_BYTES.min(remaining);
-                    if let Some(val) = zlib_decompress_string(&data[nul + 2..], limit) {
-                        total_bytes = total_bytes.saturating_add(key.len() + val.len());
+            b"zTXt" if chunk_budget > 0 => {
+                if let Some((key, val)) = parse_ztxt_chunk(data, chunk_budget) {
+                    let stored = key.len().saturating_add(val.len());
+                    if stored <= chunk_budget {
+                        total_bytes = total_bytes.saturating_add(stored);
                         map.insert(key, val);
                     }
                 }
             }
-            b"iTXt" if remaining > 0 => {
-                let limit = MAX_TEXT_CHUNK_BYTES.min(remaining);
-                if let Some((key, val)) = parse_itxt_chunk(data, limit) {
-                    total_bytes = total_bytes.saturating_add(key.len() + val.len());
-                    map.insert(key, val);
+            b"iTXt" if chunk_budget > 0 => {
+                if let Some((key, val)) = parse_itxt_chunk(data, chunk_budget) {
+                    let stored = key.len().saturating_add(val.len());
+                    if stored <= chunk_budget {
+                        total_bytes = total_bytes.saturating_add(stored);
+                        map.insert(key, val);
+                    }
                 }
             }
             b"IEND" => break,
@@ -98,12 +105,41 @@ fn extract_png_text_chunks(bytes: &[u8]) -> HashMap<String, String> {
     map
 }
 
-fn parse_itxt_chunk(data: &[u8], max_bytes: usize) -> Option<(String, String)> {
+/// Validates PNG keyword length (`1..=79` bytes) BEFORE allocating and checks it fits `chunk_budget`.
+fn parse_png_keyword(raw_key: &[u8], chunk_budget: usize) -> Option<String> {
+    if raw_key.is_empty() || raw_key.len() > MAX_PNG_KEYWORD_BYTES {
+        return None;
+    }
+    decode_latin1_or_utf8_bounded(raw_key, chunk_budget)
+}
+
+fn parse_text_chunk(data: &[u8], chunk_budget: usize) -> Option<(String, String)> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    let key = parse_png_keyword(&data[..nul], chunk_budget)?;
+    let val_budget = chunk_budget.checked_sub(key.len())?;
+    let val = decode_latin1_or_utf8_bounded(&data[nul + 1..], val_budget)?;
+    Some((key, val))
+}
+
+fn parse_ztxt_chunk(data: &[u8], chunk_budget: usize) -> Option<(String, String)> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    if nul + 2 > data.len() || data[nul + 1] != 0 {
+        return None;
+    }
+    let key = parse_png_keyword(&data[..nul], chunk_budget)?;
+    let val_budget = chunk_budget.checked_sub(key.len())?;
+    let raw = zlib_decompress_bounded(&data[nul + 2..], val_budget)?;
+    let val = decode_latin1_or_utf8_bounded(&raw, val_budget)?;
+    Some((key, val))
+}
+
+fn parse_itxt_chunk(data: &[u8], chunk_budget: usize) -> Option<(String, String)> {
     let nul1 = data.iter().position(|&b| b == 0)?;
-    let key = String::from_utf8_lossy(&data[..nul1]).into_owned();
     if nul1 + 3 > data.len() {
         return None;
     }
+    let key = parse_png_keyword(&data[..nul1], chunk_budget)?;
+    let val_budget = chunk_budget.checked_sub(key.len())?;
     let comp_flag = data[nul1 + 1];
     let comp_method = data[nul1 + 2];
     let rest = &data[nul1 + 3..];
@@ -113,30 +149,76 @@ fn parse_itxt_chunk(data: &[u8], max_bytes: usize) -> Option<(String, String)> {
     let text_bytes = &rest[nul3 + 1..];
 
     let val = if comp_flag == 1 && comp_method == 0 {
-        zlib_decompress_string(text_bytes, max_bytes)?
-    } else if text_bytes.len() <= max_bytes {
-        String::from_utf8_lossy(text_bytes).into_owned()
+        let raw = zlib_decompress_bounded(text_bytes, val_budget)?;
+        decode_utf8_lossy_bounded(&raw, val_budget)?
+    } else if comp_flag == 0 {
+        decode_utf8_lossy_bounded(text_bytes, val_budget)?
     } else {
         return None;
     };
     Some((key, val))
 }
 
-fn zlib_decompress_string(compressed: &[u8], max_bytes: usize) -> Option<String> {
+fn zlib_decompress_bounded(compressed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
     let mut decoder = ZlibDecoder::new(compressed).take((max_bytes as u64).saturating_add(1));
     let mut buf = Vec::new();
     decoder.read_to_end(&mut buf).ok()?;
     if buf.len() > max_bytes {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    Some(buf)
 }
 
-fn decode_latin1_or_utf8(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+/// Decodes valid UTF-8 or Latin-1 into a `String`, validating the FINAL UTF-8 byte length against
+/// `max_utf8_bytes` BEFORE allocating (accounting for Latin-1 `0x80..=0xFF` expanding to 2 bytes).
+fn decode_latin1_or_utf8_bounded(bytes: &[u8], max_utf8_bytes: usize) -> Option<String> {
+    if bytes.len() > max_utf8_bytes {
+        return None;
     }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_owned());
+    }
+    let mut utf8_len = 0usize;
+    for &b in bytes {
+        utf8_len = utf8_len.saturating_add(if b < 0x80 { 1 } else { 2 });
+        if utf8_len > max_utf8_bytes {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(utf8_len);
+    for &b in bytes {
+        out.push(b as char);
+    }
+    Some(out)
+}
+
+/// Decodes lossy UTF-8 into a `String`, validating the FINAL UTF-8 byte length (including 3-byte
+/// `U+FFFD` replacement characters) against `max_utf8_bytes` BEFORE allocating.
+fn decode_utf8_lossy_bounded(bytes: &[u8], max_utf8_bytes: usize) -> Option<String> {
+    if bytes.len() > max_utf8_bytes {
+        return None;
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Some(s.to_owned());
+    }
+    let mut utf8_len = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        utf8_len = utf8_len.saturating_add(chunk.valid().len());
+        if !chunk.invalid().is_empty() {
+            utf8_len = utf8_len.saturating_add(3);
+        }
+        if utf8_len > max_utf8_bytes {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(utf8_len);
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push('\u{FFFD}');
+        }
+    }
+    Some(out)
 }
 
 fn extract_exif_user_comment(bytes: &[u8]) -> Option<String> {
@@ -507,5 +589,148 @@ mod tests {
         assert!(info
             .parameters
             .contains(&("Steps".to_string(), "20".to_string())));
+    }
+
+    fn append_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&0u32.to_be_bytes()); // CRC placeholder (not checked by chunk scanner)
+    }
+
+    fn zlib_compress(raw: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn png_text_chunks_enforce_keyword_length_1_to_79_bytes() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+        // Empty keyword (0 bytes) -> rejected
+        append_png_chunk(&mut png, b"tEXt", b"\0value");
+        // Oversized keyword (80 bytes > 79) -> rejected across tEXt, zTXt, iTXt
+        let mut key80_text = vec![b'k'; 80];
+        key80_text.push(0);
+        key80_text.extend_from_slice(b"value");
+        append_png_chunk(&mut png, b"tEXt", &key80_text);
+
+        let mut key80_ztxt = vec![b'z'; 80];
+        key80_ztxt.extend_from_slice(&[0, 0]);
+        key80_ztxt.extend_from_slice(&zlib_compress(b"value"));
+        append_png_chunk(&mut png, b"zTXt", &key80_ztxt);
+
+        let mut key80_itxt = vec![b'i'; 80];
+        key80_itxt.extend_from_slice(&[0, 0, 0, 0, 0]);
+        key80_itxt.extend_from_slice(b"value");
+        append_png_chunk(&mut png, b"iTXt", &key80_itxt);
+
+        // Exactly 79-byte keyword -> accepted
+        let key79_str = "a".repeat(79);
+        let mut key79_text = key79_str.as_bytes().to_vec();
+        key79_text.push(0);
+        key79_text.extend_from_slice(b"ok");
+        append_png_chunk(&mut png, b"tEXt", &key79_text);
+
+        append_png_chunk(&mut png, b"IEND", &[]);
+
+        let map = extract_png_text_chunks_with_limits(&png, 1024, 4096);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&key79_str).map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn png_text_chunks_enforce_final_utf8_key_plus_value_and_cumulative_budgets() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+
+        // 1. Key (20B) + Value (20B) = 40B > chunk limit (32B), even though value alone <= 32B -> skip
+        let mut kv_over = b"01234567890123456789\0".to_vec();
+        kv_over.extend_from_slice(b"abcdefghijklmnopqrst");
+        append_png_chunk(&mut png, b"tEXt", &kv_over);
+
+        // 2. Latin-1 2x UTF-8 expansion: key "lat" (3B) + 20 bytes of 0xFF -> 3 + 40 = 43B UTF-8 > 32B -> skip
+        let mut latin1_text = b"lat\0".to_vec();
+        latin1_text.extend_from_slice(&[0xFF; 20]);
+        append_png_chunk(&mut png, b"tEXt", &latin1_text);
+
+        // 3. zTXt Latin-1 2x UTF-8 expansion: key "zlat" (4B) + compressed 20x 0xE9 -> 4 + 40 = 44B > 32B -> skip
+        let mut latin1_ztxt = b"zlat\0\0".to_vec();
+        latin1_ztxt.extend_from_slice(&zlib_compress(&[0xE9; 20]));
+        append_png_chunk(&mut png, b"zTXt", &latin1_ztxt);
+
+        // 4. iTXt lossy UTF-8 3x expansion: key "ibad" (4B) + 12 invalid bytes -> 4 + 36 = 40B > 32B -> skip
+        let mut lossy_itxt = b"ibad\0\0\0\0\0".to_vec();
+        lossy_itxt.extend_from_slice(&[0x80; 12]);
+        append_png_chunk(&mut png, b"iTXt", &lossy_itxt);
+
+        // 5. Multi-chunk cumulative cap (total limit = 48B):
+        //    "k1" + 22B = 24B (accepted, total=24)
+        //    "k2" + 22B = 24B (accepted, total=48)
+        //    "k3" + 4B  = 6B  (would be 54B > 48B -> skipped)
+        let mut ok1 = b"k1\0".to_vec();
+        ok1.extend_from_slice(&[b'1'; 22]);
+        append_png_chunk(&mut png, b"tEXt", &ok1);
+
+        let mut ok2 = b"k2\0".to_vec();
+        ok2.extend_from_slice(&[b'2'; 22]);
+        append_png_chunk(&mut png, b"tEXt", &ok2);
+
+        append_png_chunk(&mut png, b"tEXt", b"k3\0abcd");
+        append_png_chunk(&mut png, b"IEND", &[]);
+
+        let map = extract_png_text_chunks_with_limits(&png, 32, 48);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("k1").map(String::len), Some(22));
+        assert_eq!(map.get("k2").map(String::len), Some(22));
+        assert!(!map.contains_key("k3"));
+        assert!(!map.contains_key("lat"));
+        assert!(!map.contains_key("zlat"));
+        assert!(!map.contains_key("ibad"));
+    }
+
+    #[test]
+    fn png_with_oversized_text_skips_metadata_but_decodes_pixels_cleanly() {
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([42, 84, 126, 255]));
+        let mut base_png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut base_png), image::ImageFormat::Png)
+            .unwrap();
+
+        fn append_valid_crc_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+            let mut crc_hasher = flate2::Crc::new();
+            crc_hasher.update(chunk_type);
+            crc_hasher.update(payload);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&crc_hasher.sum().to_be_bytes());
+        }
+
+        // Inject (1) an oversized >4 MiB zTXt bomb chunk, (2) an invalid 100-byte keyword tEXt chunk,
+        // and (3) a normal A1111 `parameters` chunk right before IEND.
+        let iend_pos = base_png.len() - 12;
+        let mut with_meta = base_png[..iend_pos].to_vec();
+
+        let mut bomb_ztxt = b"huge\0\0".to_vec();
+        bomb_ztxt.extend_from_slice(&zlib_compress(&vec![b'A'; MAX_TEXT_CHUNK_BYTES + 1024]));
+        append_valid_crc_chunk(&mut with_meta, b"zTXt", &bomb_ztxt);
+
+        let mut bad_kw = vec![b'x'; 100];
+        bad_kw.push(0);
+        bad_kw.extend_from_slice(b"ignored");
+        append_valid_crc_chunk(&mut with_meta, b"tEXt", &bad_kw);
+
+        let params = b"parameters\0masterpiece, sunny sky\nSteps: 20, Sampler: Euler";
+        append_valid_crc_chunk(&mut with_meta, b"tEXt", params);
+        with_meta.extend_from_slice(&base_png[iend_pos..]);
+
+        let decoded = crate::decode_image_with_ext(&with_meta, Some("png")).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        let ai = decoded
+            .ai_info
+            .expect("normal A1111 PNG metadata must still parse after skipping oversized chunks");
+        assert_eq!(ai.positive_prompt.as_deref(), Some("masterpiece, sunny sky"));
     }
 }

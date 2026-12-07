@@ -11,8 +11,7 @@ use hv_core::{
 };
 use hv_platform_macos::MonitorColorProfile;
 use hv_renderer::{
-    DEFAULT_MAX_VRAM_BYTES, FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot,
-    TextureKey,
+    FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot, TextureKey,
 };
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
@@ -868,19 +867,15 @@ impl KkulPixApp {
                         generation,
                         index: self.current_index,
                     };
-                    let combined_bytes = self
-                        .active_decoded
-                        .as_ref()
-                        .map(|p| (p.width as usize) * (p.height as usize) * 4)
-                        .unwrap_or(0)
-                        .saturating_add((sec.width as usize) * (sec.height as usize) * 4);
-                    let slot_cap = if combined_bytes > DEFAULT_MAX_VRAM_BYTES {
-                        Some(DEFAULT_MAX_VRAM_BYTES / 2)
+                    let batch_res = if let Some(ref primary) = self.active_decoded {
+                        renderer.prepare_display_batch(&[
+                            (primary_key, primary.as_ref()),
+                            (key, sec.as_ref()),
+                        ])
                     } else {
-                        None
+                        renderer.prepare_display_batch(&[(key, sec.as_ref())])
                     };
-                    renderer.set_protected_textures(&[primary_key, key]);
-                    if let Err(err) = renderer.ensure_texture_for_display(key, &sec, slot_cap) {
+                    if let Err(err) = batch_res {
                         self.secondary_decoded = None;
                         self.show_toast(format!("2P VRAM limit: {err}"));
                         return;
@@ -916,26 +911,30 @@ impl KkulPixApp {
             index: self.current_index,
         };
 
-        if let Some(ref mut renderer) = self.renderer {
-            renderer.set_protected_textures(&[key]);
-            if let Err(err) = renderer.ensure_texture(key, &decoded) {
-                self.active_error = Some(err.to_string());
-                self.active_decoded = Some(decoded);
-                self.secondary_decoded = None;
-                self.update_window_title();
-                return;
-            }
-        }
-
         if reset_view {
             self.view_state.transform.reset();
         }
         self.active_error = None;
         self.active_decoded = Some(decoded);
-        self.reset_animation_for_active();
 
-        // Try pairing N+1 immediately if already decoded, then compute unified spread fit/pan
-        self.sync_secondary_page(false);
+        // If 2P mode can pair immediately, prepare BOTH pages in a single VRAM batch so a large
+        // primary page is not uploaded at 1P size only to be shrunk right afterward for 2P.
+        if self.should_attempt_pair()
+            && matches!(self.cache.get(self.current_index + 1), CacheLookup::Hit(_))
+        {
+            self.sync_secondary_page(false);
+        }
+        if self.secondary_decoded.is_none()
+            && let Some(ref primary) = self.active_decoded
+            && let Some(ref mut renderer) = self.renderer
+            && let Err(err) = renderer.prepare_display_batch(&[(key, primary.as_ref())])
+        {
+            self.active_error = Some(err.to_string());
+            self.update_window_title();
+            return;
+        }
+
+        self.reset_animation_for_active();
         self.recompute_view_bounds(reset_view);
         self.update_window_title();
         self.preupload_neighbors_to_vram();
@@ -992,6 +991,10 @@ impl KkulPixApp {
 
     /// Uploads already-decoded neighbors (N+1, N+2, N+3, N-1) to Metal VRAM so next page flip is <1ms.
     fn preupload_neighbors_to_vram(&mut self) {
+        if self.view_state.layout_mode.is_webtoon() {
+            // Webtoon manages and protects up to 8 visible strip pages together in `build_webtoon_strip`.
+            return;
+        }
         let Some(ref folder) = self.container else {
             return;
         };
@@ -1369,33 +1372,22 @@ impl KkulPixApp {
             return None;
         }
 
-        // Phase 2: Protect ALL visible pages together before uploading any of them.
-        let visible_keys: Vec<TextureKey> = planned.iter().map(|(_, q)| q.key).collect();
-        let total_raw_bytes: usize = planned
-            .iter()
-            .map(|(img, _)| {
-                (img.width as usize)
-                    .saturating_mul(img.height as usize)
-                    .saturating_mul(4)
-            })
-            .fold(0usize, usize::saturating_add);
-        let slot_budget = if total_raw_bytes > DEFAULT_MAX_VRAM_BYTES {
-            Some(DEFAULT_MAX_VRAM_BYTES / planned.len().max(1))
-        } else {
-            None
-        };
-
+        // Phase 2: Protect and budget-rebalance ALL visible pages together (shrinking any oversized
+        // already-resident 1P/2P textures FIRST before uploading missing strip pages).
         let mut quads: Vec<QuadSlot> = Vec::with_capacity(planned.len());
         let mut upload_err: Option<String> = None;
 
         if let Some(ref mut r) = self.renderer {
-            r.set_protected_textures(&visible_keys);
-            for (img, quad) in planned {
-                match r.ensure_texture_for_display(quad.key, &img, slot_budget) {
-                    Ok(()) => quads.push(quad),
-                    Err(err) => {
-                        upload_err = Some(err.to_string());
-                    }
+            let batch: Vec<(TextureKey, &DecodedImage)> = planned
+                .iter()
+                .map(|(img, quad)| (quad.key, img.as_ref()))
+                .collect();
+            match r.prepare_display_batch(&batch) {
+                Ok(()) => {
+                    quads.extend(planned.into_iter().map(|(_, quad)| quad));
+                }
+                Err(err) => {
+                    upload_err = Some(err.to_string());
                 }
             }
         }

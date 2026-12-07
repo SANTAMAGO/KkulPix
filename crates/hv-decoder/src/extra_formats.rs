@@ -2,10 +2,14 @@
 //! and Clip Studio Paint (`.clip`) composite preview extraction via system `libsqlite3`.
 
 use crate::{DecodeBudget, DecodeError};
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Maximum embedded PNG preview size extracted from a `.clip` SQLite database (64 MiB).
 pub const MAX_CLIP_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum nesting depth for embedded `data:image/svg+xml` sub-SVGs.
+pub const MAX_SVG_NESTING_DEPTH: usize = 8;
 
 /// Checks if bytes look like a Clip Studio Paint (`.clip`) container (`CSFCHUNK`).
 pub fn is_clip(bytes: &[u8]) -> bool {
@@ -56,64 +60,243 @@ pub fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
         || (trimmed.starts_with("<?xml") && prefix.contains("<svg"))
 }
 
-/// Decompresses gzip-encoded SVGZ with an independent XML byte cap (`max_xml_bytes`),
-/// or validates plain SVG length against `max_xml_bytes`, BEFORE passing XML to `usvg`.
-fn prepare_svg_xml(bytes: &[u8], max_xml_bytes: usize) -> Result<std::borrow::Cow<'_, [u8]>, DecodeError> {
-    use flate2::read::GzDecoder;
-    use std::io::Read;
+/// Shared cumulative XML decompression budget and nesting depth guard across the top-level
+/// SVG/SVGZ document and all embedded `data:` sub-SVGs.
+struct SvgBudgetTracker {
+    max_xml_bytes: usize,
+    remaining_xml_bytes: AtomicUsize,
+    depth: AtomicUsize,
+    exceeded: AtomicBool,
+    exceeded_reason: Mutex<Option<String>>,
+}
 
-    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
-    if is_gzip {
-        let mut decoder = GzDecoder::new(bytes).take((max_xml_bytes as u64).saturating_add(1));
-        let mut xml = Vec::new();
-        decoder
-            .read_to_end(&mut xml)
-            .map_err(|e| DecodeError::DecodeFailed(format!("SVGZ decompress error: {e}")))?;
-        if xml.len() > max_xml_bytes {
-            return Err(DecodeError::BudgetExceeded(format!(
-                "decompressed SVGZ XML exceeds limit of {max_xml_bytes} bytes"
-            )));
-        }
-        Ok(std::borrow::Cow::Owned(xml))
-    } else {
-        if bytes.len() > max_xml_bytes {
-            return Err(DecodeError::BudgetExceeded(format!(
-                "SVG XML size {} exceeds limit of {max_xml_bytes} bytes",
-                bytes.len()
-            )));
-        }
-        Ok(std::borrow::Cow::Borrowed(bytes))
+struct DepthGuard<'a> {
+    depth: &'a AtomicUsize,
+}
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+impl SvgBudgetTracker {
+    fn new(max_xml_bytes: usize) -> Self {
+        Self {
+            max_xml_bytes,
+            remaining_xml_bytes: AtomicUsize::new(max_xml_bytes),
+            depth: AtomicUsize::new(0),
+            exceeded: AtomicBool::new(false),
+            exceeded_reason: Mutex::new(None),
+        }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Acquire)
+    }
+
+    fn record_exceeded(&self, reason: String) {
+        self.exceeded.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.exceeded_reason.lock()
+            && guard.is_none()
+        {
+            *guard = Some(reason);
+        }
+    }
+
+    fn take_exceeded_reason(&self) -> Option<String> {
+        if !self.is_exceeded() {
+            return None;
+        }
+        self.exceeded_reason
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .or_else(|| {
+                Some(format!(
+                    "cumulative SVG XML budget exceeded ({} bytes)",
+                    self.max_xml_bytes
+                ))
+            })
+    }
+
+    fn reserve_bytes(&self, amount: usize, context: &str) -> Result<(), DecodeError> {
+        let res = self
+            .remaining_xml_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |rem| {
+                rem.checked_sub(amount)
+            });
+        match res {
+            Ok(_) => Ok(()),
+            Err(rem) => {
+                let reason = format!(
+                    "{context} ({amount} bytes) exceeds remaining cumulative SVG XML budget ({rem} of {} bytes)",
+                    self.max_xml_bytes
+                );
+                self.record_exceeded(reason.clone());
+                Err(DecodeError::BudgetExceeded(reason))
+            }
+        }
+    }
+
+    /// Decompresses gzip-encoded SVGZ with the remaining cumulative XML byte cap,
+    /// or validates plain SVG length against the remaining cap, BEFORE passing XML to `usvg`.
+    fn consume_xml<'a>(&self, bytes: &'a [u8], context: &str) -> Result<Cow<'a, [u8]>, DecodeError> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        if self.is_exceeded() {
+            return Err(DecodeError::BudgetExceeded(
+                self.take_exceeded_reason()
+                    .unwrap_or_else(|| "SVG XML budget exceeded".to_string()),
+            ));
+        }
+
+        let remaining = self.remaining_xml_bytes.load(Ordering::Acquire);
+        let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+        if is_gzip {
+            let mut decoder = GzDecoder::new(bytes).take((remaining as u64).saturating_add(1));
+            let mut xml = Vec::new();
+            decoder
+                .read_to_end(&mut xml)
+                .map_err(|e| DecodeError::DecodeFailed(format!("SVGZ decompress error: {e}")))?;
+            if xml.len() > remaining {
+                let reason = format!(
+                    "decompressed {context} exceeds remaining cumulative SVG XML budget ({remaining} of {} bytes)",
+                    self.max_xml_bytes
+                );
+                self.record_exceeded(reason.clone());
+                return Err(DecodeError::BudgetExceeded(reason));
+            }
+            self.reserve_bytes(xml.len(), context)?;
+            Ok(Cow::Owned(xml))
+        } else {
+            if bytes.len() > remaining {
+                let reason = format!(
+                    "{context} ({} bytes) exceeds remaining cumulative SVG XML budget ({remaining} of {} bytes)",
+                    bytes.len(),
+                    self.max_xml_bytes
+                );
+                self.record_exceeded(reason.clone());
+                return Err(DecodeError::BudgetExceeded(reason));
+            }
+            self.reserve_bytes(bytes.len(), context)?;
+            Ok(Cow::Borrowed(bytes))
+        }
+    }
+}
+
+fn sniff_raster_image_kind(data: Arc<Vec<u8>>) -> Option<resvg::usvg::ImageKind> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(resvg::usvg::ImageKind::JPEG(data));
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(resvg::usvg::ImageKind::PNG(data));
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some(resvg::usvg::ImageKind::GIF(data));
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some(resvg::usvg::ImageKind::WEBP(data));
+    }
+    None
+}
+
+fn load_bounded_sub_svg(
+    data: &[u8],
+    opts: &resvg::usvg::Options,
+    tracker: &SvgBudgetTracker,
+) -> Option<resvg::usvg::ImageKind> {
+    if tracker.is_exceeded() {
+        return None;
+    }
+
+    let new_depth = tracker.depth.fetch_add(1, Ordering::AcqRel) + 1;
+    let _depth_guard = DepthGuard {
+        depth: &tracker.depth,
+    };
+    if new_depth > MAX_SVG_NESTING_DEPTH {
+        tracker.record_exceeded(format!(
+            "nested SVG depth {new_depth} exceeds limit of {MAX_SVG_NESTING_DEPTH}"
+        ));
+        return None;
+    }
+
+    let xml = match tracker.consume_xml(data, "embedded SVG XML") {
+        Ok(xml) => xml,
+        Err(_) => return None,
+    };
+
+    let tree = resvg::usvg::Tree::from_data(&xml, opts).ok()?;
+    if tracker.is_exceeded() {
+        return None;
+    }
+    Some(resvg::usvg::ImageKind::SVG(tree))
+}
+
 /// Decodes SVG / SVGZ into crisp Retina-ready RGBA8 via `resvg`.
-/// Enforces an independent decompressed XML size cap (`budget.max_svg_xml_bytes`) BEFORE parsing,
-/// blocks all external/local filesystem `<image href="...">` lookups while preserving
-/// embedded `data:` URI images, and validates output pixmap dimensions against `budget`.
+/// Enforces a single shared cumulative XML size cap (`budget.max_svg_xml_bytes`) and finite
+/// nesting depth (`MAX_SVG_NESTING_DEPTH`) across the top-level SVG and all embedded `data:`
+/// sub-SVGs, blocks all external/local filesystem `<image href="...">` lookups while preserving
+/// embedded `data:` URI raster and SVG images, and validates output pixmap dimensions against `budget`.
 pub fn decode_svg(
     bytes: &[u8],
     budget: DecodeBudget,
     target_max_edge: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>), DecodeError> {
-    let xml = prepare_svg_xml(bytes, budget.max_svg_xml_bytes)?;
+    let tracker = Arc::new(SvgBudgetTracker::new(budget.max_svg_xml_bytes));
+    let xml = tracker.consume_xml(bytes, "top-level SVG XML")?;
 
-    static FONT_DB: OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    static FONT_DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     let fontdb = FONT_DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
-        std::sync::Arc::new(db)
+        Arc::new(db)
     });
 
     let mut options = resvg::usvg::Options {
-        fontdb: std::sync::Arc::clone(fontdb),
+        fontdb: Arc::clone(fontdb),
         ..Default::default()
     };
-    // Security (P2): never read arbitrary local files referenced by SVG `<image href="..."/>`.
-    // Embedded `data:` URIs remain supported via `image_href_resolver.resolve_data`.
+    // Security: never read arbitrary local/external files referenced by SVG `<image href="..."/>`.
     options.image_href_resolver.resolve_string = Box::new(|_href, _opts| None);
 
-    let tree = resvg::usvg::Tree::from_data(&xml, &options)
-        .map_err(|e| DecodeError::DecodeFailed(format!("SVG parse error: {e}")))?;
+    // Security: enforce shared cumulative XML budget & finite nesting depth on embedded `data:`
+    // sub-SVGs while still supporting normal embedded raster (`png`/`jpeg`/`gif`/`webp`) and SVG.
+    let data_tracker = Arc::clone(&tracker);
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, opts| {
+        if data_tracker.is_exceeded() {
+            return None;
+        }
+        let media_type = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase();
+        match media_type.as_str() {
+            "image/jpg" | "image/jpeg" => Some(resvg::usvg::ImageKind::JPEG(data)),
+            "image/png" => Some(resvg::usvg::ImageKind::PNG(data)),
+            "image/gif" => Some(resvg::usvg::ImageKind::GIF(data)),
+            "image/webp" => Some(resvg::usvg::ImageKind::WEBP(data)),
+            "image/svg+xml" => load_bounded_sub_svg(&data, opts, &data_tracker),
+            "text/plain" | "" => {
+                if let Some(raster) = sniff_raster_image_kind(Arc::clone(&data)) {
+                    Some(raster)
+                } else {
+                    load_bounded_sub_svg(&data, opts, &data_tracker)
+                }
+            }
+            _ => None,
+        }
+    });
+
+    let tree_result = resvg::usvg::Tree::from_data(&xml, &options);
+    if let Some(reason) = tracker.take_exceeded_reason() {
+        return Err(DecodeError::BudgetExceeded(reason));
+    }
+    let tree =
+        tree_result.map_err(|e| DecodeError::DecodeFailed(format!("SVG parse error: {e}")))?;
 
     let sz = tree.size();
     let src_w = sz.width().max(1.0);

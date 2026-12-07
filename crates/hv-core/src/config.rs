@@ -90,13 +90,11 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let serialized = toml::to_string_pretty(self).unwrap_or_default();
-        // Atomic write via sibling temp file + rename so crashes never truncate config.toml
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, serialized)?;
-        std::fs::rename(&tmp, &path)
+        crate::atomic_write_file(path, serialized.as_bytes())
     }
 }

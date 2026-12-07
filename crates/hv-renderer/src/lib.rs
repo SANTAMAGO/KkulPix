@@ -114,6 +114,17 @@ impl<T> VramTextureCache<T> {
         self.entries.iter().position(|e| e.key == key)
     }
 
+    fn entry_bytes(&self, key: TextureKey) -> Option<usize> {
+        self.entries.iter().find(|e| e.key == key).map(|e| e.bytes)
+    }
+
+    fn remove_entry(&mut self, key: TextureKey) -> Option<VramEntry<T>> {
+        let pos = self.position(key)?;
+        let removed = self.entries.remove(pos)?;
+        self.current_bytes = self.current_bytes.saturating_sub(removed.bytes);
+        Some(removed)
+    }
+
     fn touch(&mut self, key: TextureKey) -> bool {
         if let Some(pos) = self.position(key) {
             if let Some(item) = self.entries.remove(pos) {
@@ -189,6 +200,138 @@ impl<T> VramTextureCache<T> {
 
     fn find(&self, key: TextureKey) -> Option<&T> {
         self.entries.iter().find(|e| e.key == key).map(|e| &e.value)
+    }
+
+    /// Prepares a complete display batch (1P, 2P spread, or up to 8 Webtoon pages) within the
+    /// hard VRAM byte & count cap.
+    ///
+    /// If the combined resident + incoming bytes exceed `max_bytes`, oversized already-resident
+    /// textures in the batch are removed FIRST (freeing VRAM before allocating replacements so
+    /// peak bytes never exceed `max_bytes`) and re-uploaded within `per_slot_cap`. Already-resident
+    /// textures that fit within the budget are touched with zero re-uploads.
+    fn prepare_display_batch_with<F>(
+        &mut self,
+        items: &[(TextureKey, u32, u32)],
+        max_dim: u32,
+        mut build_value: F,
+    ) -> Result<(), RenderError>
+    where
+        F: FnMut(usize, u32, u32) -> T,
+    {
+        if items.is_empty() {
+            return Ok(());
+        }
+
+        // Deduplicate keys while preserving layout order.
+        let mut unique: Vec<(usize, TextureKey, u32, u32)> = Vec::with_capacity(items.len());
+        for (idx, &(key, w, h)) in items.iter().enumerate() {
+            if w == 0 || h == 0 {
+                return Err(RenderError::TextureTooLarge(w, h, max_dim));
+            }
+            if !unique.iter().any(|&(_, k, _, _)| k == key) {
+                unique.push((idx, key, w, h));
+            }
+        }
+
+        if unique.len() > self.max_textures {
+            return Err(RenderError::VramBudgetExceeded {
+                requested_bytes: self.max_bytes,
+                available_bytes: 0,
+                budget_bytes: self.max_bytes,
+            });
+        }
+
+        let batch_keys: Vec<TextureKey> = unique.iter().map(|&(_, k, _, _)| k).collect();
+        self.set_protected(&batch_keys);
+
+        // Compute total desired bytes across the whole batch (using existing bytes for cache hits
+        // and native/single-slot bytes for misses).
+        let mut desired_total_bytes = 0usize;
+        for &(_, key, w, h) in &unique {
+            let item_bytes = if let Some(existing) = self.entry_bytes(key) {
+                existing
+            } else if let Some((tw, th)) = fit_dimensions_to_budget(w, h, max_dim, self.max_bytes) {
+                (tw as usize).saturating_mul(th as usize).saturating_mul(4)
+            } else {
+                (w as usize).saturating_mul(h as usize).saturating_mul(4)
+            };
+            desired_total_bytes = desired_total_bytes.saturating_add(item_bytes);
+        }
+
+        let per_slot_cap = if desired_total_bytes > self.max_bytes {
+            self.max_bytes / unique.len()
+        } else {
+            self.max_bytes
+        };
+
+        // Pass 1: Re-evaluate & shrink oversized ALREADY-RESIDENT textures FIRST, dropping the
+        // oversized GPU texture before allocating its downscaled replacement so peak VRAM stays
+        // strictly <= max_bytes.
+        for &(orig_idx, key, w, h) in &unique {
+            if let Some(existing_bytes) = self.entry_bytes(key)
+                && existing_bytes > per_slot_cap
+            {
+                let Some((tw, th)) = fit_dimensions_to_budget(w, h, max_dim, per_slot_cap) else {
+                    return Err(RenderError::VramBudgetExceeded {
+                        requested_bytes: existing_bytes,
+                        available_bytes: per_slot_cap,
+                        budget_bytes: self.max_bytes,
+                    });
+                };
+                let scaled_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+                let _ = self.remove_entry(key);
+                if !self.make_room_for(scaled_bytes) {
+                    return Err(RenderError::VramBudgetExceeded {
+                        requested_bytes: scaled_bytes,
+                        available_bytes: self.available_bytes_after_eviction(),
+                        budget_bytes: self.max_bytes,
+                    });
+                }
+                let val = build_value(orig_idx, tw, th);
+                if !self.insert(key, scaled_bytes, val) {
+                    return Err(RenderError::VramBudgetExceeded {
+                        requested_bytes: scaled_bytes,
+                        available_bytes: self.available_bytes_after_eviction(),
+                        budget_bytes: self.max_bytes,
+                    });
+                }
+            }
+        }
+
+        // Pass 2: Touch fitting resident items (zero re-uploads) and upload missing batch items.
+        for &(orig_idx, key, w, h) in &unique {
+            if self.entry_bytes(key).is_some() {
+                self.touch(key);
+                continue;
+            }
+            let avail = self.available_bytes_after_eviction().min(per_slot_cap);
+            let Some((tw, th)) = fit_dimensions_to_budget(w, h, max_dim, avail) else {
+                let raw_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                return Err(RenderError::VramBudgetExceeded {
+                    requested_bytes: raw_bytes,
+                    available_bytes: avail,
+                    budget_bytes: self.max_bytes,
+                });
+            };
+            let scaled_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+            if !self.make_room_for(scaled_bytes) {
+                return Err(RenderError::VramBudgetExceeded {
+                    requested_bytes: scaled_bytes,
+                    available_bytes: avail,
+                    budget_bytes: self.max_bytes,
+                });
+            }
+            let val = build_value(orig_idx, tw, th);
+            if !self.insert(key, scaled_bytes, val) {
+                return Err(RenderError::VramBudgetExceeded {
+                    requested_bytes: scaled_bytes,
+                    available_bytes: avail,
+                    budget_bytes: self.max_bytes,
+                });
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -624,9 +767,37 @@ impl GpuRenderer {
         )
     }
 
+    /// Prepares all textures for an active display layout (1P, 2P spread, or Webtoon strip) as
+    /// a single budget-aware batch.
+    ///
+    /// Protects all batch keys together, shrinks any oversized already-resident textures FIRST
+    /// (freeing old GPU textures before allocating replacements so peak VRAM stays <= 256 MiB),
+    /// skips unnecessary re-uploads for textures that already fit, and uploads missing pages
+    /// within the remaining per-slot cap.
+    pub fn prepare_display_batch(
+        &mut self,
+        items: &[(TextureKey, &DecodedImage)],
+    ) -> Result<(), RenderError> {
+        let specs: Vec<(TextureKey, u32, u32)> = items
+            .iter()
+            .map(|&(key, img)| (key, img.width, img.height))
+            .collect();
+        let device = &self.device;
+        let queue = &self.queue;
+        let layout = &self.texture_bind_group_layout;
+        let sampler = &self.linear_sampler;
+        let max_dim = self.max_texture_dim;
+
+        self.textures
+            .prepare_display_batch_with(&specs, max_dim, |idx, tw, th| {
+                let img = items[idx].1;
+                create_gpu_image_texture(device, queue, layout, sampler, img, tw, th)
+            })
+    }
+
     /// Uploads a decoded RGBA8 image for active display, strictly enforcing the 256 MiB / 12-item
-    /// VRAM hard cap. If the image exceeds `slot_max_bytes` or remaining VRAM, automatically
-    /// uploads a display-scaled copy while preserving original logical dimensions.
+    /// VRAM hard cap. If the image is already resident and exceeds `slot_max_bytes`, drops the
+    /// oversized texture FIRST and replaces it with a downscaled copy while preserving logical dims.
     pub fn ensure_texture(
         &mut self,
         key: TextureKey,
@@ -641,19 +812,26 @@ impl GpuRenderer {
         image: &DecodedImage,
         slot_max_bytes: Option<usize>,
     ) -> Result<(), RenderError> {
-        if self.textures.touch(key) {
-            return Ok(());
-        }
         if image.width == 0 || image.height == 0 {
             return Err(RenderError::TextureTooLarge(0, 0, self.max_texture_dim));
+        }
+
+        let budget_cap = slot_max_bytes
+            .unwrap_or(self.textures.max_bytes)
+            .min(self.textures.max_bytes);
+
+        if let Some(existing_bytes) = self.textures.entry_bytes(key) {
+            if existing_bytes <= budget_cap {
+                self.textures.touch(key);
+                return Ok(());
+            }
+            // Existing texture exceeds the new slot cap: drop it FIRST so peak VRAM never spikes.
+            let _ = self.textures.remove_entry(key);
         }
 
         let raw_bytes = (image.width as usize)
             .saturating_mul(image.height as usize)
             .saturating_mul(4);
-        let budget_cap = slot_max_bytes
-            .unwrap_or(self.textures.max_bytes)
-            .min(self.textures.max_bytes);
 
         // Fast path: upload at full native resolution when it fits within GPU dim & VRAM cap.
         if image.width <= self.max_texture_dim
@@ -721,68 +899,18 @@ impl GpuRenderer {
         if !self.textures.make_room_for(tex_bytes) {
             return false;
         }
-
-        let extent = wgpu::Extent3d {
-            width: tex_w,
-            height: tex_h,
-            depth_or_array_layers: 1,
-        };
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hv-image-tex"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+        let gpu_tex = create_gpu_image_texture_raw(
+            &self.device,
+            &self.queue,
+            &self.texture_bind_group_layout,
+            &self.linear_sampler,
+            orig_w,
+            orig_h,
+            tex_w,
+            tex_h,
             rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * tex_w),
-                rows_per_image: Some(tex_h),
-            },
-            extent,
         );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("hv-image-bind-group"),
-            layout: &self.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-            ],
-        });
-
-        self.textures.insert(
-            key,
-            tex_bytes,
-            GpuImageTexture {
-                width: orig_w,
-                height: orig_h,
-                tex_width: tex_w,
-                tex_height: tex_h,
-                texture,
-                bind_group,
-            },
-        )
+        self.textures.insert(key, tex_bytes, gpu_tex)
     }
 
     /// Updates pixels in an already-resident Metal texture without reallocating (for smooth animation frames).
@@ -1114,6 +1242,114 @@ impl GpuRenderer {
     }
 }
 
+fn create_gpu_image_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    image: &DecodedImage,
+    tex_w: u32,
+    tex_h: u32,
+) -> GpuImageTexture {
+    if tex_w == image.width && tex_h == image.height {
+        create_gpu_image_texture_raw(
+            device,
+            queue,
+            layout,
+            sampler,
+            image.width,
+            image.height,
+            tex_w,
+            tex_h,
+            &image.rgba,
+        )
+    } else {
+        let scaled = downscale_rgba8(&image.rgba, image.width, image.height, tex_w, tex_h);
+        create_gpu_image_texture_raw(
+            device,
+            queue,
+            layout,
+            sampler,
+            image.width,
+            image.height,
+            tex_w,
+            tex_h,
+            &scaled,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_gpu_image_texture_raw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    orig_w: u32,
+    orig_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+    rgba: &[u8],
+) -> GpuImageTexture {
+    let extent = wgpu::Extent3d {
+        width: tex_w,
+        height: tex_h,
+        depth_or_array_layers: 1,
+    };
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hv-image-tex"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * tex_w),
+            rows_per_image: Some(tex_h),
+        },
+        extent,
+    );
+
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hv-image-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+
+    GpuImageTexture {
+        width: orig_w,
+        height: orig_h,
+        tex_width: tex_w,
+        tex_height: tex_h,
+        texture,
+        bind_group,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1462,164 @@ mod tests {
         for &key in &keys {
             assert!(cache.position(key).is_some());
         }
+    }
+
+    #[test]
+    fn resident_1p_large_texture_shrinks_before_2p_upload_within_256mib_peak() {
+        let mut cache =
+            VramTextureCache::<(u32, u32)>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let k0 = TextureKey {
+            generation: 1,
+            index: 0,
+        };
+        let k1 = TextureKey {
+            generation: 1,
+            index: 1,
+        };
+        // 8192 x 6400 x 4 = 200 MiB each
+        let (w, h) = (8192u32, 6400u32);
+        let mut uploads = Vec::new();
+
+        // Step 1: 1P loads page 0 at full 200 MiB
+        cache
+            .prepare_display_batch_with(&[(k0, w, h)], 16_384, |_, tw, th| {
+                uploads.push((k0, tw, th));
+                (tw, th)
+            })
+            .unwrap();
+        assert_eq!(cache.entry_bytes(k0), Some(200 * 1024 * 1024));
+        assert_eq!(uploads.len(), 1);
+
+        // Step 2: Switch 1P -> 2P with page 1 (200 MiB). Page 0 MUST shrink FIRST before page 1
+        // uploads so current_bytes and peak_bytes NEVER exceed 256 MiB!
+        uploads.clear();
+        let batch = [(k0, w, h), (k1, w, h)];
+        cache
+            .prepare_display_batch_with(&batch, 16_384, |idx, tw, th| {
+                let key = batch[idx].0;
+                uploads.push((key, tw, th));
+                (tw, th)
+            })
+            .unwrap();
+
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].0, k0, "oversized resident page 0 must shrink first");
+        assert_eq!(uploads[1].0, k1);
+        assert!(cache.entry_bytes(k0).unwrap() <= DEFAULT_MAX_VRAM_BYTES / 2);
+        assert!(cache.entry_bytes(k1).unwrap() <= DEFAULT_MAX_VRAM_BYTES / 2);
+        assert!(cache.current_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        assert!(cache.peak_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Step 3: Calling 2P again with same keys performs ZERO unnecessary re-uploads
+        uploads.clear();
+        cache
+            .prepare_display_batch_with(&batch, 16_384, |idx, tw, th| {
+                uploads.push((batch[idx].0, tw, th));
+                (tw, th)
+            })
+            .unwrap();
+        assert!(uploads.is_empty(), "already-fitting 2P textures must not re-upload");
+    }
+
+    #[test]
+    fn resident_1p_large_texture_shrinks_on_webtoon_transition_and_toggles_without_extra_uploads() {
+        let mut cache =
+            VramTextureCache::<(u32, u32)>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let keys: Vec<TextureKey> = (0..6)
+            .map(|i| TextureKey {
+                generation: 1,
+                index: i,
+            })
+            .collect();
+
+        // Start in 1P with page 0 at 200 MiB (8192 x 6400)
+        cache
+            .prepare_display_batch_with(&[(keys[0], 8192, 6400)], 16_384, |_, tw, th| (tw, th))
+            .unwrap();
+        assert_eq!(cache.entry_bytes(keys[0]), Some(200 * 1024 * 1024));
+
+        // Switch to Webtoon with 6 large pages (page 0 = 200 MiB, pages 1..5 = 100 MiB each: 5120x5120)
+        let webtoon_batch = [
+            (keys[0], 8192, 6400),
+            (keys[1], 5120, 5120),
+            (keys[2], 5120, 5120),
+            (keys[3], 5120, 5120),
+            (keys[4], 5120, 5120),
+            (keys[5], 5120, 5120),
+        ];
+        let mut upload_count = 0usize;
+        cache
+            .prepare_display_batch_with(&webtoon_batch, 16_384, |_, tw, th| {
+                upload_count += 1;
+                (tw, th)
+            })
+            .unwrap();
+
+        assert_eq!(upload_count, 6);
+        assert_eq!(cache.entries.len(), 6);
+        assert!(cache.current_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        assert!(cache.peak_bytes <= DEFAULT_MAX_VRAM_BYTES);
+        for &k in &keys {
+            assert!(cache.position(k).is_some());
+            assert!(cache.entry_bytes(k).unwrap() <= DEFAULT_MAX_VRAM_BYTES / 6);
+        }
+
+        // Next Webtoon frame + toggle to 2P + toggle to 1P must perform ZERO unnecessary re-uploads
+        upload_count = 0;
+        cache
+            .prepare_display_batch_with(&webtoon_batch, 16_384, |_, tw, th| {
+                upload_count += 1;
+                (tw, th)
+            })
+            .unwrap();
+        cache
+            .prepare_display_batch_with(&webtoon_batch[..2], 16_384, |_, tw, th| {
+                upload_count += 1;
+                (tw, th)
+            })
+            .unwrap();
+        cache
+            .prepare_display_batch_with(&webtoon_batch[..1], 16_384, |_, tw, th| {
+                upload_count += 1;
+                (tw, th)
+            })
+            .unwrap();
+        assert_eq!(upload_count, 0);
+        assert!(cache.entries.len() <= DEFAULT_MAX_VRAM_TEXTURES);
+        assert!(cache.peak_bytes <= DEFAULT_MAX_VRAM_BYTES);
+    }
+
+    #[test]
+    fn transition_to_2p_skips_shrinking_when_combined_bytes_already_fit_budget() {
+        let mut cache =
+            VramTextureCache::<(u32, u32)>::new(DEFAULT_MAX_VRAM_BYTES, DEFAULT_MAX_VRAM_TEXTURES);
+        let k0 = TextureKey {
+            generation: 1,
+            index: 0,
+        };
+        let k1 = TextureKey {
+            generation: 1,
+            index: 1,
+        };
+
+        // Page 0 = 200 MiB (8192 x 6400), Page 1 = 16 MiB (2048 x 2048) -> total 216 MiB <= 256 MiB
+        cache
+            .prepare_display_batch_with(&[(k0, 8192, 6400)], 16_384, |_, tw, th| (tw, th))
+            .unwrap();
+
+        let mut uploaded_keys = Vec::new();
+        let batch = [(k0, 8192, 6400), (k1, 2048, 2048)];
+        cache
+            .prepare_display_batch_with(&batch, 16_384, |idx, tw, th| {
+                uploaded_keys.push(batch[idx].0);
+                (tw, th)
+            })
+            .unwrap();
+
+        assert_eq!(uploaded_keys, vec![k1], "page 0 should NOT be re-uploaded when 200+16 <= 256 MiB");
+        assert_eq!(cache.entry_bytes(k0), Some(200 * 1024 * 1024));
+        assert_eq!(cache.entry_bytes(k1), Some(16 * 1024 * 1024));
+        assert!(cache.peak_bytes <= DEFAULT_MAX_VRAM_BYTES);
     }
 }
