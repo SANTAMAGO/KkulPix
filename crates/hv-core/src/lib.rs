@@ -7,8 +7,8 @@ pub mod view_state;
 pub use action::AppAction;
 pub use bookmarks::{BookmarkEntry, BookmarkStore};
 pub use config::{
-    AppConfig, TextEncodingPreference, TextFontFamily, TextReadingMode, TextTheme,
-    TextViewerConfig, WheelBehavior,
+    AppConfig, ArchiveFilenameEncoding, TextEncodingPreference, TextFontFamily, TextReadingMode,
+    TextTheme, TextViewerConfig, WheelBehavior,
 };
 pub use types::{
     AiGenerationInfo, AnimationFrame, ContainerKind, DecodedImage, ExifOrientation, ExifSummary,
@@ -121,6 +121,8 @@ mod tests {
                             saved_at_unix: (t * 1000 + iter) as u64,
                             is_text: false,
                             text_byte_offset: 0,
+                            text_row_offset: 0,
+                            text_char_offset: 0,
                         });
                         store.save_to(&bm_p).unwrap();
                     }

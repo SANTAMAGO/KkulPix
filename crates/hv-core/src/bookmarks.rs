@@ -25,6 +25,12 @@ pub struct BookmarkEntry {
     /// Exact byte offset inside the active text file for pinpoint position restore.
     #[serde(default)]
     pub text_byte_offset: u64,
+    /// Visual wrapped row offset within the line at `text_byte_offset` (mid-paragraph Paged restore).
+    #[serde(default)]
+    pub text_row_offset: usize,
+    /// Character offset within the line at `text_byte_offset` (layout-resilient mid-paragraph restore).
+    #[serde(default)]
+    pub text_char_offset: usize,
 }
 
 impl BookmarkEntry {
@@ -169,6 +175,8 @@ mod tests {
             saved_at_unix: 1000,
             is_text: false,
             text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
         });
         store.record_last_position(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -181,6 +189,8 @@ mod tests {
             saved_at_unix: 2000,
             is_text: false,
             text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
         });
         store.add_manual_bookmark(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -193,6 +203,8 @@ mod tests {
             saved_at_unix: 2000,
             is_text: false,
             text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
         });
 
         store.save_to(&path).unwrap();
@@ -228,6 +240,8 @@ mod tests {
             saved_at_unix: 3000,
             is_text: true,
             text_byte_offset: 1_234_567,
+            text_row_offset: 9,
+            text_char_offset: 420,
         });
         store.save_to(&path).unwrap();
 
@@ -239,6 +253,8 @@ mod tests {
         assert_eq!(found.entry_name, "10화.txt");
         assert_eq!(found.page_index, 9);
         assert_eq!(found.text_byte_offset, 1_234_567);
+        assert_eq!(found.text_row_offset, 9);
+        assert_eq!(found.text_char_offset, 420);
 
         // Saving image and text positions & manual bookmarks for the EXACT SAME folder/page 0
         // must keep both independently without overwriting each other!
@@ -254,6 +270,8 @@ mod tests {
             saved_at_unix: 4000,
             is_text: false,
             text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
         };
         let txt_bm = BookmarkEntry {
             container_path: shared_dir.clone(),
@@ -266,6 +284,8 @@ mod tests {
             saved_at_unix: 4001,
             is_text: true,
             text_byte_offset: 8192,
+            text_row_offset: 7,
+            text_char_offset: 315,
         };
         store.record_last_position(img_bm.clone());
         store.record_last_position(txt_bm.clone());
@@ -281,11 +301,17 @@ mod tests {
         assert_eq!(txt_last.entry_name, "1화.txt");
         assert!(txt_last.is_text);
         assert_eq!(txt_last.text_byte_offset, 8192);
+        assert_eq!(txt_last.text_row_offset, 7);
+        assert_eq!(txt_last.text_char_offset, 315);
         assert_eq!(reloaded.bookmarks.len(), 2);
         assert!(reloaded.bookmarks.iter().any(|b| !b.is_text && b.entry_name == "cover.png"));
-        assert!(reloaded.bookmarks.iter().any(|b| b.is_text && b.entry_name == "1화.txt"));
+        assert!(reloaded.bookmarks.iter().any(|b| b.is_text
+            && b.entry_name == "1화.txt"
+            && b.text_row_offset == 7
+            && b.text_char_offset == 315));
 
-        // Legacy TOML without `is_text` / `text_byte_offset` must still deserialize cleanly
+        // Legacy TOML without `is_text` / `text_byte_offset` / `text_row_offset` / `text_char_offset`
+        // must still deserialize cleanly with zero defaults
         let legacy_toml = r#"
 [[last_positions]]
 container_path = "/tmp/old.cbz"
@@ -301,6 +327,8 @@ saved_at_unix = 1000
         assert_eq!(legacy.last_positions.len(), 1);
         assert!(!legacy.last_positions[0].is_text);
         assert_eq!(legacy.last_positions[0].text_byte_offset, 0);
+        assert_eq!(legacy.last_positions[0].text_row_offset, 0);
+        assert_eq!(legacy.last_positions[0].text_char_offset, 0);
 
         let _ = std::fs::remove_file(&path);
     }

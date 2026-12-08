@@ -3,7 +3,7 @@ use crate::container::{
     read_bounded,
 };
 use crate::supported::{is_archive_image_entry, is_archive_text_entry};
-use hv_core::{ContainerKind, ImageEntry};
+use hv_core::{ArchiveFilenameEncoding, ContainerKind, ImageEntry};
 use hv_text::{DetectedEncoding, decode_bytes};
 use std::collections::HashMap;
 use std::fs::File;
@@ -212,14 +212,17 @@ fn try_decode_cp949_filename(raw: &[u8]) -> Option<String> {
 }
 
 /// Resolves a ZIP entry filename with explicit precedence:
-/// 1. Verified Info-ZIP Unicode Path Extra Field (`0x7075`)
-/// 2. Pure ASCII or valid UTF-8 in `name_raw()`
-/// 3. Validated CP949/EUC-KR Korean bytes in `name_raw()` (Korean Windows legacy ZIPs)
-/// 4. Standard ZIP CP437 decoding (`entry.name()`) fallback
+/// 1. Verified Info-ZIP Unicode Path Extra Field (`0x7075`) — always highest priority
+/// 2. Pure ASCII or valid UTF-8 in `name_raw()` — always preserved
+/// 3. Legacy non-UTF-8 bytes in `name_raw()` decoded per `filename_encoding`:
+///    - `Auto`: validated CP949/EUC-KR Korean bytes, falling back to CP437
+///    - `Cp949`: force CP949 decoding (for edge-case short Korean names like `똠.txt`)
+///    - `Cp437`: force CP437 decoding (for edge-case European names like `créé.txt`)
 fn resolve_zip_entry_name_from_parts(
     name_raw: &[u8],
     extra_data: Option<&[u8]>,
     cp437_fallback: Option<String>,
+    filename_encoding: ArchiveFilenameEncoding,
 ) -> String {
     if let Some(extra) = extra_data
         && let Some(unicode_name) = extract_zip_unicode_path_extra(extra, name_raw)
@@ -229,17 +232,33 @@ fn resolve_zip_entry_name_from_parts(
     if let Ok(utf8) = std::str::from_utf8(name_raw) {
         return utf8.to_owned();
     }
-    if let Some(cp949_name) = try_decode_cp949_filename(name_raw) {
-        return cp949_name;
+    match filename_encoding {
+        ArchiveFilenameEncoding::Auto => {
+            if let Some(cp949_name) = try_decode_cp949_filename(name_raw) {
+                return cp949_name;
+            }
+            cp437_fallback.unwrap_or_else(|| String::from_utf8_lossy(name_raw).into_owned())
+        }
+        ArchiveFilenameEncoding::Cp949 => decode_bytes(name_raw, DetectedEncoding::Cp949),
+        ArchiveFilenameEncoding::Cp437 => {
+            cp437_fallback.unwrap_or_else(|| String::from_utf8_lossy(name_raw).into_owned())
+        }
     }
-    cp437_fallback.unwrap_or_else(|| String::from_utf8_lossy(name_raw).into_owned())
 }
 
 /// Decodes a ZIP entry's display filename while preserving the raw ZIP index for extraction.
-fn decode_zip_entry_name(entry: &zip::read::ZipFile<'_, File>) -> String {
+fn decode_zip_entry_name(
+    entry: &zip::read::ZipFile<'_, File>,
+    filename_encoding: ArchiveFilenameEncoding,
+) -> String {
     let extra = entry.extra_data();
     let fallback = entry.name().ok().map(|c| c.into_owned());
-    resolve_zip_entry_name_from_parts(entry.name_raw(), extra.as_deref(), fallback)
+    resolve_zip_entry_name_from_parts(
+        entry.name_raw(),
+        extra.as_deref(),
+        fallback,
+        filename_encoding,
+    )
 }
 
 /// Virtual container reading images or text chapters directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR
@@ -255,22 +274,40 @@ pub struct ArchiveContainer {
 
 impl ArchiveContainer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        Self::open_with_full_limits(
+        Self::open_with_filename_encoding(path, ArchiveFilenameEncoding::Auto)
+    }
+
+    pub fn open_with_filename_encoding(
+        path: impl AsRef<Path>,
+        filename_encoding: ArchiveFilenameEncoding,
+    ) -> Result<Self, VfsError> {
+        Self::open_kind_with_full_limits_and_encoding(
             path,
+            ArchiveContentKind::Images,
             DEFAULT_MAX_ENTRY_BYTES,
             DEFAULT_MAX_SOLID_BUFFER_BYTES,
             DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+            filename_encoding,
         )
     }
 
     /// Opens an archive in Text Viewer mode, indexing natural-sorted text entries (e.g. `1화.txt`, `2화.txt`, `10화.txt`).
     pub fn open_texts(path: impl AsRef<Path>) -> Result<Self, VfsError> {
-        Self::open_kind_with_full_limits(
+        Self::open_texts_with_filename_encoding(path, ArchiveFilenameEncoding::Auto)
+    }
+
+    /// Opens an archive in Text Viewer mode with an explicit legacy ZIP filename encoding mode.
+    pub fn open_texts_with_filename_encoding(
+        path: impl AsRef<Path>,
+        filename_encoding: ArchiveFilenameEncoding,
+    ) -> Result<Self, VfsError> {
+        Self::open_kind_with_full_limits_and_encoding(
             path,
             ArchiveContentKind::Texts,
             DEFAULT_MAX_ENTRY_BYTES,
             DEFAULT_MAX_SOLID_BUFFER_BYTES,
             DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+            filename_encoding,
         )
     }
 
@@ -309,6 +346,24 @@ impl ArchiveContainer {
         max_solid_bytes: usize,
         max_7z_mem_limit_kb: usize,
     ) -> Result<Self, VfsError> {
+        Self::open_kind_with_full_limits_and_encoding(
+            path,
+            content_kind,
+            max_entry_bytes,
+            max_solid_bytes,
+            max_7z_mem_limit_kb,
+            ArchiveFilenameEncoding::Auto,
+        )
+    }
+
+    pub fn open_kind_with_full_limits_and_encoding(
+        path: impl AsRef<Path>,
+        content_kind: ArchiveContentKind,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+        max_7z_mem_limit_kb: usize,
+        filename_encoding: ArchiveFilenameEncoding,
+    ) -> Result<Self, VfsError> {
         let path = path.as_ref();
         if !path.exists() {
             return Err(VfsError::NotFound(path.display().to_string()));
@@ -319,9 +374,13 @@ impl ArchiveContainer {
         })?;
 
         match format {
-            ArchiveFormat::Zip => {
-                Self::open_zip(canonical, content_kind, max_entry_bytes, max_solid_bytes)
-            }
+            ArchiveFormat::Zip => Self::open_zip(
+                canonical,
+                content_kind,
+                max_entry_bytes,
+                max_solid_bytes,
+                filename_encoding,
+            ),
             ArchiveFormat::Rar => {
                 Self::open_rar(canonical, content_kind, max_entry_bytes, max_solid_bytes)
             }
@@ -343,6 +402,7 @@ impl ArchiveContainer {
         content_kind: ArchiveContentKind,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
+        filename_encoding: ArchiveFilenameEncoding,
     ) -> Result<Self, VfsError> {
         let file = File::open(&path)?;
         let mut archive = zip::ZipArchive::new(file)
@@ -354,7 +414,7 @@ impl ArchiveContainer {
             let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
-            let name = decode_zip_entry_name(&entry);
+            let name = decode_zip_entry_name(&entry, filename_encoding);
             if content_kind.matches(&name) {
                 items.push((name, idx, entry.size()));
             }
@@ -1132,7 +1192,7 @@ pub fn read_zip_first_image_bytes_with_limit(
         let Ok(raw) = archive.by_index_raw(idx) else {
             continue;
         };
-        let name = decode_zip_entry_name(&raw);
+        let name = decode_zip_entry_name(&raw, ArchiveFilenameEncoding::Auto);
         if is_archive_image_entry(&name) {
             let replace = match &best {
                 None => true,
@@ -1944,6 +2004,121 @@ mod tests {
         assert_eq!(arc.read_bytes(pos_7075).unwrap().as_ref(), b"epilogue-body");
         assert_eq!(arc.read_bytes(pos_cafe).unwrap().as_ref(), b"cafe-body");
         assert_eq!(arc.read_bytes(pos_uber).unwrap().as_ref(), b"uber-body");
+
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zip_filename_encoding_override_handles_ambiguous_cp949_and_cp437_in_mixed_archives() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("hv_zip_enc_override_{nanos}.zip"));
+
+        // Edge-case short CP949 filename (`똠.txt` = 0x8E 0x63 -> ASCII trail byte)
+        let ddom_cp949 = hv_text::encode_for_test_cp949("똠.txt");
+        let cover_cp949 = hv_text::encode_for_test_cp949("똠표지.png");
+        // Edge-case CP437 filename (`créé.txt` = `cr\x82\x82.txt` -> 0x82 0x82 overlaps CP949 UHC)
+        let cree_cp437 = b"cr\x82\x82.txt";
+        let cree_img_cp437 = b"cr\x82\x82.png";
+        // UTF-8 & 0x7075 entries must stay intact across ALL override modes!
+        let utf8_name = "외전.txt".as_bytes();
+        let placeholder_raw = b"legacy.txt";
+        let unicode_target = "후기.txt".as_bytes();
+        let mut extra_7075 = Vec::new();
+        extra_7075.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra_7075.extend_from_slice(&((5 + unicode_target.len()) as u16).to_le_bytes());
+        extra_7075.push(1u8);
+        extra_7075.extend_from_slice(&crc32_ieee(placeholder_raw).to_le_bytes());
+        extra_7075.extend_from_slice(unicode_target);
+
+        let zip_bytes = build_raw_zip(&[
+            RawZipEntry {
+                name_raw: &ddom_cp949,
+                utf8_flag: false,
+                extra: &[],
+                body: b"ddom-text-body",
+            },
+            RawZipEntry {
+                name_raw: cree_cp437,
+                utf8_flag: false,
+                extra: &[],
+                body: b"cree-text-body",
+            },
+            RawZipEntry {
+                name_raw: utf8_name,
+                utf8_flag: true,
+                extra: &[],
+                body: b"utf8-text-body",
+            },
+            RawZipEntry {
+                name_raw: placeholder_raw,
+                utf8_flag: false,
+                extra: &extra_7075,
+                body: b"afterword-body",
+            },
+            RawZipEntry {
+                name_raw: &cover_cp949,
+                utf8_flag: false,
+                extra: &[],
+                body: b"PNG-DDOM-COVER",
+            },
+            RawZipEntry {
+                name_raw: cree_img_cp437,
+                utf8_flag: false,
+                extra: &[],
+                body: b"PNG-CREE-COVER",
+            },
+        ]);
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+
+        // 1. Force CP949 -> `똠.txt` & `똠표지.png` decode accurately while UTF-8 & 0x7075 remain intact
+        let txt_cp949 =
+            ArchiveContainer::open_texts_with_filename_encoding(&zip_path, ArchiveFilenameEncoding::Cp949)
+                .unwrap();
+        let names_cp949: Vec<&str> = txt_cp949.entries().iter().map(|e| e.name.as_str()).collect();
+        let pos_ddom = names_cp949
+            .iter()
+            .position(|&n| n == "똠.txt")
+            .expect("CP949 mode must decode 똠.txt");
+        assert!(names_cp949.contains(&"외전.txt"));
+        assert!(names_cp949.contains(&"후기.txt"));
+        assert_eq!(txt_cp949.read_bytes(pos_ddom).unwrap().as_ref(), b"ddom-text-body");
+
+        let img_cp949 =
+            ArchiveContainer::open_with_filename_encoding(&zip_path, ArchiveFilenameEncoding::Cp949)
+                .unwrap();
+        let img_names_cp949: Vec<&str> = img_cp949.entries().iter().map(|e| e.name.as_str()).collect();
+        let pos_cover = img_names_cp949
+            .iter()
+            .position(|&n| n == "똠표지.png")
+            .expect("CP949 mode must decode 똠표지.png in Image Viewer too");
+        assert_eq!(img_cp949.read_bytes(pos_cover).unwrap().as_ref(), b"PNG-DDOM-COVER");
+
+        // 2. Force CP437 -> `créé.txt` & `créé.png` decode accurately while UTF-8 & 0x7075 remain intact
+        let txt_cp437 =
+            ArchiveContainer::open_texts_with_filename_encoding(&zip_path, ArchiveFilenameEncoding::Cp437)
+                .unwrap();
+        let names_cp437: Vec<&str> = txt_cp437.entries().iter().map(|e| e.name.as_str()).collect();
+        let pos_cree = names_cp437
+            .iter()
+            .position(|&n| n == "créé.txt")
+            .expect("CP437 mode must decode créé.txt");
+        assert!(names_cp437.contains(&"외전.txt"));
+        assert!(names_cp437.contains(&"후기.txt"));
+        assert_eq!(txt_cp437.read_bytes(pos_cree).unwrap().as_ref(), b"cree-text-body");
+
+        let img_cp437 =
+            ArchiveContainer::open_with_filename_encoding(&zip_path, ArchiveFilenameEncoding::Cp437)
+                .unwrap();
+        let img_names_cp437: Vec<&str> = img_cp437.entries().iter().map(|e| e.name.as_str()).collect();
+        let pos_cree_img = img_names_cp437
+            .iter()
+            .position(|&n| n == "créé.png")
+            .expect("CP437 mode must decode créé.png in Image Viewer too");
+        assert_eq!(img_cp437.read_bytes(pos_cree_img).unwrap().as_ref(), b"PNG-CREE-COVER");
 
         let _ = std::fs::remove_file(&zip_path);
     }

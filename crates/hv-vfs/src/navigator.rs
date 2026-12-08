@@ -2,6 +2,7 @@ use crate::archive::ArchiveContainer;
 use crate::container::ImageContainer;
 use crate::folder::{FolderContainer, directory_has_images};
 use crate::supported::is_supported_archive;
+use hv_core::ArchiveFilenameEncoding;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,6 +17,15 @@ pub enum ContainerDirection {
 pub fn find_adjacent_container(
     current_root: &Path,
     direction: ContainerDirection,
+) -> Option<Arc<dyn ImageContainer>> {
+    find_adjacent_container_with_encoding(current_root, direction, ArchiveFilenameEncoding::Auto)
+}
+
+/// Same as `find_adjacent_container`, using the specified legacy ZIP filename encoding override.
+pub fn find_adjacent_container_with_encoding(
+    current_root: &Path,
+    direction: ContainerDirection,
+    filename_encoding: ArchiveFilenameEncoding,
 ) -> Option<Arc<dyn ImageContainer>> {
     let canonical =
         std::fs::canonicalize(current_root).unwrap_or_else(|_| current_root.to_path_buf());
@@ -54,7 +64,9 @@ pub fn find_adjacent_container(
             {
                 return Some(Arc::new(folder));
             }
-        } else if let Ok(archive) = ArchiveContainer::open(candidate) {
+        } else if let Ok(archive) =
+            ArchiveContainer::open_with_filename_encoding(candidate, filename_encoding)
+        {
             return Some(Arc::new(archive));
         }
         None

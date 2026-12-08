@@ -15,7 +15,10 @@ pub use container::{
     DEFAULT_MAX_COVER_BYTES, DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError,
 };
 pub use folder::FolderContainer;
-pub use navigator::{ContainerDirection, find_adjacent_container, find_adjacent_folder};
+pub use navigator::{
+    ContainerDirection, find_adjacent_container, find_adjacent_container_with_encoding,
+    find_adjacent_folder,
+};
 pub use supported::{
     SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_TEXT_EXTENSIONS,
     is_archive_image_entry, is_archive_text_entry, is_supported_archive, is_supported_image,

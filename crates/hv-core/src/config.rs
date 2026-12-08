@@ -107,6 +107,36 @@ impl TextEncodingPreference {
     }
 }
 
+/// Filename encoding mode for legacy non-UTF-8 ZIP archive entries (independent of TXT body encoding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArchiveFilenameEncoding {
+    /// Prefer verified 0x7075 Unicode Extra -> valid UTF-8 -> validated CP949 -> CP437 fallback.
+    #[default]
+    Auto,
+    /// Force legacy non-UTF-8 ZIP entry names to decode as CP949 (Korean Windows).
+    Cp949,
+    /// Force legacy non-UTF-8 ZIP entry names to decode as CP437 (DOS / Western European).
+    Cp437,
+}
+
+impl ArchiveFilenameEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cp949 => "CP949",
+            Self::Cp437 => "CP437",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Cp949,
+            Self::Cp949 => Self::Cp437,
+            Self::Cp437 => Self::Auto,
+        }
+    }
+}
+
 /// Persisted typography, layout, theme, and reading preferences for the text viewer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -158,6 +188,7 @@ pub struct AppConfig {
     pub zoom_step_factor: f32,
     pub window_width: u32,
     pub window_height: u32,
+    pub archive_filename_encoding: ArchiveFilenameEncoding,
     pub text_viewer: TextViewerConfig,
 }
 
@@ -179,6 +210,7 @@ impl Default for AppConfig {
             zoom_step_factor: 1.25,
             window_width: 1280,
             window_height: 840,
+            archive_filename_encoding: ArchiveFilenameEncoding::Auto,
             text_viewer: TextViewerConfig::default(),
         }
     }
@@ -244,6 +276,7 @@ mod tests {
         cfg.text_viewer.margin_vertical = 60.0;
         cfg.text_viewer.theme = TextTheme::Sepia;
         cfg.text_viewer.encoding = TextEncodingPreference::Cp949;
+        cfg.archive_filename_encoding = ArchiveFilenameEncoding::Cp437;
 
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&serialized).unwrap();
@@ -255,10 +288,12 @@ mod tests {
         assert!((parsed.text_viewer.margin_horizontal - 120.0).abs() < 0.01);
         assert_eq!(parsed.text_viewer.theme, TextTheme::Sepia);
         assert_eq!(parsed.text_viewer.encoding, TextEncodingPreference::Cp949);
+        assert_eq!(parsed.archive_filename_encoding, ArchiveFilenameEncoding::Cp437);
 
-        // Legacy v0.1.3 config without `[text_viewer]` must deserialize with defaults
+        // Legacy v0.1.3 config without `[text_viewer]` or `archive_filename_encoding` must deserialize with defaults
         let legacy: AppConfig = toml::from_str("window_width = 1440\nwindow_height = 900\n").unwrap();
         assert_eq!(legacy.window_width, 1440);
+        assert_eq!(legacy.archive_filename_encoding, ArchiveFilenameEncoding::Auto);
         assert_eq!(legacy.text_viewer.reading_mode, TextReadingMode::Paged);
         assert_eq!(legacy.text_viewer.encoding, TextEncodingPreference::Auto);
     }

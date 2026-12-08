@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -35,7 +36,7 @@ pub enum TextSource {
     File {
         path: PathBuf,
         file: Mutex<File>,
-        total_bytes: u64,
+        total_bytes: AtomicU64,
     },
     /// In-memory raw bytes (e.g. extracted bounded entry from ZIP/RAR/7Z/TAR), still decoded lazily
     /// in 64 KiB chunks so huge archive TXT files never allocate a giant UTF-8 string + layout all at once.
@@ -50,7 +51,7 @@ impl TextSource {
         Ok(Self::File {
             path,
             file: Mutex::new(file),
-            total_bytes,
+            total_bytes: AtomicU64::new(total_bytes),
         })
     }
 
@@ -60,7 +61,26 @@ impl TextSource {
 
     pub fn total_bytes(&self) -> u64 {
         match self {
-            Self::File { total_bytes, .. } => *total_bytes,
+            Self::File { total_bytes, .. } => total_bytes.load(Ordering::Acquire),
+            Self::Memory(buf) => buf.len() as u64,
+        }
+    }
+
+    /// Queries the backing file's current metadata length so external truncation/growth on disk
+    /// is reflected immediately instead of relying on stale open-time size.
+    pub fn refresh_total_bytes(&self) -> u64 {
+        match self {
+            Self::File {
+                file, total_bytes, ..
+            } => {
+                let guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(meta) = guard.metadata() {
+                    let actual = meta.len();
+                    total_bytes.store(actual, Ordering::Release);
+                    return actual;
+                }
+                total_bytes.load(Ordering::Acquire)
+            }
             Self::Memory(buf) => buf.len() as u64,
         }
     }
@@ -72,11 +92,23 @@ impl TextSource {
         }
         let to_read = ((total - start) as usize).min(max_len);
         match self {
-            Self::File { file, .. } => {
+            Self::File {
+                file, total_bytes, ..
+            } => {
                 let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
                 guard.seek(SeekFrom::Start(start))?;
                 let mut buf = Vec::with_capacity(to_read.min(MAX_CHUNK_BYTES));
                 (&mut *guard).take(to_read as u64).read_to_end(&mut buf)?;
+                if buf.len() < to_read {
+                    // Short or empty read hit actual EOF: immediately update cached total_bytes!
+                    let observed_eof = start.saturating_add(buf.len() as u64);
+                    let actual = guard
+                        .metadata()
+                        .map(|m| m.len())
+                        .unwrap_or(observed_eof)
+                        .min(observed_eof);
+                    total_bytes.store(actual, Ordering::Release);
+                }
                 Ok(buf)
             }
             Self::Memory(data) => {
@@ -140,6 +172,34 @@ impl LazyTextDocument {
         self.source.total_bytes()
     }
 
+    /// Refreshes the backing file's actual byte length and evicts any cached chunks that extend
+    /// past the new EOF when an open local file shrinks on disk.
+    pub fn refresh_total_bytes(&mut self) -> u64 {
+        let prev = self.source.total_bytes();
+        let actual = self.source.refresh_total_bytes();
+        if actual < prev {
+            self.prune_chunks_past_eof(actual);
+        }
+        actual
+    }
+
+    fn prune_chunks_past_eof(&mut self, actual_total: u64) {
+        if actual_total == 0 {
+            self.chunk_cache.clear();
+            return;
+        }
+        let stale_keys: Vec<u64> = self
+            .chunk_cache
+            .iter()
+            .filter_map(|(&k, chunk)| {
+                (chunk.end_byte > actual_total || chunk.start_byte >= actual_total).then_some(k)
+            })
+            .collect();
+        for key in stale_keys {
+            self.chunk_cache.pop(&key);
+        }
+    }
+
     pub fn content_start_byte(&self) -> u64 {
         self.bom_len.min(self.total_bytes())
     }
@@ -181,7 +241,7 @@ impl LazyTextDocument {
     /// Snaps an arbitrary byte offset (e.g. saved reading position or progress scrubber)
     /// backward to the nearest clean line start byte (`>= bom_len`) without reading the whole file.
     pub fn snap_to_line_start(&self, byte_offset: u64) -> Result<u64, TextError> {
-        let total = self.total_bytes();
+        let total = self.source.refresh_total_bytes();
         let start_min = self.content_start_byte();
         let mut target = byte_offset.clamp(start_min, total);
 
@@ -216,7 +276,7 @@ impl LazyTextDocument {
 
     /// Loads (or returns cached) a newline-aligned decoded chunk starting at `start_byte`.
     pub fn load_chunk_starting_at(&mut self, start_byte: u64) -> Result<Arc<TextChunk>, TextError> {
-        let total = self.total_bytes();
+        let total = self.refresh_total_bytes();
         let start = start_byte.max(self.content_start_byte()).min(total);
 
         if let Some(cached) = self.chunk_cache.get(&start) {
@@ -235,14 +295,20 @@ impl LazyTextDocument {
         // Read target + small lookahead to align cleanly to a newline boundary
         let first_read_len = (CHUNK_TARGET_BYTES + 4096).min(MAX_CHUNK_BYTES);
         let mut raw = self.source.read_range(start, first_read_len)?;
+        let observed_total = self.source.total_bytes();
+        if observed_total < total {
+            self.prune_chunks_past_eof(observed_total);
+        }
         if raw.is_empty() {
-            // File may have shrunk/truncated on disk since open: report clean EOF without panicking.
+            // File shrunk/truncated on disk since open: report actual observed EOF without panicking.
+            let eof = self.source.total_bytes().min(start);
             return Ok(Arc::new(TextChunk {
-                start_byte: start,
-                end_byte: start,
+                start_byte: eof,
+                end_byte: eof,
                 lines: Vec::new(),
             }));
         }
+        let total = self.source.total_bytes();
         let at_eof = raw.len() < first_read_len || start.saturating_add(raw.len() as u64) >= total;
 
         let slice_len = if at_eof {
@@ -258,14 +324,20 @@ impl LazyTextDocument {
                 // Pathological line > 68 KiB without newline: extend up to MAX_CHUNK_BYTES
                 if raw.len() < MAX_CHUNK_BYTES {
                     raw = self.source.read_range(start, MAX_CHUNK_BYTES)?;
+                    let ext_total = self.source.total_bytes();
+                    if ext_total < total {
+                        self.prune_chunks_past_eof(ext_total);
+                    }
                     if raw.is_empty() {
+                        let eof = self.source.total_bytes().min(start);
                         return Ok(Arc::new(TextChunk {
-                            start_byte: start,
-                            end_byte: start,
+                            start_byte: eof,
+                            end_byte: eof,
                             lines: Vec::new(),
                         }));
                     }
                 }
+                let total = self.source.total_bytes();
                 let ext_eof =
                     raw.len() < MAX_CHUNK_BYTES || start.saturating_add(raw.len() as u64) >= total;
                 if ext_eof {
@@ -296,8 +368,9 @@ impl LazyTextDocument {
 
     /// Loads a newline-aligned decoded chunk ending at `end_byte` (for scrolling/paging backward).
     pub fn load_chunk_ending_at(&mut self, end_byte: u64) -> Result<Option<Arc<TextChunk>>, TextError> {
+        let total = self.refresh_total_bytes();
         let start_min = self.content_start_byte();
-        let end = end_byte.min(self.total_bytes());
+        let end = end_byte.min(total);
         if end <= start_min {
             return Ok(None);
         }
@@ -768,24 +841,92 @@ mod tests {
         // Shrink the file on disk while the document is open (simulating external truncation)
         std::fs::write(&path, b"shortened content").unwrap();
 
-        // 1. Short read at offset 0 returns actual 17 bytes cleanly without out-of-bounds panic
+        // 1. Short read at offset 0 returns actual 17 bytes cleanly AND updates total_bytes to 17!
         let c0 = doc.load_chunk_starting_at(0).unwrap();
         assert_eq!(c0.end_byte, 17);
+        assert_eq!(doc.total_bytes(), 17);
         assert_eq!(c0.lines.len(), 1);
         assert_eq!(c0.lines[0].text, "shortened content");
 
-        // 2. Empty read past new EOF (offset 100_000 < stale total_bytes 307_200) returns clean EOF
+        // 2. Empty read past new EOF clamps cleanly to actual EOF (17)
         let c_empty = doc.load_chunk_starting_at(100_000).unwrap();
-        assert_eq!(c_empty.start_byte, 100_000);
-        assert_eq!(c_empty.end_byte, 100_000);
+        assert_eq!(c_empty.start_byte, 17);
+        assert_eq!(c_empty.end_byte, 17);
         assert!(c_empty.lines.is_empty());
 
-        // 3. Backward load past new EOF returns Ok(None) cleanly without panicking
+        // 3. Backward load past new EOF clamps to actual 17 bytes cleanly
+        let back = doc.load_chunk_ending_at(200_000).unwrap().unwrap();
+        assert_eq!(back.start_byte, 0);
+        assert_eq!(back.end_byte, 17);
+        assert_eq!(back.lines[0].text, "shortened content");
+
+        // 4. Truncating all the way to 0 bytes evicts stale cache & reports 0 EOF
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(doc.refresh_total_bytes(), 0);
+        assert_eq!(doc.cached_chunk_count(), 0);
+        let c_zero = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(c_zero.start_byte, 0);
+        assert_eq!(c_zero.end_byte, 0);
+        assert!(c_zero.lines.is_empty());
         assert!(doc.load_chunk_ending_at(200_000).unwrap().is_none());
 
-        // 4. `snap_to_line_start` past new EOF does not panic
+        // 5. `snap_to_line_start` past new EOF does not panic
         let snapped = doc.snap_to_line_start(200_000).unwrap();
         assert_eq!(snapped, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shrinking_file_updates_total_bytes_and_evicts_stale_chunks_for_boundary_mid_and_zero() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("kkulpix_shrink_eof_{nanos}.txt"));
+
+        // Build a 3-chunk file (~200 KiB) with newline-delimited lines
+        let mut initial = Vec::new();
+        for i in 0..4000 {
+            writeln!(&mut initial, "line-{i:04}-payload-0123456789abcdef0123456789").unwrap();
+        }
+        std::fs::write(&path, &initial).unwrap();
+
+        let mut doc = LazyTextDocument::open(
+            TextSource::from_file(&path).unwrap(),
+            TextEncodingPreference::Auto,
+        )
+        .unwrap();
+        let c0 = doc.load_chunk_starting_at(0).unwrap();
+        let c1 = doc.load_chunk_starting_at(c0.end_byte).unwrap();
+        let boundary = c0.end_byte;
+        assert!(c1.end_byte > boundary);
+        assert_eq!(doc.cached_chunk_count(), 2);
+
+        // Case 1: Truncate right at chunk boundary (`boundary`)
+        std::fs::write(&path, &initial[..boundary as usize]).unwrap();
+        let after_boundary = doc.load_chunk_starting_at(boundary).unwrap();
+        assert_eq!(doc.total_bytes(), boundary);
+        assert_eq!(after_boundary.start_byte, boundary);
+        assert_eq!(after_boundary.end_byte, boundary);
+        assert!(after_boundary.lines.is_empty());
+        // Chunk 1 past boundary was evicted, chunk 0 remains valid!
+        assert_eq!(doc.cached_chunk_count(), 1);
+
+        // Case 2: Truncate mid-chunk (half of chunk 0)
+        let mid = (boundary / 2) as usize;
+        std::fs::write(&path, &initial[..mid]).unwrap();
+        let reloaded_c0 = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(doc.total_bytes(), mid as u64);
+        assert_eq!(reloaded_c0.end_byte, mid as u64);
+        assert!(reloaded_c0.end_byte < boundary);
+
+        // Case 3: Truncate to 0 bytes
+        std::fs::write(&path, b"").unwrap();
+        let empty = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(doc.total_bytes(), 0);
+        assert_eq!(doc.cached_chunk_count(), 0);
+        assert!(empty.lines.is_empty());
 
         let _ = std::fs::remove_file(&path);
     }

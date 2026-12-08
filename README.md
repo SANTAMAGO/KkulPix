@@ -20,14 +20,14 @@
 - **Direct Archive Viewing (Zero Extraction to Disk)**
   - Open **ZIP / CBZ**, **RAR / CBR**, **7Z / CB7**, and **TAR / CBT** directly in RAM without unpacking temporary files — supporting both comic/image archives and multi-chapter text/web-novel archives.
   - Press **`Enter`** inside an image archive (or **`L`** in Text Viewer) to open the searchable internal list and jump directly to any page or chapter.
-- **Built-In Korean Web-Novel Text Viewer**
-  - **Auto Encoding Detection**: Automatically detects **UTF-8 (with/without BOM)**, **CP949**, **EUC-KR**, and **UTF-16 LE/BE**, with instant live encoding override (`T`) and CP949 filename fallback for Korean Windows ZIP archives.
-  - **Direct Text Reading Inside Archives**: Open `.txt`, `.text`, `.md`, `.log`, `.nfo` files directly from folders or ZIP / RAR / 7Z / TAR archives (even novel archives containing a cover image + chapters).
-  - **Natural Chapter Sorting**: Orders chapter filenames naturally (`1화.txt` → `2화.txt` → `10화.txt`).
+- **Built-In Korean Web-Novel Text Viewer (`v0.2.0`)**
+  - **Auto Encoding Detection & Overrides**: Automatically detects **UTF-8 (with/without BOM)**, **CP949**, **EUC-KR**, and **UTF-16 LE/BE** with live manual override (`T`), plus an independent **ZIP Filename Encoding** selector (`Auto` / `CP949` / `CP437`) for legacy non-UTF-8 ZIP archives.
+  - **Direct Text Reading & Mixed Archive Switching (`V`)**: Open `.txt`, `.text`, `.md`, `.log`, `.nfo` files directly from folders or ZIP / RAR / 7Z / TAR archives, and toggle seamlessly between cover/illustrations and text chapters with **`V`**.
+  - **Natural Chapter Sorting**: Orders chapter filenames naturally (`1화.txt` → `2화.txt` → `10화.txt`) with a searchable chapter picker (`L`).
   - **Two Reading Modes (`M`)**: Switch instantly between clean line-aligned **Paged Mode** and smooth **Continuous Scroll Mode**.
   - **Custom Typography & Themes (`T`)**: Native macOS Korean fonts (**Apple SD Gothic Neo**, **AppleMyungjo Serif**, **SF Mono**), real-time **font size**, **letter spacing (자간)**, **line height (행간)**, **horizontal/vertical margins (여백)**, **max column width**, and **Dark / Sepia / Light / OLED** themes — all saved automatically.
-  - **Lazy Loading for Large TXT Files**: Reads only a 64 KiB sample on open and streams newline-aligned 64 KiB chunks on demand with a bounded LRU cache (~1.5 MiB), so 100 MB+ single-file novels open and seek instantaneously.
-  - **Auto-Save Last Reading Position**: Automatically saves and restores both active chapter and exact byte offset on chapter switch, exit, or archive reopen, alongside manual bookmarks (`B` / `F3`).
+  - **Lazy Loading for Large TXT Files**: Reads only a 64 KiB sample on open and streams newline-aligned 64 KiB chunks on demand with a bounded LRU cache (~1.5 MiB) and dynamic EOF tracking, so 100 MB+ single-file novels open and seek instantaneously.
+  - **Pinpoint Reading Position Auto-Save & Bookmarks**: Automatically saves and restores chapter, byte offset, and mid-paragraph row/character anchor (even for newline-less multi-page paragraphs and across window/font resizes), kept separate from image positions in mixed archives/folders, alongside manual bookmarks (`B` / `F3`).
 - **Smart Two-Page View & Continuous Webtoon Scroll**
   - **Two-Page Spread**: Left-to-Right (`7`) and Right-to-Left / Manga (`6`), with smart wide-spread detection, cover-page single option, `±1` pairing shift (`Shift + ← / →`), and persistent layout preferences.
   - **Webtoon Mode (`3`)**: Smooth virtualized vertical strip scrolling across consecutive pages.
@@ -43,6 +43,27 @@
 - **Built-In File Manager (`F`), Bookmarks & Persistence**
   - Fast thumbnail browser with natural sorting, Rename (`F2`), Move to macOS Trash (`Delete` / `Cmd+Backspace`), and Reveal in Finder (`Shift+Cmd+R`).
   - Automatic last-read bookmarking on exit/switch, manual pinned bookmarks (`B` / `F3`), and persistent window dimensions & view modes.
+
+---
+
+## Text Viewer Guide (Korean Web-Novel Reader)
+
+KkulPix includes a native, distraction-free reader tailored for long-form Korean web novels and multi-chapter text archives:
+
+1. **Opening Text & Mixed Archives**
+   - Open any `.txt`, `.text`, `.md`, `.log`, or `.nfo` file from the File Manager (`F`), `Cmd + O`, or drag-and-drop. Sibling chapters in the same folder are indexed automatically in natural order (`1화.txt` → `2화.txt` → `10화.txt`).
+   - Open `.zip` / `.cbz`, `.rar` / `.cbr`, `.7z` / `.cb7`, or `.tar` / `.cbt` archives directly without extracting to disk.
+   - For mixed archives containing both cover art/illustrations and text chapters (e.g., `표지.png` + `소설.txt`), press **`V`** or click the top-bar switcher button to jump freely between the Text Viewer and Image Viewer; each viewer remembers its own reading position independently.
+2. **Body Encoding vs. Legacy ZIP Filename Encoding**
+   - **TXT Body Encoding (`T`)**: Auto-detects UTF-8 (BOM / no BOM), CP949, EUC-KR, UTF-16 LE, and UTF-16 BE on a 64 KiB head sample, with one-click manual override when needed.
+   - **ZIP Filename Encoding (`Auto` / `CP949` / `CP437`)**: Always prioritizes Info-ZIP Unicode Extra (`0x7075`) and valid UTF-8 names first, then resolves legacy non-UTF-8 ZIP entry bytes according to the selected mode. Change it independently of TXT body encoding from Text Viewer settings (`T`) or the Image Viewer top bar (`ZIP: Auto`) whenever an ambiguous short legacy filename (such as CP949 `똠.txt` or CP437 `créé.txt`) needs an explicit codepage.
+3. **Typography, Reading Modes & Large Files**
+   - Press **`M`** to toggle **Paged Mode** (clean line-aligned pages with left/right click zones and auto-advance to the next chapter at EOF) and **Continuous Scroll Mode**.
+   - Press **`T`** to customize font family (**Apple SD Gothic Neo**, **AppleMyungjo Serif**, **SF Mono**), font size (`Cmd + =` / `Cmd + -` / `Cmd + Wheel`), letter spacing, line height, margins, column width, and **Dark / Sepia / Light / OLED** themes.
+   - Local `.txt` files stream lazily in 64 KiB chunks with a bounded LRU cache (~1.5 MiB) and dynamic EOF tracking, keeping memory flat even on 100 MB+ omnibus files and handling external edits cleanly.
+4. **Exact Position Persistence & Bookmarks**
+   - Reading progress saves the chapter index, line byte offset, and mid-paragraph row/character anchor automatically on page turn, chapter change, mode switch (`V`), or app exit—resuming accurately even inside long single-paragraph chapters or after resizing the window/font.
+   - Press **`B`** to pin a manual bookmark and **`F3`** to open the Bookmarks & Last Read panel.
 
 ---
 

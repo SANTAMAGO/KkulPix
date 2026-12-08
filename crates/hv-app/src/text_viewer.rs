@@ -14,8 +14,8 @@ use egui::{
     Stroke, TextFormat, Vec2,
 };
 use hv_core::{
-    ContainerKind, TextEncodingPreference, TextFontFamily, TextReadingMode, TextTheme,
-    TextViewerConfig,
+    ArchiveFilenameEncoding, ContainerKind, TextEncodingPreference, TextFontFamily,
+    TextReadingMode, TextTheme, TextViewerConfig,
 };
 use hv_text::{DetectedEncoding, LazyTextDocument, TextChunk, TextLine, TextSource};
 use hv_vfs::ImageContainer;
@@ -24,10 +24,26 @@ use std::sync::Arc;
 /// Maximum consecutive lazy chunks retained in the active continuous-scroll sliding window (~192 KiB).
 const MAX_WINDOW_CHUNKS: usize = 3;
 
+/// Pinpoint reading cursor inside a chapter, preserving mid-paragraph position even for
+/// single-paragraph newline-less chapters spanning multiple viewport pages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextPosition {
+    pub byte_offset: u64,
+    pub row_offset: usize,
+    pub char_offset: usize,
+}
+
+impl TextPosition {
+    pub fn is_nonzero(self) -> bool {
+        self.byte_offset > 0 || self.row_offset > 0 || self.char_offset > 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PageCursor {
     byte_offset: u64,
     row_offset: usize,
+    char_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +53,7 @@ pub enum TextViewerAction {
     OpenChapterList,
     AddBookmark,
     ConfigChanged,
+    ArchiveFilenameEncodingChanged(ArchiveFilenameEncoding),
     PositionChanged,
     Toast(String),
 }
@@ -103,8 +120,18 @@ pub struct TextViewerState {
 
     /// Exact byte offset of the top visible line in the active chapter (for progress & auto-save).
     pub current_byte_offset: u64,
-    /// Current line wrap-row offset inside `current_byte_offset` (Paged mode).
-    current_row_offset: usize,
+    /// Current line wrap-row offset inside `current_byte_offset` (mid-paragraph Paged/Scroll restore).
+    pub current_row_offset: usize,
+    /// Character offset of the top visible row within the line at `current_byte_offset`.
+    pub current_char_offset: usize,
+    /// Deferred character anchor resolved into the exact wrapped row on the next layout pass
+    /// (makes restored mid-paragraph positions resilient even if window width or font size changed).
+    pending_restore_char_offset: Option<usize>,
+    /// Deferred Continuous Scroll offset alignment when restoring a mid-paragraph position.
+    pending_scroll_restore: bool,
+    /// Number of wrapped rows rendered on the most recent Paged frame (used for backward stepping
+    /// after restoring a mid-paragraph position with empty `page_history`).
+    last_paged_rows: usize,
     /// Cursor immediately following the last rendered line/row of the current page (Paged mode).
     next_page_cursor: Option<PageCursor>,
     /// History stack of previous page cursors for exact backward page turns.
@@ -134,6 +161,10 @@ impl Default for TextViewerState {
             load_error: None,
             current_byte_offset: 0,
             current_row_offset: 0,
+            current_char_offset: 0,
+            pending_restore_char_offset: None,
+            pending_scroll_restore: false,
+            last_paged_rows: 1,
             next_page_cursor: None,
             page_history: Vec::new(),
             window_chunks: Vec::new(),
@@ -164,6 +195,14 @@ impl TextViewerState {
         self.doc.as_ref().map(|d| d.active_encoding())
     }
 
+    pub fn current_position(&self) -> TextPosition {
+        TextPosition {
+            byte_offset: self.current_byte_offset,
+            row_offset: self.current_row_offset,
+            char_offset: self.current_char_offset,
+        }
+    }
+
     pub fn progress_percent(&self) -> f32 {
         self.doc
             .as_ref()
@@ -172,25 +211,25 @@ impl TextViewerState {
     }
 
     /// Loads a container (local text folder or text archive) at `start_index` and seeks lazily
-    /// to `restore_byte_offset` without loading the entire file into memory.
+    /// to `restore_pos` without loading the entire file into memory.
     pub fn set_container(
         &mut self,
         container: Arc<dyn ImageContainer>,
         start_index: usize,
-        restore_byte_offset: u64,
+        restore_pos: TextPosition,
         encoding_pref: TextEncodingPreference,
     ) {
         let clamped = start_index.min(container.len().saturating_sub(1));
         self.container = Some(container);
         self.current_index = clamped;
-        self.open_current_chapter(restore_byte_offset, encoding_pref);
+        self.open_current_chapter(restore_pos, encoding_pref);
     }
 
-    /// Opens chapter `index` lazily at `byte_offset`.
+    /// Opens chapter `index` lazily at `pos`.
     pub fn go_to_chapter(
         &mut self,
         index: usize,
-        byte_offset: u64,
+        pos: TextPosition,
         encoding_pref: TextEncodingPreference,
     ) -> bool {
         let Some(ref container) = self.container else {
@@ -200,7 +239,7 @@ impl TextViewerState {
             return false;
         }
         self.current_index = index;
-        self.open_current_chapter(byte_offset, encoding_pref);
+        self.open_current_chapter(pos, encoding_pref);
         true
     }
 
@@ -210,7 +249,7 @@ impl TextViewerState {
         };
         if self.current_index + 1 < container.len() {
             self.current_index += 1;
-            self.open_current_chapter(0, encoding_pref);
+            self.open_current_chapter(TextPosition::default(), encoding_pref);
             true
         } else {
             false
@@ -220,20 +259,28 @@ impl TextViewerState {
     pub fn prev_chapter(&mut self, encoding_pref: TextEncodingPreference) -> bool {
         if self.current_index > 0 {
             self.current_index -= 1;
-            self.open_current_chapter(0, encoding_pref);
+            self.open_current_chapter(TextPosition::default(), encoding_pref);
             true
         } else {
             false
         }
     }
 
-    fn open_current_chapter(&mut self, byte_offset: u64, encoding_pref: TextEncodingPreference) {
+    fn open_current_chapter(
+        &mut self,
+        restore_pos: TextPosition,
+        encoding_pref: TextEncodingPreference,
+    ) {
         self.doc = None;
         self.load_error = None;
         self.window_chunks.clear();
         self.page_history.clear();
         self.next_page_cursor = None;
+        self.current_byte_offset = 0;
         self.current_row_offset = 0;
+        self.current_char_offset = 0;
+        self.pending_restore_char_offset = None;
+        self.pending_scroll_restore = false;
         self.scroll_px = 0.0;
         self.pending_scroll_delta = 0.0;
 
@@ -266,7 +313,7 @@ impl TextViewerState {
         match LazyTextDocument::open(source, encoding_pref) {
             Ok(doc) => {
                 self.doc = Some(doc);
-                self.seek_to_byte(byte_offset);
+                self.seek_to_position(restore_pos);
             }
             Err(err) => {
                 self.load_error = Some(err.to_string());
@@ -274,17 +321,41 @@ impl TextViewerState {
         }
     }
 
-    /// Lazily seeks to `target_byte`, snapping cleanly to the nearest line start and loading ONLY
-    /// the surrounding chunk window.
+    /// Lazily seeks to `target_byte` at row 0, snapping cleanly to the nearest line start and
+    /// loading ONLY the surrounding chunk window.
     pub fn seek_to_byte(&mut self, target_byte: u64) {
+        self.seek_to_position(TextPosition {
+            byte_offset: target_byte,
+            row_offset: 0,
+            char_offset: 0,
+        });
+    }
+
+    /// Lazily seeks to `target` (preserving mid-paragraph `row_offset` / `char_offset` when
+    /// `target.byte_offset` lands on the same line start).
+    pub fn seek_to_position(&mut self, target: TextPosition) {
         let Some(ref mut doc) = self.doc else {
             return;
         };
+        let total = doc.refresh_total_bytes();
         let snapped = doc
-            .snap_to_line_start(target_byte)
+            .snap_to_line_start(target.byte_offset)
             .unwrap_or_else(|_| doc.content_start_byte());
         self.current_byte_offset = snapped;
-        self.current_row_offset = 0;
+
+        let same_line_anchor = snapped == target.byte_offset && snapped < total;
+        if same_line_anchor {
+            self.current_row_offset = target.row_offset;
+            self.current_char_offset = target.char_offset;
+            self.pending_restore_char_offset = (target.char_offset > 0).then_some(target.char_offset);
+            self.pending_scroll_restore = target.row_offset > 0 || target.char_offset > 0;
+        } else {
+            self.current_row_offset = 0;
+            self.current_char_offset = 0;
+            self.pending_restore_char_offset = None;
+            self.pending_scroll_restore = false;
+        }
+
         self.next_page_cursor = None;
         self.page_history.clear();
         self.scroll_px = 0.0;
@@ -293,7 +364,9 @@ impl TextViewerState {
 
         if let Ok(first) = doc.load_chunk_starting_at(snapped) {
             let next_start = first.end_byte;
-            self.window_chunks.push(first);
+            if !first.lines.is_empty() || first.end_byte > first.start_byte {
+                self.window_chunks.push(first);
+            }
             if next_start < doc.total_bytes()
                 && let Ok(second) = doc.load_chunk_starting_at(next_start)
                 && !second.lines.is_empty()
@@ -312,29 +385,108 @@ impl TextViewerState {
         self.seek_to_byte(cur);
     }
 
+    /// Synchronizes active window chunks and cursors when a backing local TXT file shrinks on disk.
+    fn sync_doc_truncation(&mut self) {
+        let Some(ref mut doc) = self.doc else {
+            return;
+        };
+        let total = doc.refresh_total_bytes();
+        let start_min = doc.content_start_byte();
+
+        let window_has_stale = self.window_chunks.iter().any(|c| {
+            c.end_byte > total
+                || c.start_byte > total
+                || (total == 0 && !c.lines.is_empty())
+        });
+        let cursor_past_eof = self.current_byte_offset > total
+            || (self.current_byte_offset == total
+                && (self.current_row_offset > 0 || self.current_char_offset > 0));
+
+        if !window_has_stale && !cursor_past_eof {
+            if let Some(next) = self.next_page_cursor
+                && next.byte_offset > total
+            {
+                self.next_page_cursor = Some(PageCursor {
+                    byte_offset: total,
+                    row_offset: 0,
+                    char_offset: 0,
+                });
+            }
+            return;
+        }
+
+        // Prune stale chunks past the new real EOF and clamp cursor cleanly.
+        self.window_chunks.clear();
+        if self.current_byte_offset >= total {
+            self.current_byte_offset = total.max(start_min).min(total);
+            self.current_row_offset = 0;
+            self.current_char_offset = 0;
+            self.pending_restore_char_offset = None;
+            self.pending_scroll_restore = false;
+            self.scroll_px = 0.0;
+            self.next_page_cursor = Some(PageCursor {
+                byte_offset: total,
+                row_offset: 0,
+                char_offset: 0,
+            });
+            return;
+        }
+
+        // File shrank while current_byte_offset is still < total: invalidate stale next_page_cursor
+        // if it pointed past EOF or into rows of the truncated current line, then reload window.
+        if let Some(next) = self.next_page_cursor
+            && (next.byte_offset >= total || next.byte_offset == self.current_byte_offset)
+        {
+            self.next_page_cursor = None;
+        }
+        self.scroll_px = 0.0;
+
+        if let Ok(first) = doc.load_chunk_starting_at(self.current_byte_offset) {
+            let next_start = first.end_byte;
+            if !first.lines.is_empty() || first.end_byte > first.start_byte {
+                self.window_chunks.push(first);
+            }
+            if next_start < doc.total_bytes()
+                && let Ok(second) = doc.load_chunk_starting_at(next_start)
+                && !second.lines.is_empty()
+            {
+                self.window_chunks.push(second);
+            }
+        }
+    }
+
     /// Advances forward by one page (Paged mode) or ~85% viewport height (Continuous Scroll).
     /// Returns `true` if chapter or reading position changed.
     pub fn page_forward(&mut self, cfg: &TextViewerConfig) -> bool {
+        self.sync_doc_truncation();
         match cfg.reading_mode {
             TextReadingMode::Paged => {
                 let total = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
-                if let Some(next) = self.next_page_cursor
-                    && (next.byte_offset < total
-                        || (next.byte_offset == total && next.row_offset > 0))
-                {
-                    self.page_history.push(PageCursor {
-                        byte_offset: self.current_byte_offset,
-                        row_offset: self.current_row_offset,
-                    });
-                    if self.page_history.len() > 256 {
-                        self.page_history.remove(0);
+                let current = PageCursor {
+                    byte_offset: self.current_byte_offset,
+                    row_offset: self.current_row_offset,
+                    char_offset: self.current_char_offset,
+                };
+                if let Some(next) = self.next_page_cursor {
+                    let makes_forward_progress = next.byte_offset > current.byte_offset
+                        || (next.byte_offset == current.byte_offset
+                            && next.row_offset > current.row_offset);
+                    let before_eof = next.byte_offset < total
+                        || (next.byte_offset == total && next.row_offset > 0);
+                    if makes_forward_progress && before_eof {
+                        self.page_history.push(current);
+                        if self.page_history.len() > 256 {
+                            self.page_history.remove(0);
+                        }
+                        self.current_byte_offset = next.byte_offset;
+                        self.current_row_offset = next.row_offset;
+                        self.current_char_offset = next.char_offset;
+                        self.pending_restore_char_offset = None;
+                        self.ensure_window_covers(self.current_byte_offset);
+                        return true;
                     }
-                    self.current_byte_offset = next.byte_offset;
-                    self.current_row_offset = next.row_offset;
-                    self.ensure_window_covers(self.current_byte_offset);
-                    return true;
                 }
-                // Reached end of chapter -> auto-advance to next chapter!
+                // Reached actual EOF of chapter -> auto-advance to next chapter!
                 self.next_chapter(cfg.encoding)
             }
             TextReadingMode::ContinuousScroll => {
@@ -346,11 +498,25 @@ impl TextViewerState {
 
     /// Steps backward by one page (Paged mode) or ~85% viewport height (Continuous Scroll).
     pub fn page_backward(&mut self, cfg: &TextViewerConfig) -> bool {
+        self.sync_doc_truncation();
         match cfg.reading_mode {
             TextReadingMode::Paged => {
                 if let Some(prev) = self.page_history.pop() {
                     self.current_byte_offset = prev.byte_offset;
                     self.current_row_offset = prev.row_offset;
+                    self.current_char_offset = prev.char_offset;
+                    self.pending_restore_char_offset = None;
+                    self.ensure_window_covers(self.current_byte_offset);
+                    return true;
+                }
+                if self.current_row_offset > 0 {
+                    // Mid-paragraph restore without page_history: step back within the same paragraph
+                    let step = self.last_paged_rows.max(1);
+                    self.current_row_offset = self.current_row_offset.saturating_sub(step);
+                    self.pending_restore_char_offset = None;
+                    if self.current_row_offset == 0 {
+                        self.current_char_offset = 0;
+                    }
                     self.ensure_window_covers(self.current_byte_offset);
                     return true;
                 }
@@ -370,6 +536,8 @@ impl TextViewerState {
                             snapped
                         };
                         self.current_row_offset = 0;
+                        self.current_char_offset = 0;
+                        self.pending_restore_char_offset = None;
                         self.ensure_window_covers(self.current_byte_offset);
                         return true;
                     }
@@ -449,6 +617,7 @@ impl TextViewerState {
         &mut self,
         root_ui: &mut egui::Ui,
         cfg: &mut TextViewerConfig,
+        archive_filename_encoding: ArchiveFilenameEncoding,
     ) -> Vec<TextViewerAction> {
         let mut actions = Vec::new();
         let pal = palette_for(cfg.theme);
@@ -507,7 +676,13 @@ impl TextViewerState {
 
         // Floating Typography & Reading Settings Popover (`T`)
         if self.show_settings {
-            self.show_settings_popover(root_ui.ctx(), cfg, &pal, &mut actions);
+            self.show_settings_popover(
+                root_ui.ctx(),
+                cfg,
+                archive_filename_encoding,
+                &pal,
+                &mut actions,
+            );
         }
 
         actions
@@ -652,7 +827,8 @@ impl TextViewerState {
                                 TextReadingMode::Paged => TextReadingMode::ContinuousScroll,
                                 TextReadingMode::ContinuousScroll => TextReadingMode::Paged,
                             };
-                            self.seek_to_byte(self.current_byte_offset);
+                            let cur_pos = self.current_position();
+                            self.seek_to_position(cur_pos);
                             actions.push(TextViewerAction::ConfigChanged);
                             actions.push(TextViewerAction::Toast(format!(
                                 "읽기 방식: {}",
@@ -782,6 +958,7 @@ impl TextViewerState {
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
+        self.sync_doc_truncation();
         self.ensure_window_covers(self.current_byte_offset);
 
         let line_px = (cfg.font_size * cfg.line_height_multiplier).max(cfg.font_size + 2.0);
@@ -818,8 +995,11 @@ impl TextViewerState {
         let mut next_cursor: Option<PageCursor> = None;
         let mut rendered_any = false;
         let mut reached_doc_end = true;
+        let mut resolved_top_row_and_char: Option<(usize, usize)> = None;
+        let mut total_rows_rendered = 0usize;
 
         let total_bytes = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
+        let pending_char_anchor = self.pending_restore_char_offset;
 
         'chunks: for chunk in &self.window_chunks {
             if chunk.end_byte <= self.current_byte_offset {
@@ -829,11 +1009,7 @@ impl TextViewerState {
                 if line.end_byte <= self.current_byte_offset {
                     continue;
                 }
-                let start_row = if line.start_byte == self.current_byte_offset {
-                    self.current_row_offset
-                } else {
-                    0
-                };
+                let is_anchor_line = line.start_byte == self.current_byte_offset;
 
                 if line.text.trim().is_empty() {
                     if rendered_any {
@@ -841,6 +1017,7 @@ impl TextViewerState {
                             next_cursor = Some(PageCursor {
                                 byte_offset: line.end_byte,
                                 row_offset: 0,
+                                char_offset: 0,
                             });
                             reached_doc_end = false;
                             break 'chunks;
@@ -861,9 +1038,26 @@ impl TextViewerState {
                 );
 
                 let total_rows = galley.rows.len();
-                if start_row >= total_rows {
+                if total_rows == 0 {
                     continue;
                 }
+
+                let start_row = if is_anchor_line {
+                    let row = if let Some(target_char) = pending_char_anchor {
+                        row_for_char_offset(&galley, target_char)
+                    } else if self.current_row_offset < total_rows {
+                        self.current_row_offset
+                    } else if self.current_char_offset > 0 {
+                        row_for_char_offset(&galley, self.current_char_offset)
+                    } else {
+                        total_rows.saturating_sub(1)
+                    };
+                    let char_off = char_offset_for_row(&galley, row);
+                    resolved_top_row_and_char = Some((row, char_off));
+                    row
+                } else {
+                    0
+                };
 
                 // Check how many visual wrapped rows of this paragraph fit on the current page
                 let mut rows_that_fit = 0usize;
@@ -882,6 +1076,7 @@ impl TextViewerState {
                     next_cursor = Some(PageCursor {
                         byte_offset: line.start_byte,
                         row_offset: start_row,
+                        char_offset: char_offset_for_row(&galley, start_row),
                     });
                     reached_doc_end = false;
                     break 'chunks;
@@ -897,6 +1092,12 @@ impl TextViewerState {
                 )
                 .intersect(content_rect);
                 let row_painter = painter.with_clip_rect(row_clip);
+                let next_row = start_row + rows_that_fit;
+                let next_row_char_offset = if next_row < total_rows {
+                    Some(char_offset_for_row(&galley, next_row))
+                } else {
+                    None
+                };
                 row_painter.galley(
                     Pos2::new(content_rect.min.x, cursor_y - first_row_top),
                     galley,
@@ -905,12 +1106,14 @@ impl TextViewerState {
 
                 cursor_y += clip_h;
                 rendered_any = true;
+                total_rows_rendered += rows_that_fit;
 
-                if start_row + rows_that_fit < total_rows {
+                if let Some(next_char) = next_row_char_offset {
                     // Mid-paragraph clean break right between wrapped lines!
                     next_cursor = Some(PageCursor {
                         byte_offset: line.start_byte,
-                        row_offset: start_row + rows_that_fit,
+                        row_offset: next_row,
+                        char_offset: next_char,
                     });
                     reached_doc_end = false;
                     break 'chunks;
@@ -918,17 +1121,32 @@ impl TextViewerState {
             }
         }
 
+        if let Some((row, char_off)) = resolved_top_row_and_char {
+            self.current_row_offset = row;
+            self.current_char_offset = char_off;
+            self.pending_restore_char_offset = None;
+        }
+        if total_rows_rendered > 0 {
+            self.last_paged_rows = total_rows_rendered;
+        }
+
         if reached_doc_end {
-            let last_window_end = self.window_chunks.last().map(|c| c.end_byte).unwrap_or(total_bytes);
-            if last_window_end < total_bytes {
+            let last_window_end = self
+                .window_chunks
+                .last()
+                .map(|c| c.end_byte.min(total_bytes))
+                .unwrap_or(total_bytes);
+            if last_window_end < total_bytes && last_window_end > self.current_byte_offset {
                 next_cursor = Some(PageCursor {
                     byte_offset: last_window_end,
                     row_offset: 0,
+                    char_offset: 0,
                 });
             } else {
                 next_cursor = Some(PageCursor {
                     byte_offset: total_bytes,
                     row_offset: 0,
+                    char_offset: 0,
                 });
             }
         }
@@ -963,6 +1181,7 @@ impl TextViewerState {
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
+        self.sync_doc_truncation();
         if self.window_chunks.is_empty() {
             self.ensure_window_covers(self.current_byte_offset);
         }
@@ -1025,9 +1244,8 @@ impl TextViewerState {
         let view_h = content_rect.height();
 
         let mut first_chunk_h = 0.0f32;
-        let mut top_visible_byte: Option<u64> = None;
+        let mut top_visible_pos: Option<TextPosition> = None;
 
-        // First pass: measure per-chunk heights and render lines that intersect `[scroll_px, scroll_px + view_h]`
         let scroll_clamped_min = 0.0f32;
         if self.scroll_px < scroll_clamped_min {
             self.scroll_px = scroll_clamped_min;
@@ -1055,8 +1273,45 @@ impl TextViewerState {
 
                 let line_top = y_in_window;
                 let line_bot = y_in_window + item_h;
-                if top_visible_byte.is_none() && line_bot > self.scroll_px {
-                    top_visible_byte = Some(line.start_byte);
+
+                // Resolve deferred mid-paragraph scroll restoration on the first layout pass
+                if self.pending_scroll_restore && line.start_byte == self.current_byte_offset {
+                    if let Some(ref galley) = galley_opt
+                        && !galley.rows.is_empty()
+                    {
+                        let target_row = if let Some(target_char) =
+                            self.pending_restore_char_offset.take()
+                        {
+                            row_for_char_offset(galley, target_char)
+                        } else {
+                            self.current_row_offset.min(galley.rows.len().saturating_sub(1))
+                        };
+                        self.scroll_px = (line_top + galley.rows[target_row].rect().min.y).max(0.0);
+                        self.current_row_offset = target_row;
+                        self.current_char_offset = char_offset_for_row(galley, target_row);
+                    }
+                    self.pending_scroll_restore = false;
+                }
+
+                if top_visible_pos.is_none() && line_bot > self.scroll_px {
+                    let (row_off, char_off) = if let Some(ref galley) = galley_opt
+                        && !galley.rows.is_empty()
+                    {
+                        let rel_y = (self.scroll_px - line_top).max(0.0);
+                        let r = galley
+                            .rows
+                            .iter()
+                            .position(|row| row.rect().max.y > rel_y)
+                            .unwrap_or_else(|| galley.rows.len().saturating_sub(1));
+                        (r, char_offset_for_row(galley, r))
+                    } else {
+                        (0, 0)
+                    };
+                    top_visible_pos = Some(TextPosition {
+                        byte_offset: line.start_byte,
+                        row_offset: row_off,
+                        char_offset: char_off,
+                    });
                 }
 
                 if line_bot >= self.scroll_px && line_top <= self.scroll_px + view_h
@@ -1074,11 +1329,11 @@ impl TextViewerState {
         }
         let total_window_h = y_in_window;
 
-        // Clamp scroll_px when at the actual end of the document
+        // Clamp scroll_px when at the actual end of the document (including 0-byte truncated files!)
         let at_eof = self
             .window_chunks
             .last()
-            .is_some_and(|c| c.end_byte >= total_bytes);
+            .is_none_or(|c| c.end_byte >= total_bytes);
         let max_scroll = (total_window_h - view_h + 64.0).max(0.0);
         if at_eof && self.scroll_px > max_scroll {
             self.scroll_px = max_scroll;
@@ -1101,11 +1356,15 @@ impl TextViewerState {
             ui.ctx().request_repaint();
         }
 
-        // Update pinpoint byte offset for progress bar & automatic last-position saving
-        if let Some(byte) = top_visible_byte
-            && byte != self.current_byte_offset
+        // Update pinpoint byte + mid-paragraph row/char offset for progress bar & auto-save
+        if let Some(pos) = top_visible_pos
+            && (pos.byte_offset != self.current_byte_offset
+                || pos.row_offset != self.current_row_offset
+                || pos.char_offset != self.current_char_offset)
         {
-            self.current_byte_offset = byte;
+            self.current_byte_offset = pos.byte_offset;
+            self.current_row_offset = pos.row_offset;
+            self.current_char_offset = pos.char_offset;
             actions.push(TextViewerAction::PositionChanged);
         }
 
@@ -1144,11 +1403,17 @@ impl TextViewerState {
         &mut self,
         ctx: &egui::Context,
         cfg: &mut TextViewerConfig,
+        archive_filename_encoding: ArchiveFilenameEncoding,
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
         let mut changed = false;
         let mut encoding_changed = false;
+        let mut next_archive_filename_encoding: Option<ArchiveFilenameEncoding> = None;
+        let is_archive = self
+            .container
+            .as_ref()
+            .is_some_and(|c| c.kind() == ContainerKind::Archive);
 
         egui::Area::new(egui::Id::unique("hv_text_settings_popover"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 48.0))
@@ -1190,7 +1455,8 @@ impl TextViewerState {
                                     && cfg.reading_mode != mode
                                 {
                                     cfg.reading_mode = mode;
-                                    self.seek_to_byte(self.current_byte_offset);
+                                    let cur_pos = self.current_position();
+                                    self.seek_to_position(cur_pos);
                                     changed = true;
                                 }
                             }
@@ -1331,9 +1597,9 @@ impl TextViewerState {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // 5. Encoding Override
+                        // 5. TXT Body Encoding Override
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("인코딩").size(12.0).strong());
+                            ui.label(RichText::new("본문 인코딩 (TXT)").size(12.0).strong());
                             if let Some(det) = self.doc.as_ref().map(|d| d.detected_encoding()) {
                                 ui.label(
                                     RichText::new(format!("(자동 감지: {})", det.label()))
@@ -1363,6 +1629,35 @@ impl TextViewerState {
                             }
                         });
 
+                        // 6. Legacy ZIP Archive Filename Encoding Override (independent of TXT body encoding)
+                        if is_archive {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("ZIP 파일명 인코딩").size(12.0).strong());
+                            ui.horizontal(|ui| {
+                                for enc in [
+                                    ArchiveFilenameEncoding::Auto,
+                                    ArchiveFilenameEncoding::Cp949,
+                                    ArchiveFilenameEncoding::Cp437,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            archive_filename_encoding == enc,
+                                            enc.label(),
+                                        )
+                                        .on_hover_text(
+                                            "비-UTF-8 레거시 ZIP 내부 파일명 디코딩 (본문 인코딩과 별개)",
+                                        )
+                                        .clicked()
+                                        && archive_filename_encoding != enc
+                                    {
+                                        next_archive_filename_encoding = Some(enc);
+                                    }
+                                }
+                            });
+                        }
+
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui.button("기본값 복원").clicked() {
@@ -1377,10 +1672,41 @@ impl TextViewerState {
         if encoding_changed {
             self.apply_encoding_preference(cfg.encoding);
         }
+        if let Some(next_arc_enc) = next_archive_filename_encoding {
+            actions.push(TextViewerAction::ArchiveFilenameEncodingChanged(
+                next_arc_enc,
+            ));
+        }
         if changed {
             actions.push(TextViewerAction::ConfigChanged);
         }
     }
+}
+
+/// Returns the character index of the first glyph in `galley.rows[row_idx]`.
+fn char_offset_for_row(galley: &egui::Galley, row_idx: usize) -> usize {
+    galley
+        .rows
+        .iter()
+        .take(row_idx)
+        .map(|row| row.glyphs.len())
+        .sum()
+}
+
+/// Finds the wrapped row index containing `target_char` inside `galley`.
+fn row_for_char_offset(galley: &egui::Galley, target_char: usize) -> usize {
+    if galley.rows.is_empty() {
+        return 0;
+    }
+    let mut acc = 0usize;
+    for (idx, row) in galley.rows.iter().enumerate() {
+        let next_acc = acc + row.glyphs.len();
+        if target_char < next_acc || idx + 1 == galley.rows.len() {
+            return idx;
+        }
+        acc = next_acc;
+    }
+    galley.rows.len().saturating_sub(1)
 }
 
 fn layout_line(
@@ -1443,5 +1769,298 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hv_core::{BookmarkEntry, BookmarkStore, PageLayoutMode};
+    use hv_vfs::FolderContainer;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_headless_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("text_sans".into()), prop.clone());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("text_serif".into()), prop.clone());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("text_mono".into()), prop);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        state: &mut TextViewerState,
+        cfg: &mut TextViewerConfig,
+        width: f32,
+        height: f32,
+    ) -> Vec<TextViewerAction> {
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            actions = state.show(ui, cfg, ArchiveFilenameEncoding::Auto);
+        });
+        out.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn paged_mode_mid_paragraph_position_saves_and_restores_across_reopen_and_resize() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_mid_para_test_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("1화.txt");
+        let bm_path = dir.join("bookmarks.toml");
+
+        // Single long paragraph WITHOUT any newlines spanning 4+ pages in a 720x380 viewport!
+        let mut long_para = String::new();
+        for i in 0..220 {
+            long_para.push_str(&format!(
+                "Paragraph sentence #{i:03} testing exact mid-paragraph pagination and restore. "
+            ));
+        }
+        std::fs::write(&txt_path, &long_para).unwrap();
+
+        let (folder, idx) = FolderContainer::open_texts_from_path(&txt_path).unwrap();
+        let container: Arc<dyn ImageContainer> = Arc::new(folder);
+
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::Paged,
+            font_size: 18.0,
+            margin_horizontal: 40.0,
+            margin_vertical: 20.0,
+            max_column_width: 520.0,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(
+            Arc::clone(&container),
+            idx,
+            TextPosition::default(),
+            cfg.encoding,
+        );
+
+        // Render Page 1 -> advance to Page 2 (still inside byte_offset 0!)
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 380.0);
+        assert_eq!(viewer.current_byte_offset, 0);
+        assert_eq!(viewer.current_row_offset, 0);
+        assert!(viewer.page_forward(&cfg), "must advance to page 2 within same paragraph");
+
+        let saved_pos = viewer.current_position();
+        assert_eq!(saved_pos.byte_offset, 0, "single newline-less paragraph keeps byte_offset=0");
+        assert!(saved_pos.row_offset > 0, "page 2 must have row_offset > 0");
+        assert!(saved_pos.char_offset > 0, "page 2 must record exact char_offset > 0");
+
+        // Render Page 2 and confirm position stays stable
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 380.0);
+        assert_eq!(viewer.current_row_offset, saved_pos.row_offset);
+        assert_eq!(viewer.current_char_offset, saved_pos.char_offset);
+
+        // Persist through BookmarkStore TOML round-trip (simulating app restart / manual bookmark / V switch)
+        let mut store = BookmarkStore::default();
+        store.record_last_position(BookmarkEntry {
+            container_path: container.root_path().to_path_buf(),
+            container_kind: container.kind(),
+            display_name: container.display_name(),
+            entry_name: "1화.txt".to_string(),
+            page_index: 0,
+            total_pages: 1,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 1000,
+            is_text: true,
+            text_byte_offset: saved_pos.byte_offset,
+            text_row_offset: saved_pos.row_offset,
+            text_char_offset: saved_pos.char_offset,
+        });
+        store.save_to(&bm_path).unwrap();
+        let reloaded_store = BookmarkStore::load_from(&bm_path);
+        let bm = reloaded_store
+            .find_last_position_for(container.root_path(), true)
+            .unwrap();
+
+        // 1. Restore into a fresh viewer with IDENTICAL viewport -> exact same row & char offset!
+        let mut restored = TextViewerState::default();
+        restored.set_container(
+            Arc::clone(&container),
+            0,
+            TextPosition {
+                byte_offset: bm.text_byte_offset,
+                row_offset: bm.text_row_offset,
+                char_offset: bm.text_char_offset,
+            },
+            cfg.encoding,
+        );
+        run_frame(&ctx, &mut restored, &mut cfg, 720.0, 380.0);
+        assert_eq!(restored.current_byte_offset, 0);
+        assert_eq!(restored.current_row_offset, saved_pos.row_offset);
+        assert_eq!(restored.current_char_offset, saved_pos.char_offset);
+
+        // Pressing page_backward right after restore (empty page_history) steps back cleanly!
+        assert!(restored.page_backward(&cfg));
+        assert!(restored.current_row_offset < saved_pos.row_offset);
+
+        // 2. Restore into a fresh viewer with a DIFFERENT font size -> layout-resilient char anchor!
+        let mut resized_cfg = cfg.clone();
+        resized_cfg.font_size = 24.0;
+        let mut resized = TextViewerState::default();
+        resized.set_container(
+            Arc::clone(&container),
+            0,
+            TextPosition {
+                byte_offset: bm.text_byte_offset,
+                row_offset: bm.text_row_offset,
+                char_offset: bm.text_char_offset,
+            },
+            resized_cfg.encoding,
+        );
+        run_frame(&ctx, &mut resized, &mut resized_cfg, 720.0, 380.0);
+        assert_eq!(resized.current_byte_offset, 0);
+        assert!(
+            resized.current_row_offset > 0,
+            "resized restore must stay mid-paragraph, not reset to row 0"
+        );
+        assert!(
+            resized.current_char_offset <= saved_pos.char_offset
+                && saved_pos.char_offset.saturating_sub(resized.current_char_offset) < 120,
+            "resized restore must land on the wrapped row containing saved char_offset={} (got {})",
+            saved_pos.char_offset,
+            resized.current_char_offset
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_local_txt_stops_at_actual_eof_for_boundary_mid_and_zero_truncation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_single = std::env::temp_dir().join(format!("kkulpix_trunc_single_{nanos}"));
+        let dir_multi = std::env::temp_dir().join(format!("kkulpix_trunc_multi_{nanos}"));
+        std::fs::create_dir_all(&dir_single).unwrap();
+        std::fs::create_dir_all(&dir_multi).unwrap();
+
+        // Build ~200 KiB multi-chunk text file (4000 lines)
+        let mut full_text = String::new();
+        for i in 0..4000 {
+            full_text.push_str(&format!(
+                "Line {i:04}: A long enough web-novel sentence to fill multiple lazy chunks.\n"
+            ));
+        }
+
+        let single_path = dir_single.join("1화.txt");
+        std::fs::write(&single_path, &full_text).unwrap();
+
+        let (single_folder, idx) = FolderContainer::open_texts_from_path(&single_path).unwrap();
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::Paged,
+            font_size: 18.0,
+            margin_horizontal: 30.0,
+            margin_vertical: 20.0,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(
+            Arc::new(single_folder),
+            idx,
+            TextPosition::default(),
+            cfg.encoding,
+        );
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+
+        let chunk0_end = viewer.window_chunks[0].end_byte;
+        assert!(chunk0_end > 0 && chunk0_end < full_text.len() as u64);
+
+        // Case 1: Truncate right at chunk boundary while reader is positioned at `chunk0_end`
+        viewer.seek_to_byte(chunk0_end);
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        std::fs::write(&single_path, &full_text.as_bytes()[..chunk0_end as usize]).unwrap();
+        assert!(
+            !viewer.page_forward(&cfg),
+            "single-chapter Paged mode must stop (return false) at chunk-boundary truncation instead of repeating empty pages"
+        );
+        assert_eq!(viewer.doc.as_ref().unwrap().total_bytes(), chunk0_end);
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        assert!(!viewer.page_forward(&cfg));
+
+        // Case 2: Truncate mid-chunk to a short snippet
+        viewer.seek_to_byte(0);
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        let short_body = b"Truncated mid-chunk to one short line.\n";
+        std::fs::write(&single_path, short_body).unwrap();
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        assert_eq!(
+            viewer.doc.as_ref().unwrap().total_bytes(),
+            short_body.len() as u64
+        );
+        assert!(
+            !viewer.page_forward(&cfg),
+            "single-chapter Paged mode must stop cleanly after mid-chunk truncation"
+        );
+
+        // Case 3: Truncate to 0 bytes (test BOTH Paged & Continuous Scroll without panic!)
+        std::fs::write(&single_path, b"").unwrap();
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        assert_eq!(viewer.doc.as_ref().unwrap().total_bytes(), 0);
+        assert!(!viewer.page_forward(&cfg));
+
+        cfg.reading_mode = TextReadingMode::ContinuousScroll;
+        viewer.scroll_by_pixels(500.0, &cfg);
+        run_frame(&ctx, &mut viewer, &mut cfg, 720.0, 420.0);
+        assert_eq!(viewer.scroll_px, 0.0, "Continuous Scroll must clamp cleanly at 0-byte EOF");
+
+        // Case 4: Multi-chapter folder — truncating chapter 1 advances cleanly to chapter 2!
+        let ch1 = dir_multi.join("1화.txt");
+        let ch2 = dir_multi.join("2화.txt");
+        std::fs::write(&ch1, &full_text).unwrap();
+        std::fs::write(&ch2, "제2화 본문 시작입니다.\n").unwrap();
+        let (multi_folder, m_idx) = FolderContainer::open_texts_from_path(&ch1).unwrap();
+        cfg.reading_mode = TextReadingMode::Paged;
+        let mut multi_viewer = TextViewerState::default();
+        multi_viewer.set_container(
+            Arc::new(multi_folder),
+            m_idx,
+            TextPosition::default(),
+            cfg.encoding,
+        );
+        run_frame(&ctx, &mut multi_viewer, &mut cfg, 720.0, 420.0);
+        let m_chunk0_end = multi_viewer.window_chunks[0].end_byte;
+        multi_viewer.seek_to_byte(m_chunk0_end);
+        run_frame(&ctx, &mut multi_viewer, &mut cfg, 720.0, 420.0);
+
+        // Truncate chapter 1 right at `m_chunk0_end` -> next page_forward advances to chapter 2!
+        std::fs::write(&ch1, &full_text.as_bytes()[..m_chunk0_end as usize]).unwrap();
+        assert!(
+            multi_viewer.page_forward(&cfg),
+            "multi-chapter viewer must advance to chapter 2 when truncated chapter 1 reaches EOF"
+        );
+        assert_eq!(multi_viewer.current_index, 1);
+        assert_eq!(multi_viewer.current_entry_name(), Some("2화.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir_single);
+        let _ = std::fs::remove_dir_all(&dir_multi);
     }
 }

@@ -48,6 +48,8 @@ pub enum AppAction {
     ToggleBrowser,
     /// Switches between Image Viewer and Text Viewer when the current archive contains both.
     SwitchMixedArchiveMode,
+    /// Cycles ZIP archive filename encoding override (`Auto` -> `CP949` -> `CP437`).
+    CycleArchiveFilenameEncoding,
     /// In an archive, opens/closes the internal image list picker; in folders toggles UI hidden.
     EnterKeyPressed,
     ToggleImageList,

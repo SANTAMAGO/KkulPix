@@ -1,5 +1,8 @@
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use hv_core::{AppAction, DecodedImage, FitMode, ImageEntry, PageLayoutMode, ViewState};
+use hv_core::{
+    AppAction, ArchiveFilenameEncoding, DecodedImage, FitMode, ImageEntry, PageLayoutMode,
+    ViewState,
+};
 use std::time::Instant;
 
 pub struct ToastMessage {
@@ -27,6 +30,10 @@ pub struct OverlayContext<'a> {
     pub cache_mb: f32,
     /// When the open archive also contains text chapters, shows a 1-click switch button (`V`).
     pub counterpart_text_count: usize,
+    /// True when viewing an archive container (enables ZIP filename encoding toggle).
+    pub is_archive: bool,
+    /// Current legacy ZIP archive filename encoding override (`Auto` / `CP949` / `CP437`).
+    pub archive_filename_encoding: ArchiveFilenameEncoding,
 }
 
 /// Builds the Honeyview-inspired auto-hide overlay UI and returns any button-triggered action.
@@ -216,6 +223,30 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                                     .strong()
                                     .color(Color32::from_rgb(132, 232, 178)),
                             );
+                            ui.separator();
+                        }
+
+                        if info.is_archive {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "ZIP: {}",
+                                            info.archive_filename_encoding.label()
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(245, 210, 90)),
+                                    )
+                                    .fill(Color32::from_rgb(38, 41, 52))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(76, 82, 102))),
+                                )
+                                .on_hover_text(
+                                    "ZIP 파일명 인코딩 전환 (Auto / CP949 / CP437 — 클릭하여 변경)",
+                                )
+                                .clicked()
+                            {
+                                action = Some(AppAction::CycleArchiveFilenameEncoding);
+                            }
                             ui.separator();
                         }
 

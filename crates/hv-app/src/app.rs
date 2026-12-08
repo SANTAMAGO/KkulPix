@@ -3,12 +3,12 @@ use crate::keymap::map_key_event;
 use crate::overlays::{
     BookmarkPanelAction, BookmarksPanelState, ImageListAction, ImageListState,
 };
-use crate::text_viewer::{TextViewerAction, TextViewerState};
+use crate::text_viewer::{TextPosition, TextViewerAction, TextViewerState};
 use crate::ui::{OverlayContext, ToastMessage, build_overlay_ui};
 use hv_cache::{CacheKey, CacheLookup, ImageCacheManager};
 use hv_core::{
-    AppAction, AppConfig, BookmarkEntry, BookmarkStore, ContainerKind, DecodedImage, FitMode,
-    PageLayoutMode, TextReadingMode, ViewState, WheelBehavior,
+    AppAction, AppConfig, ArchiveFilenameEncoding, BookmarkEntry, BookmarkStore, ContainerKind,
+    DecodedImage, FitMode, PageLayoutMode, TextReadingMode, ViewState, WheelBehavior,
 };
 use hv_platform_macos::MonitorColorProfile;
 use hv_renderer::{
@@ -16,7 +16,7 @@ use hv_renderer::{
 };
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
-    find_adjacent_container, is_supported_archive, is_supported_text,
+    find_adjacent_container_with_encoding, is_supported_archive, is_supported_text,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -524,19 +524,23 @@ impl KkulPixApp {
                     .bookmarks
                     .find_last_position_for(folder.root_path(), true)
                     .cloned();
-                let restore_byte = match saved {
-                    Some(bm) if bm.entry_name == target_name => bm.text_byte_offset,
-                    _ => 0,
+                let restore_pos = match saved {
+                    Some(bm) if bm.entry_name == target_name => TextPosition {
+                        byte_offset: bm.text_byte_offset,
+                        row_offset: bm.text_row_offset,
+                        char_offset: bm.text_char_offset,
+                    },
+                    _ => TextPosition::default(),
                 };
                 let chapter_count = folder.len();
                 let enc_pref = self.config.text_viewer.encoding;
                 self.text_viewer.counterpart_image_count = counterpart_images;
                 self.text_viewer
-                    .set_container(Arc::new(folder), start_index, restore_byte, enc_pref);
+                    .set_container(Arc::new(folder), start_index, restore_pos, enc_pref);
                 self.mode = AppMode::TextViewer;
                 self.last_viewer_was_text = true;
                 self.update_window_title();
-                if restore_byte > 0 {
+                if restore_pos.is_nonzero() {
                     self.show_toast(format!(
                         "이어서 읽기: {} ({:.1}%)",
                         target_name,
@@ -568,24 +572,29 @@ impl KkulPixApp {
             .bookmarks
             .find_last_position_for(archive.root_path(), true)
             .cloned();
-        let (start_index, restore_byte, resumed) = match saved {
+        let (start_index, restore_pos, resumed) = match saved {
             Some(bm) => {
                 let idx = archive
                     .entries()
                     .iter()
                     .position(|e| e.name == bm.entry_name)
                     .unwrap_or_else(|| bm.page_index.min(archive.len().saturating_sub(1)));
-                let is_resumed = idx > 0 || bm.text_byte_offset > 0;
-                (idx, bm.text_byte_offset, is_resumed)
+                let pos = TextPosition {
+                    byte_offset: bm.text_byte_offset,
+                    row_offset: bm.text_row_offset,
+                    char_offset: bm.text_char_offset,
+                };
+                let is_resumed = idx > 0 || pos.is_nonzero();
+                (idx, pos, is_resumed)
             }
-            _ => (0, 0, false),
+            _ => (0, TextPosition::default(), false),
         };
         let name = archive.display_name();
         let count = archive.len();
         let enc_pref = self.config.text_viewer.encoding;
         self.text_viewer.counterpart_image_count = counterpart_image_count;
         self.text_viewer
-            .set_container(Arc::new(archive), start_index, restore_byte, enc_pref);
+            .set_container(Arc::new(archive), start_index, restore_pos, enc_pref);
         self.mode = AppMode::TextViewer;
         self.last_viewer_was_text = true;
         self.update_window_title();
@@ -649,6 +658,7 @@ impl KkulPixApp {
 
     /// Switches between Image Viewer and Text Viewer for the currently open mixed archive or folder.
     fn switch_mixed_archive_mode(&mut self) {
+        let zip_enc = self.config.archive_filename_encoding;
         match self.mode {
             AppMode::Viewer => {
                 let Some(ref container) = self.container else {
@@ -658,17 +668,19 @@ impl KkulPixApp {
                 let kind = container.kind();
                 let img_count = container.len();
                 match kind {
-                    ContainerKind::Archive => match ArchiveContainer::open_texts(&root) {
-                        Ok(txt_arc) => self.open_text_archive_container(txt_arc, img_count),
-                        Err(_) => self.show_toast("이 압축파일에는 텍스트 파일이 없습니다"),
-                    },
+                    ContainerKind::Archive => {
+                        match ArchiveContainer::open_texts_with_filename_encoding(&root, zip_enc) {
+                            Ok(txt_arc) => self.open_text_archive_container(txt_arc, img_count),
+                            Err(_) => self.show_toast("이 압축파일에는 텍스트 파일이 없습니다"),
+                        }
+                    }
                     ContainerKind::Folder => match FolderContainer::open_texts_from_path(&root) {
                         Ok((txt_folder, _)) => {
                             let saved = self
                                 .bookmarks
                                 .find_last_position_for(txt_folder.root_path(), true)
                                 .cloned();
-                            let (idx, offset) = match saved {
+                            let (idx, pos) = match saved {
                                 Some(bm) => {
                                     let i = txt_folder
                                         .entries()
@@ -677,15 +689,22 @@ impl KkulPixApp {
                                         .unwrap_or_else(|| {
                                             bm.page_index.min(txt_folder.len().saturating_sub(1))
                                         });
-                                    (i, bm.text_byte_offset)
+                                    (
+                                        i,
+                                        TextPosition {
+                                            byte_offset: bm.text_byte_offset,
+                                            row_offset: bm.text_row_offset,
+                                            char_offset: bm.text_char_offset,
+                                        },
+                                    )
                                 }
-                                None => (0, 0),
+                                None => (0, TextPosition::default()),
                             };
                             self.record_current_auto_bookmark();
                             self.image_list.close();
                             let enc = self.config.text_viewer.encoding;
                             self.text_viewer.counterpart_image_count = img_count;
-                            self.text_viewer.set_container(Arc::new(txt_folder), idx, offset, enc);
+                            self.text_viewer.set_container(Arc::new(txt_folder), idx, pos, enc);
                             self.mode = AppMode::TextViewer;
                             self.last_viewer_was_text = true;
                             self.update_window_title();
@@ -703,13 +722,15 @@ impl KkulPixApp {
                 let kind = container.kind();
                 let txt_count = container.len();
                 match kind {
-                    ContainerKind::Archive => match ArchiveContainer::open(&root) {
-                        Ok(img_arc) => {
-                            self.record_current_auto_bookmark();
-                            self.open_image_archive_container(img_arc, txt_count);
+                    ContainerKind::Archive => {
+                        match ArchiveContainer::open_with_filename_encoding(&root, zip_enc) {
+                            Ok(img_arc) => {
+                                self.record_current_auto_bookmark();
+                                self.open_image_archive_container(img_arc, txt_count);
+                            }
+                            Err(_) => self.show_toast("이 압축파일에는 이미지가 없습니다"),
                         }
-                        Err(_) => self.show_toast("이 압축파일에는 이미지가 없습니다"),
-                    },
+                    }
                     ContainerKind::Folder => match FolderContainer::open_from_path(&root) {
                         Ok((img_folder, _)) => {
                             let saved = self
@@ -743,6 +764,75 @@ impl KkulPixApp {
         }
     }
 
+    /// Applies a new legacy ZIP filename encoding mode (`Auto` / `CP949` / `CP437`), persisting
+    /// config and immediately re-indexing the currently open archive while keeping current reading position.
+    fn apply_archive_filename_encoding(&mut self, next: ArchiveFilenameEncoding) {
+        self.config.archive_filename_encoding = next;
+        if let Err(err) = self.config.save() {
+            tracing::warn!("Failed to save archive filename encoding: {err}");
+        }
+
+        match self.mode {
+            AppMode::TextViewer => {
+                let Some(ref container) = self.text_viewer.container else {
+                    return;
+                };
+                if container.kind() != ContainerKind::Archive {
+                    return;
+                }
+                let root = container.root_path().to_path_buf();
+                let prev_idx = self.text_viewer.current_index;
+                let prev_pos = self.text_viewer.current_position();
+                let txt_enc = self.config.text_viewer.encoding;
+
+                match ArchiveContainer::open_texts_with_filename_encoding(&root, next) {
+                    Ok(reloaded) => {
+                        let counterpart_images =
+                            ArchiveContainer::open_with_filename_encoding(&root, next)
+                                .map(|i| i.len())
+                                .unwrap_or(0);
+                        let target = prev_idx.min(reloaded.len().saturating_sub(1));
+                        self.text_viewer.counterpart_image_count = counterpart_images;
+                        self.text_viewer
+                            .set_container(Arc::new(reloaded), target, prev_pos, txt_enc);
+                        self.update_window_title();
+                        self.show_toast(format!("ZIP 파일명 인코딩: {}", next.label()));
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("ZIP 다시 열기 실패: {err}"));
+                    }
+                }
+            }
+            AppMode::Viewer => {
+                let Some(ref container) = self.container else {
+                    return;
+                };
+                if container.kind() != ContainerKind::Archive {
+                    return;
+                }
+                let root = container.root_path().to_path_buf();
+                let prev_idx = self.current_index;
+
+                match ArchiveContainer::open_with_filename_encoding(&root, next) {
+                    Ok(reloaded) => {
+                        let counterpart_texts =
+                            ArchiveContainer::open_texts_with_filename_encoding(&root, next)
+                                .map(|t| t.len())
+                                .unwrap_or(0);
+                        let target = prev_idx.min(reloaded.len().saturating_sub(1));
+                        self.image_counterpart_text_count = counterpart_texts;
+                        self.set_container(Arc::new(reloaded), target, false);
+                        self.show_toast(format!("ZIP Filename Encoding: {}", next.label()));
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Failed to reopen archive: {err}"));
+                    }
+                }
+            }
+            AppMode::Browser => {}
+        }
+    }
+
     fn current_bookmark_entry(&self) -> Option<BookmarkEntry> {
         if self.mode == AppMode::TextViewer
             || (self.mode == AppMode::Browser
@@ -751,6 +841,7 @@ impl KkulPixApp {
         {
             let container = self.text_viewer.container.as_ref()?;
             let entry = container.entries().get(self.text_viewer.current_index)?;
+            let pos = self.text_viewer.current_position();
             return Some(BookmarkEntry {
                 container_path: container.root_path().to_path_buf(),
                 container_kind: container.kind(),
@@ -761,7 +852,9 @@ impl KkulPixApp {
                 layout_mode: self.view_state.layout_mode,
                 saved_at_unix: BookmarkEntry::now_unix(),
                 is_text: true,
-                text_byte_offset: self.text_viewer.current_byte_offset,
+                text_byte_offset: pos.byte_offset,
+                text_row_offset: pos.row_offset,
+                text_char_offset: pos.char_offset,
             });
         }
         let container = self.container.as_ref()?;
@@ -777,6 +870,8 @@ impl KkulPixApp {
             saved_at_unix: BookmarkEntry::now_unix(),
             is_text: false,
             text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
         })
     }
 
@@ -850,42 +945,58 @@ impl KkulPixApp {
     fn open_bookmark_entry(&mut self, bm: BookmarkEntry) {
         self.bookmarks_panel.open = false;
         self.image_list.close();
+        let zip_enc = self.config.archive_filename_encoding;
 
         if bm.is_text {
             self.record_current_auto_bookmark();
             let enc_pref = self.config.text_viewer.encoding;
+            let restore_pos = TextPosition {
+                byte_offset: bm.text_byte_offset,
+                row_offset: bm.text_row_offset,
+                char_offset: bm.text_char_offset,
+            };
             match bm.container_kind {
-                ContainerKind::Archive => match ArchiveContainer::open_texts(&bm.container_path) {
-                    Ok(archive) => {
-                        let counterpart_images = ArchiveContainer::open(&bm.container_path)
+                ContainerKind::Archive => {
+                    match ArchiveContainer::open_texts_with_filename_encoding(
+                        &bm.container_path,
+                        zip_enc,
+                    ) {
+                        Ok(archive) => {
+                            let counterpart_images = ArchiveContainer::open_with_filename_encoding(
+                                &bm.container_path,
+                                zip_enc,
+                            )
                             .map(|i| i.len())
                             .unwrap_or(0);
-                        let target = archive
-                            .entries()
-                            .iter()
-                            .position(|e| e.name == bm.entry_name)
-                            .unwrap_or_else(|| bm.page_index.min(archive.len().saturating_sub(1)));
-                        let name = archive.display_name();
-                        let total = archive.len();
-                        self.text_viewer.counterpart_image_count = counterpart_images;
-                        self.text_viewer.set_container(
-                            Arc::new(archive),
-                            target,
-                            bm.text_byte_offset,
-                            enc_pref,
-                        );
-                        self.mode = AppMode::TextViewer;
-                        self.last_viewer_was_text = true;
-                        self.update_window_title();
-                        self.show_toast(format!(
-                            "Resumed: {name} [{}/{}] ({:.1}%)",
-                            target + 1,
-                            total,
-                            self.text_viewer.progress_percent()
-                        ));
+                            let target = archive
+                                .entries()
+                                .iter()
+                                .position(|e| e.name == bm.entry_name)
+                                .unwrap_or_else(|| {
+                                    bm.page_index.min(archive.len().saturating_sub(1))
+                                });
+                            let name = archive.display_name();
+                            let total = archive.len();
+                            self.text_viewer.counterpart_image_count = counterpart_images;
+                            self.text_viewer.set_container(
+                                Arc::new(archive),
+                                target,
+                                restore_pos,
+                                enc_pref,
+                            );
+                            self.mode = AppMode::TextViewer;
+                            self.last_viewer_was_text = true;
+                            self.update_window_title();
+                            self.show_toast(format!(
+                                "Resumed: {name} [{}/{}] ({:.1}%)",
+                                target + 1,
+                                total,
+                                self.text_viewer.progress_percent()
+                            ));
+                        }
+                        Err(err) => self.show_toast(format!("Cannot resume text archive: {err}")),
                     }
-                    Err(err) => self.show_toast(format!("Cannot resume text archive: {err}")),
-                },
+                }
                 ContainerKind::Folder => {
                     match FolderContainer::open_texts_from_path(&bm.container_path) {
                         Ok((folder, _)) => {
@@ -903,7 +1014,7 @@ impl KkulPixApp {
                             self.text_viewer.set_container(
                                 Arc::new(folder),
                                 target,
-                                bm.text_byte_offset,
+                                restore_pos,
                                 enc_pref,
                             );
                             self.mode = AppMode::TextViewer;
@@ -925,24 +1036,29 @@ impl KkulPixApp {
         }
 
         match bm.container_kind {
-            ContainerKind::Archive => match ArchiveContainer::open(&bm.container_path) {
-                Ok(archive) => {
-                    let counterpart_texts = ArchiveContainer::open_texts(&bm.container_path)
+            ContainerKind::Archive => {
+                match ArchiveContainer::open_with_filename_encoding(&bm.container_path, zip_enc) {
+                    Ok(archive) => {
+                        let counterpart_texts = ArchiveContainer::open_texts_with_filename_encoding(
+                            &bm.container_path,
+                            zip_enc,
+                        )
                         .map(|t| t.len())
                         .unwrap_or(0);
-                    let target = bm.page_index.min(archive.len().saturating_sub(1));
-                    let name = archive.display_name();
-                    let total = archive.len();
-                    self.mode = AppMode::Viewer;
-                    self.last_viewer_was_text = false;
-                    self.image_counterpart_text_count = counterpart_texts;
-                    self.set_container(Arc::new(archive), target, false);
-                    self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
+                        let target = bm.page_index.min(archive.len().saturating_sub(1));
+                        let name = archive.display_name();
+                        let total = archive.len();
+                        self.mode = AppMode::Viewer;
+                        self.last_viewer_was_text = false;
+                        self.image_counterpart_text_count = counterpart_texts;
+                        self.set_container(Arc::new(archive), target, false);
+                        self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Cannot resume archive: {err}"));
+                    }
                 }
-                Err(err) => {
-                    self.show_toast(format!("Cannot resume archive: {err}"));
-                }
-            },
+            }
             ContainerKind::Folder => match FolderContainer::open_from_path(&bm.container_path) {
                 Ok((folder, _)) => {
                     let counterpart_texts = FolderContainer::open_texts_from_path(folder.root_path())
@@ -969,8 +1085,9 @@ impl KkulPixApp {
     }
 
     fn open_archive_file(&mut self, path: PathBuf) {
-        let img_res = ArchiveContainer::open(&path);
-        let txt_res = ArchiveContainer::open_texts(&path);
+        let zip_enc = self.config.archive_filename_encoding;
+        let img_res = ArchiveContainer::open_with_filename_encoding(&path, zip_enc);
+        let txt_res = ArchiveContainer::open_texts_with_filename_encoding(&path, zip_enc);
 
         match (img_res, txt_res) {
             (Ok(img_arc), Ok(txt_arc)) => {
@@ -1097,7 +1214,7 @@ impl KkulPixApp {
                 self.image_list.close();
                 if self.mode == AppMode::TextViewer {
                     let enc = self.config.text_viewer.encoding;
-                    if self.text_viewer.go_to_chapter(target, 0, enc) {
+                    if self.text_viewer.go_to_chapter(target, TextPosition::default(), enc) {
                         self.record_current_auto_bookmark();
                         self.update_window_title();
                     }
@@ -1193,8 +1310,8 @@ impl KkulPixApp {
                         TextReadingMode::Paged => TextReadingMode::ContinuousScroll,
                         TextReadingMode::ContinuousScroll => TextReadingMode::Paged,
                     };
-                    let cur = self.text_viewer.current_byte_offset;
-                    self.text_viewer.seek_to_byte(cur);
+                    let cur_pos = self.text_viewer.current_position();
+                    self.text_viewer.seek_to_position(cur_pos);
                     let _ = self.config.save();
                     self.show_toast(format!(
                         "읽기 방식: {}",
@@ -2227,7 +2344,8 @@ impl KkulPixApp {
             return;
         };
         let current_root = container.root_path().to_path_buf();
-        match find_adjacent_container(&current_root, direction) {
+        let zip_enc = self.config.archive_filename_encoding;
+        match find_adjacent_container_with_encoding(&current_root, direction, zip_enc) {
             Some(next_container) => {
                 self.set_container(next_container, 0, true);
             }
@@ -2504,6 +2622,10 @@ impl KkulPixApp {
             AppAction::SwitchMixedArchiveMode => {
                 self.switch_mixed_archive_mode();
             }
+            AppAction::CycleArchiveFilenameEncoding => {
+                let next = self.config.archive_filename_encoding.next();
+                self.apply_archive_filename_encoding(next);
+            }
 
             AppAction::OpenFileDialog => {
                 if let Some(path) = hv_platform_macos::open_image_dialog() {
@@ -2650,13 +2772,14 @@ impl KkulPixApp {
             AppMode::TextViewer => {
                 let toast_ref = self.toast.as_ref();
                 let text_cfg = &mut self.config.text_viewer;
+                let zip_enc = self.config.archive_filename_encoding;
                 let text_viewer = &mut self.text_viewer;
                 let image_list = &mut self.image_list;
                 let bookmarks_panel = &mut self.bookmarks_panel;
                 let bookmarks = &self.bookmarks;
 
                 self.egui_ctx.run_ui(raw_input, |ui| {
-                    text_actions = text_viewer.show(ui, text_cfg);
+                    text_actions = text_viewer.show(ui, text_cfg, zip_enc);
                     if let Some(ref tc) = text_viewer.container {
                         let cname = tc.display_name();
                         image_list_action = image_list.show(
@@ -2745,6 +2868,8 @@ impl KkulPixApp {
                     toast: self.toast.as_ref(),
                     cache_mb: self.cache.cached_bytes() as f32 / (1024.0 * 1024.0),
                     counterpart_text_count: self.image_counterpart_text_count,
+                    is_archive: container_kind == ContainerKind::Archive,
+                    archive_filename_encoding: self.config.archive_filename_encoding,
                 };
 
                 self.egui_ctx.run_ui(raw_input, |ui| {
@@ -2866,6 +2991,9 @@ impl KkulPixApp {
                     self.update_window_title();
                     self.request_redraw();
                 }
+                TextViewerAction::ArchiveFilenameEncodingChanged(next_enc) => {
+                    self.apply_archive_filename_encoding(next_enc);
+                }
                 TextViewerAction::PositionChanged => {
                     self.record_current_auto_bookmark_throttled();
                     self.update_window_title();
@@ -2896,7 +3024,10 @@ impl KkulPixApp {
                     self.image_list.close();
                     if self.mode == AppMode::TextViewer {
                         let enc = self.config.text_viewer.encoding;
-                        if self.text_viewer.go_to_chapter(idx, 0, enc) {
+                        if self
+                            .text_viewer
+                            .go_to_chapter(idx, TextPosition::default(), enc)
+                        {
                             self.record_current_auto_bookmark();
                             self.update_window_title();
                             self.request_redraw();
