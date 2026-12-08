@@ -17,6 +17,11 @@ pub const SUPPORTED_ARCHIVE_EXTENSIONS: &[&str] = &[
     "zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt",
 ];
 
+/// Text / web-novel file extensions supported by the built-in Text Viewer.
+pub const SUPPORTED_TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "text", "md", "markdown", "log", "nfo",
+];
+
 /// Returns true if the given path has a supported image file extension (case-insensitive).
 pub fn is_supported_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -37,19 +42,45 @@ pub fn is_supported_archive(path: &Path) -> bool {
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
-/// Returns true if an entry path inside an archive is a valid visible image
-/// (filters out macOS `__MACOSX/` metadata and dotfiles like `._image.jpg`).
-pub fn is_archive_image_entry(entry_name: &str) -> bool {
+/// Returns true if the given path has a supported text file extension (case-insensitive).
+pub fn is_supported_text(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    SUPPORTED_TEXT_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn is_visible_archive_path(entry_name: &str) -> Option<String> {
     let normalized = entry_name.replace('\\', "/");
     if normalized.ends_with('/') {
-        return false;
+        return None;
     }
     for segment in normalized.split('/') {
         if segment == "__MACOSX" || segment.starts_with('.') {
-            return false;
+            return None;
         }
     }
+    Some(normalized)
+}
+
+/// Returns true if an entry path inside an archive is a valid visible image
+/// (filters out macOS `__MACOSX/` metadata and dotfiles like `._image.jpg`).
+pub fn is_archive_image_entry(entry_name: &str) -> bool {
+    let Some(normalized) = is_visible_archive_path(entry_name) else {
+        return false;
+    };
     is_supported_image(Path::new(&normalized))
+}
+
+/// Returns true if an entry path inside an archive is a valid visible text file
+/// (filters out macOS `__MACOSX/` metadata and dotfiles like `._1화.txt`).
+pub fn is_archive_text_entry(entry_name: &str) -> bool {
+    let Some(normalized) = is_visible_archive_path(entry_name) else {
+        return false;
+    };
+    is_supported_text(Path::new(&normalized))
 }
 
 #[cfg(test)]

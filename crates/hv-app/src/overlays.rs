@@ -376,9 +376,16 @@ impl BookmarksPanelState {
                                         .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let kind_badge = match item.container_kind {
-                                                    ContainerKind::Archive => "ARC",
-                                                    ContainerKind::Folder => "DIR",
+                                                let kind_badge = if item.is_text {
+                                                    match item.container_kind {
+                                                        ContainerKind::Archive => "TXT·ARC",
+                                                        ContainerKind::Folder => "TXT",
+                                                    }
+                                                } else {
+                                                    match item.container_kind {
+                                                        ContainerKind::Archive => "ARC",
+                                                        ContainerKind::Folder => "DIR",
+                                                    }
                                                 };
                                                 let badge_bg = match item.container_kind {
                                                     ContainerKind::Archive => {

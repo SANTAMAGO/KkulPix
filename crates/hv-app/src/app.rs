@@ -3,11 +3,12 @@ use crate::keymap::map_key_event;
 use crate::overlays::{
     BookmarkPanelAction, BookmarksPanelState, ImageListAction, ImageListState,
 };
+use crate::text_viewer::{TextViewerAction, TextViewerState};
 use crate::ui::{OverlayContext, ToastMessage, build_overlay_ui};
 use hv_cache::{CacheKey, CacheLookup, ImageCacheManager};
 use hv_core::{
     AppAction, AppConfig, BookmarkEntry, BookmarkStore, ContainerKind, DecodedImage, FitMode,
-    PageLayoutMode, ViewState, WheelBehavior,
+    PageLayoutMode, TextReadingMode, ViewState, WheelBehavior,
 };
 use hv_platform_macos::MonitorColorProfile;
 use hv_renderer::{
@@ -15,7 +16,7 @@ use hv_renderer::{
 };
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
-    find_adjacent_container, is_supported_archive,
+    find_adjacent_container, is_supported_archive, is_supported_text,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ use winit::window::{Fullscreen, Theme, Window, WindowId};
 enum AppMode {
     Browser,
     Viewer,
+    TextViewer,
 }
 
 #[derive(Debug, Clone)]
@@ -45,44 +47,65 @@ pub enum UserEvent {
     },
 }
 
-/// Loads native macOS system fonts (San Francisco, AppleGothic for Korean/CJK, Apple Symbols, Monaco)
-/// into egui so UI text and Korean/CJK filenames render crisply with zero missing glyphs.
+/// Loads native macOS system fonts (San Francisco, Apple SD Gothic Neo, AppleMyungjo, AppleGothic,
+/// Apple Symbols, SF Mono / Monaco) into egui so UI labels, filenames, and Korean web novels render
+/// crisply in Sans-serif, Serif (명조), and Monospace with zero missing Hangul glyphs.
 fn configure_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    let proportional_candidates: &[(&str, &str)] = &[
-        ("sf_pro", "/System/Library/Fonts/SFNS.ttf"),
-        ("apple_gothic", "/System/Library/Fonts/Supplemental/AppleGothic.ttf"),
-        ("apple_sd_gothic", "/System/Library/Fonts/AppleSDGothicNeo.ttc"),
-        ("apple_symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
-    ];
-
-    let mut prop_list = Vec::new();
-    for (name, path) in proportional_candidates {
-        // Skip heavy TTC if AppleGothic.ttf already loaded
-        if *name == "apple_sd_gothic" && prop_list.iter().any(|n| n == "apple_gothic") {
-            continue;
-        }
+    let mut load_font = |name: &str, path: &str, ttc_index: u32| -> bool {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert((*name).to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            prop_list.push((*name).to_owned());
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = ttc_index;
+            fonts.font_data.insert(name.to_owned(), Arc::new(data));
+            true
+        } else {
+            false
         }
+    };
+
+    let has_sf_pro = load_font("sf_pro", "/System/Library/Fonts/SFNS.ttf", 0);
+    let has_sd_gothic = load_font("apple_sd_gothic", "/System/Library/Fonts/AppleSDGothicNeo.ttc", 0);
+    let has_apple_gothic = if !has_sd_gothic {
+        load_font("apple_gothic", "/System/Library/Fonts/Supplemental/AppleGothic.ttf", 0)
+    } else {
+        false
+    };
+    let has_myungjo = load_font("apple_myungjo", "/System/Library/Fonts/Supplemental/AppleMyungjo.ttf", 0);
+    let has_symbols = load_font("apple_symbols", "/System/Library/Fonts/Apple Symbols.ttf", 0);
+
+    let mono_primary = if load_font("sf_mono", "/System/Library/Fonts/SFNSMono.ttf", 0) {
+        Some("sf_mono")
+    } else if load_font("monaco", "/System/Library/Fonts/Monaco.ttf", 0) {
+        Some("monaco")
+    } else {
+        None
+    };
+
+    let korean_sans = if has_sd_gothic {
+        Some("apple_sd_gothic")
+    } else if has_apple_gothic {
+        Some("apple_gothic")
+    } else {
+        None
+    };
+
+    // Default UI Proportional family
+    let mut prop_list = Vec::new();
+    if has_sf_pro {
+        prop_list.push("sf_pro".to_owned());
+    }
+    if let Some(ko) = korean_sans {
+        prop_list.push(ko.to_owned());
+    }
+    if has_symbols {
+        prop_list.push("apple_symbols".to_owned());
     }
 
+    // Default UI Monospace family
     let mut mono_list = Vec::new();
-    for (name, path) in [
-        ("sf_mono", "/System/Library/Fonts/SFNSMono.ttf"),
-        ("monaco", "/System/Library/Fonts/Monaco.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert((*name).to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            mono_list.push((*name).to_owned());
-            break;
-        }
+    if let Some(m) = mono_primary {
+        mono_list.push(m.to_owned());
     }
     for fallback in &prop_list {
         mono_list.push(fallback.clone());
@@ -93,15 +116,64 @@ fn configure_system_fonts(ctx: &egui::Context) {
             .families
             .entry(egui::FontFamily::Proportional)
             .or_default()
-            .splice(0..0, prop_list);
+            .splice(0..0, prop_list.clone());
     }
     if !mono_list.is_empty() {
         fonts
             .families
             .entry(egui::FontFamily::Monospace)
             .or_default()
-            .splice(0..0, mono_list);
+            .splice(0..0, mono_list.clone());
     }
+
+    // Dedicated Text Viewer Font Families: Gothic (`text_sans`), Myungjo Serif (`text_serif`), Mono (`text_mono`)
+    let mut text_sans = Vec::new();
+    if let Some(ko) = korean_sans {
+        text_sans.push(ko.to_owned());
+    }
+    if has_sf_pro {
+        text_sans.push("sf_pro".to_owned());
+    }
+    if has_symbols {
+        text_sans.push("apple_symbols".to_owned());
+    }
+    if let Some(default_prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for f in default_prop {
+            if !text_sans.contains(f) {
+                text_sans.push(f.clone());
+            }
+        }
+    }
+
+    let mut text_serif = Vec::new();
+    if has_myungjo {
+        text_serif.push("apple_myungjo".to_owned());
+    }
+    for f in &text_sans {
+        if !text_serif.contains(f) {
+            text_serif.push(f.clone());
+        }
+    }
+
+    let mut text_mono = Vec::new();
+    if let Some(m) = mono_primary {
+        text_mono.push(m.to_owned());
+    }
+    for f in &text_sans {
+        if !text_mono.contains(f) {
+            text_mono.push(f.clone());
+        }
+    }
+
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("text_sans".into()), text_sans);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("text_serif".into()), text_serif);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("text_mono".into()), text_mono);
 
     ctx.set_fonts(fonts);
 }
@@ -191,6 +263,8 @@ pub struct KkulPixApp {
     initial_path: Option<PathBuf>,
     mode: AppMode,
     browser: FileBrowserState,
+    text_viewer: TextViewerState,
+    last_viewer_was_text: bool,
     image_list: ImageListState,
     bookmarks_panel: BookmarksPanelState,
 
@@ -219,6 +293,7 @@ pub struct KkulPixApp {
     anim_playing: bool,
     anim_next_frame_at: Option<Instant>,
     monitor_profile: Option<MonitorColorProfile>,
+    last_bookmark_save_at: Option<Instant>,
     toast: Option<ToastMessage>,
 }
 
@@ -289,6 +364,8 @@ impl KkulPixApp {
             initial_path,
             mode: AppMode::Browser,
             browser,
+            text_viewer: TextViewerState::default(),
+            last_viewer_was_text: false,
             image_list: ImageListState::default(),
             bookmarks_panel: BookmarksPanelState::default(),
             window: None,
@@ -314,6 +391,7 @@ impl KkulPixApp {
             anim_playing: true,
             anim_next_frame_at: None,
             monitor_profile: None,
+            last_bookmark_save_at: None,
             toast: None,
         }
     }
@@ -393,6 +471,10 @@ impl KkulPixApp {
             self.open_archive_file(path);
             return;
         }
+        if is_supported_text(&path) {
+            self.open_text_file(path);
+            return;
+        }
         self.open_image_file(path);
     }
 
@@ -400,6 +482,7 @@ impl KkulPixApp {
         match FolderContainer::open_from_path(&path) {
             Ok((folder, start_index)) => {
                 self.mode = AppMode::Viewer;
+                self.last_viewer_was_text = false;
                 self.set_container(Arc::new(folder), start_index, false);
             }
             Err(err) => {
@@ -409,7 +492,115 @@ impl KkulPixApp {
         }
     }
 
+    fn open_text_file(&mut self, path: PathBuf) {
+        match FolderContainer::open_texts_from_path(&path) {
+            Ok((folder, start_index)) => {
+                self.record_current_auto_bookmark();
+                self.image_list.close();
+                let target_name = folder
+                    .entries()
+                    .get(start_index)
+                    .map(|e| e.name.clone())
+                    .unwrap_or_default();
+                let saved = self.bookmarks.find_last_position(folder.root_path()).cloned();
+                let restore_byte = match saved {
+                    Some(bm) if bm.is_text && bm.entry_name == target_name => bm.text_byte_offset,
+                    _ => 0,
+                };
+                let chapter_count = folder.len();
+                let enc_pref = self.config.text_viewer.encoding;
+                self.text_viewer
+                    .set_container(Arc::new(folder), start_index, restore_byte, enc_pref);
+                self.mode = AppMode::TextViewer;
+                self.last_viewer_was_text = true;
+                self.update_window_title();
+                if restore_byte > 0 {
+                    self.show_toast(format!(
+                        "이어서 읽기: {} ({:.1}%)",
+                        target_name,
+                        self.text_viewer.progress_percent()
+                    ));
+                } else if let Some(enc) = self.text_viewer.active_encoding() {
+                    self.show_toast(format!(
+                        "{target_name} ({chapter_count}개 파일 · {})",
+                        enc.label()
+                    ));
+                }
+                self.request_redraw();
+            }
+            Err(err) => {
+                tracing::warn!("Could not open text {}: {err}", path.display());
+                self.show_toast(format!("Cannot open text: {err}"));
+            }
+        }
+    }
+
+    fn open_text_archive_container(&mut self, archive: ArchiveContainer) {
+        self.record_current_auto_bookmark();
+        self.image_list.close();
+        let saved = self
+            .bookmarks
+            .find_last_position(archive.root_path())
+            .cloned();
+        let (start_index, restore_byte, resumed) = match saved {
+            Some(bm) if bm.is_text => {
+                let idx = archive
+                    .entries()
+                    .iter()
+                    .position(|e| e.name == bm.entry_name)
+                    .unwrap_or_else(|| bm.page_index.min(archive.len().saturating_sub(1)));
+                let is_resumed = idx > 0 || bm.text_byte_offset > 0;
+                (idx, bm.text_byte_offset, is_resumed)
+            }
+            _ => (0, 0, false),
+        };
+        let name = archive.display_name();
+        let count = archive.len();
+        let enc_pref = self.config.text_viewer.encoding;
+        self.text_viewer
+            .set_container(Arc::new(archive), start_index, restore_byte, enc_pref);
+        self.mode = AppMode::TextViewer;
+        self.last_viewer_was_text = true;
+        self.update_window_title();
+        if resumed {
+            self.show_toast(format!(
+                "이어서 읽기: {name} [{}/{}] ({:.1}%)",
+                start_index + 1,
+                count,
+                self.text_viewer.progress_percent()
+            ));
+        } else {
+            let enc = self
+                .text_viewer
+                .active_encoding()
+                .map(|e| e.label())
+                .unwrap_or("UTF-8");
+            self.show_toast(format!("텍스트 압축파일: {name} ({count}화 · {enc})"));
+        }
+        self.request_redraw();
+    }
+
     fn current_bookmark_entry(&self) -> Option<BookmarkEntry> {
+        if self.mode == AppMode::TextViewer
+            || (self.mode == AppMode::Browser
+                && self.last_viewer_was_text
+                && self.text_viewer.has_document())
+        {
+            let container = self.text_viewer.container.as_ref()?;
+            let entry = container.entries().get(self.text_viewer.current_index)?;
+            return Some(BookmarkEntry {
+                container_path: container.root_path().to_path_buf(),
+                container_kind: container.kind(),
+                display_name: container.display_name(),
+                entry_name: entry.name.clone(),
+                page_index: self.text_viewer.current_index,
+                total_pages: container.len(),
+                layout_mode: self.view_state.layout_mode,
+                saved_at_unix: BookmarkEntry::now_unix(),
+                is_text: true,
+                text_byte_offset: self.text_viewer.current_byte_offset,
+            });
+        }
         let container = self.container.as_ref()?;
         let entry = container.entries().get(self.current_index)?;
         Some(BookmarkEntry {
@@ -421,14 +612,32 @@ impl KkulPixApp {
             total_pages: container.len(),
             layout_mode: self.view_state.layout_mode,
             saved_at_unix: BookmarkEntry::now_unix(),
+            is_text: false,
+            text_byte_offset: 0,
         })
     }
 
     fn record_current_auto_bookmark(&mut self) {
         if let Some(entry) = self.current_bookmark_entry() {
             self.bookmarks.record_last_position(entry);
+            self.last_bookmark_save_at = Some(Instant::now());
             if let Err(err) = self.bookmarks.save() {
                 tracing::warn!("Failed to save bookmarks: {err}");
+            }
+        }
+    }
+
+    fn record_current_auto_bookmark_throttled(&mut self) {
+        if let Some(entry) = self.current_bookmark_entry() {
+            self.bookmarks.record_last_position(entry);
+            let should_flush = self
+                .last_bookmark_save_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
+            if should_flush {
+                self.last_bookmark_save_at = Some(Instant::now());
+                if let Err(err) = self.bookmarks.save() {
+                    tracing::warn!("Failed to save bookmarks: {err}");
+                }
             }
         }
     }
@@ -479,6 +688,71 @@ impl KkulPixApp {
         self.bookmarks_panel.open = false;
         self.image_list.close();
 
+        if bm.is_text {
+            self.record_current_auto_bookmark();
+            let enc_pref = self.config.text_viewer.encoding;
+            match bm.container_kind {
+                ContainerKind::Archive => match ArchiveContainer::open_texts(&bm.container_path) {
+                    Ok(archive) => {
+                        let target = archive
+                            .entries()
+                            .iter()
+                            .position(|e| e.name == bm.entry_name)
+                            .unwrap_or_else(|| bm.page_index.min(archive.len().saturating_sub(1)));
+                        let name = archive.display_name();
+                        let total = archive.len();
+                        self.text_viewer.set_container(
+                            Arc::new(archive),
+                            target,
+                            bm.text_byte_offset,
+                            enc_pref,
+                        );
+                        self.mode = AppMode::TextViewer;
+                        self.last_viewer_was_text = true;
+                        self.update_window_title();
+                        self.show_toast(format!(
+                            "Resumed: {name} [{}/{}] ({:.1}%)",
+                            target + 1,
+                            total,
+                            self.text_viewer.progress_percent()
+                        ));
+                    }
+                    Err(err) => self.show_toast(format!("Cannot resume text archive: {err}")),
+                },
+                ContainerKind::Folder => {
+                    match FolderContainer::open_texts_from_path(&bm.container_path) {
+                        Ok((folder, _)) => {
+                            let target = folder
+                                .entries()
+                                .iter()
+                                .position(|e| e.name == bm.entry_name)
+                                .unwrap_or_else(|| bm.page_index.min(folder.len().saturating_sub(1)));
+                            let name = folder.display_name();
+                            let total = folder.len();
+                            self.text_viewer.set_container(
+                                Arc::new(folder),
+                                target,
+                                bm.text_byte_offset,
+                                enc_pref,
+                            );
+                            self.mode = AppMode::TextViewer;
+                            self.last_viewer_was_text = true;
+                            self.update_window_title();
+                            self.show_toast(format!(
+                                "Resumed: {name} [{}/{}] ({:.1}%)",
+                                target + 1,
+                                total,
+                                self.text_viewer.progress_percent()
+                            ));
+                        }
+                        Err(err) => self.show_toast(format!("Cannot resume text folder: {err}")),
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
         match bm.container_kind {
             ContainerKind::Archive => match ArchiveContainer::open(&bm.container_path) {
                 Ok(archive) => {
@@ -486,6 +760,7 @@ impl KkulPixApp {
                     let name = archive.display_name();
                     let total = archive.len();
                     self.mode = AppMode::Viewer;
+                    self.last_viewer_was_text = false;
                     self.set_container(Arc::new(archive), target, false);
                     self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
                 }
@@ -503,6 +778,7 @@ impl KkulPixApp {
                     let name = folder.display_name();
                     let total = folder.len();
                     self.mode = AppMode::Viewer;
+                    self.last_viewer_was_text = false;
                     self.set_container(Arc::new(folder), target, false);
                     self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
                 }
@@ -514,11 +790,18 @@ impl KkulPixApp {
     }
 
     fn open_archive_file(&mut self, path: PathBuf) {
-        match ArchiveContainer::open(&path) {
-            Ok(archive) => {
+        let img_res = ArchiveContainer::open(&path);
+        let txt_res = ArchiveContainer::open_texts(&path);
+
+        match (img_res, txt_res) {
+            // Novel archive with cover image + many text chapters -> open Text Viewer
+            (Ok(img_arc), Ok(txt_arc)) if txt_arc.len() > img_arc.len() => {
+                self.open_text_archive_container(txt_arc);
+            }
+            (Ok(archive), _) => {
                 let saved = self.bookmarks.find_last_position(archive.root_path()).cloned();
                 let (start_index, resumed) = match saved {
-                    Some(bm) if bm.page_index > 0 && bm.page_index < archive.len() => {
+                    Some(bm) if !bm.is_text && bm.page_index > 0 && bm.page_index < archive.len() => {
                         (bm.page_index, true)
                     }
                     _ => (0, false),
@@ -526,6 +809,7 @@ impl KkulPixApp {
                 let name = archive.display_name();
                 let count = archive.len();
                 self.mode = AppMode::Viewer;
+                self.last_viewer_was_text = false;
                 self.set_container(Arc::new(archive), start_index, false);
                 if resumed {
                     self.show_toast(format!(
@@ -537,7 +821,10 @@ impl KkulPixApp {
                     self.show_toast(format!("Archive: {name} ({count} images)"));
                 }
             }
-            Err(err) => {
+            (Err(_), Ok(txt_arc)) => {
+                self.open_text_archive_container(txt_arc);
+            }
+            (Err(err), Err(_)) => {
                 tracing::warn!("Could not open archive {}: {err}", path.display());
                 self.show_toast(format!("Cannot open archive: {err}"));
             }
@@ -572,14 +859,48 @@ impl KkulPixApp {
                 self.update_window_title();
                 self.request_redraw();
             }
+            AppMode::TextViewer => {
+                self.record_current_auto_bookmark();
+                if let Some(ref container) = self.text_viewer.container {
+                    match container.kind() {
+                        ContainerKind::Folder => {
+                            let cur_path = container
+                                .entries()
+                                .get(self.text_viewer.current_index)
+                                .map(|e| e.path.clone());
+                            let dir = container.root_path().to_path_buf();
+                            self.browser.navigate_to(dir, cur_path.as_deref());
+                        }
+                        ContainerKind::Archive => {
+                            let archive_path = container.root_path().to_path_buf();
+                            if let Some(parent) = archive_path.parent() {
+                                self.browser
+                                    .navigate_to(parent.to_path_buf(), Some(&archive_path));
+                            }
+                        }
+                    }
+                }
+                self.mode = AppMode::Browser;
+                self.update_window_title();
+                self.request_redraw();
+            }
             AppMode::Browser => {
-                if self.container.is_some() {
+                if self.last_viewer_was_text && self.text_viewer.has_document() {
+                    self.mode = AppMode::TextViewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.container.is_some() {
                     self.mode = AppMode::Viewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.text_viewer.has_document() {
+                    self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
                 } else if let Some(act) = self.browser.activate_selected() {
                     match act {
                         BrowserAction::OpenImage(img_path) => self.open_image_file(img_path),
+                        BrowserAction::OpenText(txt_path) => self.open_text_file(txt_path),
                         BrowserAction::OpenArchive(arc_path) => self.open_archive_file(arc_path),
                         _ => {}
                     }
@@ -592,7 +913,11 @@ impl KkulPixApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        let Some(ref container) = self.container else {
+        let active_container = match self.mode {
+            AppMode::TextViewer => self.text_viewer.container.as_ref(),
+            _ => self.container.as_ref(),
+        };
+        let Some(container) = active_container else {
             self.image_list.close();
             return;
         };
@@ -606,7 +931,15 @@ impl KkulPixApp {
             Key::Named(NamedKey::Enter) => {
                 let target = self.image_list.selected_index;
                 self.image_list.close();
-                self.navigate_to(target);
+                if self.mode == AppMode::TextViewer {
+                    let enc = self.config.text_viewer.encoding;
+                    if self.text_viewer.go_to_chapter(target, 0, enc) {
+                        self.record_current_auto_bookmark();
+                        self.update_window_title();
+                    }
+                } else {
+                    self.navigate_to(target);
+                }
                 self.request_redraw();
             }
             Key::Named(NamedKey::ArrowDown) => {
@@ -632,6 +965,217 @@ impl KkulPixApp {
             Key::Named(NamedKey::End) if !self.image_list.filter_focused => {
                 self.image_list.select_edge(entries, true);
                 self.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_text_viewer_key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let cmd = self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+
+        if let Key::Character(ref s) = event.logical_key {
+            match s.to_ascii_lowercase().as_str() {
+                "q" | "w" if cmd => {
+                    self.persist_state_on_exit();
+                    event_loop.exit();
+                    return;
+                }
+                "o" if cmd => {
+                    if let Some(path) = hv_platform_macos::open_image_dialog() {
+                        self.open_path(path);
+                    }
+                    return;
+                }
+                "=" | "+" if cmd => {
+                    self.config.text_viewer.font_size =
+                        (self.config.text_viewer.font_size + 1.0).clamp(12.0, 36.0);
+                    let _ = self.config.save();
+                    self.show_toast(format!(
+                        "글자 크기: {:.0} pt",
+                        self.config.text_viewer.font_size
+                    ));
+                    return;
+                }
+                "-" if cmd => {
+                    self.config.text_viewer.font_size =
+                        (self.config.text_viewer.font_size - 1.0).clamp(12.0, 36.0);
+                    let _ = self.config.save();
+                    self.show_toast(format!(
+                        "글자 크기: {:.0} pt",
+                        self.config.text_viewer.font_size
+                    ));
+                    return;
+                }
+                "f" if !cmd => {
+                    self.toggle_browser();
+                    return;
+                }
+                "t" if !cmd => {
+                    self.text_viewer.show_settings = !self.text_viewer.show_settings;
+                    self.request_redraw();
+                    return;
+                }
+                "m" if !cmd => {
+                    self.config.text_viewer.reading_mode = match self.config.text_viewer.reading_mode
+                    {
+                        TextReadingMode::Paged => TextReadingMode::ContinuousScroll,
+                        TextReadingMode::ContinuousScroll => TextReadingMode::Paged,
+                    };
+                    let cur = self.text_viewer.current_byte_offset;
+                    self.text_viewer.seek_to_byte(cur);
+                    let _ = self.config.save();
+                    self.show_toast(format!(
+                        "읽기 방식: {}",
+                        self.config.text_viewer.reading_mode.label_ko()
+                    ));
+                    return;
+                }
+                "h" if !cmd => {
+                    self.text_viewer.ui_hidden = !self.text_viewer.ui_hidden;
+                    self.request_redraw();
+                    return;
+                }
+                "l" if !cmd => {
+                    if self.text_viewer.has_document() {
+                        if self.image_list.open {
+                            self.image_list.close();
+                        } else {
+                            self.image_list.open_at(self.text_viewer.current_index);
+                        }
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                "b" if !cmd => {
+                    if let Some(bm) = self.current_bookmark_entry() {
+                        let msg = format!(
+                            "북마크 저장: {} [{}/{}] ({:.1}%)",
+                            bm.entry_name,
+                            bm.page_index + 1,
+                            bm.total_pages,
+                            self.text_viewer.progress_percent()
+                        );
+                        self.bookmarks.add_manual_bookmark(bm);
+                        let _ = self.bookmarks.save();
+                        self.show_toast(msg);
+                    }
+                    return;
+                }
+                "]" if !cmd => {
+                    let enc = self.config.text_viewer.encoding;
+                    if self.text_viewer.next_chapter(enc) {
+                        self.record_current_auto_bookmark();
+                        self.update_window_title();
+                        self.request_redraw();
+                    } else {
+                        self.show_toast("마지막 회차입니다");
+                    }
+                    return;
+                }
+                "[" if !cmd => {
+                    let enc = self.config.text_viewer.encoding;
+                    if self.text_viewer.prev_chapter(enc) {
+                        self.record_current_auto_bookmark();
+                        self.update_window_title();
+                        self.request_redraw();
+                    } else {
+                        self.show_toast("첫 번째 회차입니다");
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::F3) => {
+                self.bookmarks_panel.open = !self.bookmarks_panel.open;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.text_viewer.show_settings {
+                    self.text_viewer.show_settings = false;
+                    self.request_redraw();
+                } else {
+                    self.toggle_browser();
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.text_viewer.ui_hidden = !self.text_viewer.ui_hidden;
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::ArrowRight) if shift => {
+                let enc = self.config.text_viewer.encoding;
+                if self.text_viewer.next_chapter(enc) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) if shift => {
+                let enc = self.config.text_viewer.encoding;
+                if self.text_viewer.prev_chapter(enc) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::Space | NamedKey::ArrowRight | NamedKey::PageDown) => {
+                if self.text_viewer.page_forward(&self.config.text_viewer) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp | NamedKey::Backspace) => {
+                if self.text_viewer.page_backward(&self.config.text_viewer) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if self.config.text_viewer.reading_mode == TextReadingMode::ContinuousScroll {
+                    let _ = self
+                        .text_viewer
+                        .scroll_by_pixels(90.0, &self.config.text_viewer);
+                    self.request_redraw();
+                } else if self.text_viewer.page_forward(&self.config.text_viewer) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if self.config.text_viewer.reading_mode == TextReadingMode::ContinuousScroll {
+                    let _ = self
+                        .text_viewer
+                        .scroll_by_pixels(-90.0, &self.config.text_viewer);
+                    self.request_redraw();
+                } else if self.text_viewer.page_backward(&self.config.text_viewer) {
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                self.text_viewer.seek_to_byte(0);
+                self.record_current_auto_bookmark();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(total) = self.text_viewer.doc.as_ref().map(|d| d.total_bytes()) {
+                    let near_end = total.saturating_sub(2048);
+                    self.text_viewer.seek_to_byte(near_end);
+                    self.record_current_auto_bookmark();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
             }
             _ => {}
         }
@@ -719,6 +1263,7 @@ impl KkulPixApp {
             Key::Named(NamedKey::Enter | NamedKey::Space) => {
                 match self.browser.activate_selected() {
                     Some(BrowserAction::OpenImage(img_path)) => self.open_image_file(img_path),
+                    Some(BrowserAction::OpenText(txt_path)) => self.open_text_file(txt_path),
                     Some(BrowserAction::OpenArchive(arc_path)) => self.open_archive_file(arc_path),
                     _ => {
                         self.update_window_title();
@@ -732,8 +1277,16 @@ impl KkulPixApp {
                 self.request_redraw();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.container.is_some() {
+                if self.last_viewer_was_text && self.text_viewer.has_document() {
+                    self.mode = AppMode::TextViewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.container.is_some() {
                     self.mode = AppMode::Viewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.text_viewer.has_document() {
+                    self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
                 } else {
@@ -1088,6 +1641,32 @@ impl KkulPixApp {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| self.browser.current_dir.display().to_string());
             window.set_title(&format!("{folder_name} — KkulPix"));
+            return;
+        }
+        if self.mode == AppMode::TextViewer {
+            if let Some(ref container) = self.text_viewer.container {
+                let name = self.text_viewer.current_entry_name().unwrap_or("Text");
+                let pct = self.text_viewer.progress_percent();
+                let enc = self
+                    .text_viewer
+                    .active_encoding()
+                    .map(|e| e.label())
+                    .unwrap_or("UTF-8");
+                if container.len() > 1 {
+                    window.set_title(&format!(
+                        "[{}/{}] {} ({:.1}%, {}) — KkulPix",
+                        self.text_viewer.current_index + 1,
+                        container.len(),
+                        name,
+                        pct,
+                        enc
+                    ));
+                } else {
+                    window.set_title(&format!("{name} ({pct:.1}%, {enc}) — KkulPix"));
+                }
+            } else {
+                window.set_title("Text Viewer — KkulPix");
+            }
             return;
         }
         let Some(ref folder) = self.container else {
@@ -1852,16 +2431,17 @@ impl KkulPixApp {
 
         let mut ui_action: Option<AppAction> = None;
         let mut browser_action: Option<BrowserAction> = None;
+        let mut text_actions: Vec<TextViewerAction> = Vec::new();
         let mut image_list_action: Option<ImageListAction> = None;
         let mut bookmark_action: Option<BookmarkPanelAction> = None;
 
         let egui_output = match self.mode {
             AppMode::Browser => {
                 let prev_dir = self.browser.current_dir.clone();
-                let has_active_image = self.container.is_some();
+                let has_active_viewer = self.container.is_some() || self.text_viewer.has_document();
                 let toast_ref = self.toast.as_ref();
                 let out = self.egui_ctx.run_ui(raw_input, |ui| {
-                    browser_action = self.browser.show(ui, has_active_image);
+                    browser_action = self.browser.show(ui, has_active_viewer);
                     bookmark_action = self.bookmarks_panel.show(ui.ctx(), &self.bookmarks);
 
                     // Show toast notifications in File Manager mode too
@@ -1895,6 +2475,55 @@ impl KkulPixApp {
                     self.update_window_title();
                 }
                 out
+            }
+            AppMode::TextViewer => {
+                let toast_ref = self.toast.as_ref();
+                let text_cfg = &mut self.config.text_viewer;
+                let text_viewer = &mut self.text_viewer;
+                let image_list = &mut self.image_list;
+                let bookmarks_panel = &mut self.bookmarks_panel;
+                let bookmarks = &self.bookmarks;
+
+                self.egui_ctx.run_ui(raw_input, |ui| {
+                    text_actions = text_viewer.show(ui, text_cfg);
+                    if let Some(ref tc) = text_viewer.container {
+                        let cname = tc.display_name();
+                        image_list_action = image_list.show(
+                            ui.ctx(),
+                            &cname,
+                            tc.kind(),
+                            tc.entries(),
+                            text_viewer.current_index,
+                        );
+                    }
+                    bookmark_action = bookmarks_panel.show(ui.ctx(), bookmarks);
+
+                    if let Some(toast) = toast_ref
+                        && Instant::now() < toast.expires_at
+                    {
+                        egui::Area::new(egui::Id::unique("text_toast_overlay"))
+                            .anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::new(0.0, -56.0))
+                            .order(egui::Order::Tooltip)
+                            .interactable(false)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(20, 22, 28, 240))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(84, 90, 110),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(14, 7))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&toast.text)
+                                                .color(egui::Color32::WHITE)
+                                                .size(12.5),
+                                        );
+                                    });
+                            });
+                    }
+                })
             }
             AppMode::Viewer => {
                 let entry = self
@@ -2034,9 +2663,48 @@ impl KkulPixApp {
         if let Some(act) = ui_action {
             self.handle_action(act, event_loop);
         }
+        for t_act in text_actions {
+            match t_act {
+                TextViewerAction::OpenBrowser => self.toggle_browser(),
+                TextViewerAction::OpenChapterList => {
+                    if self.text_viewer.has_document() {
+                        self.image_list.open_at(self.text_viewer.current_index);
+                        self.request_redraw();
+                    }
+                }
+                TextViewerAction::AddBookmark => {
+                    if let Some(bm) = self.current_bookmark_entry() {
+                        let msg = format!(
+                            "북마크 저장: {} [{}/{}] ({:.1}%)",
+                            bm.entry_name,
+                            bm.page_index + 1,
+                            bm.total_pages,
+                            self.text_viewer.progress_percent()
+                        );
+                        self.bookmarks.add_manual_bookmark(bm);
+                        let _ = self.bookmarks.save();
+                        self.show_toast(msg);
+                    }
+                }
+                TextViewerAction::ConfigChanged => {
+                    if let Err(err) = self.config.save() {
+                        tracing::warn!("Failed to save text viewer config: {err}");
+                    }
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+                TextViewerAction::PositionChanged => {
+                    self.record_current_auto_bookmark_throttled();
+                    self.update_window_title();
+                    self.request_redraw();
+                }
+                TextViewerAction::Toast(msg) => self.show_toast(msg),
+            }
+        }
         if let Some(b_act) = browser_action {
             match b_act {
                 BrowserAction::OpenImage(path) => self.open_image_file(path),
+                BrowserAction::OpenText(path) => self.open_text_file(path),
                 BrowserAction::OpenArchive(path) => self.open_archive_file(path),
                 BrowserAction::CloseToViewer => self.toggle_browser(),
                 BrowserAction::OpenNativeDialog => {
@@ -2053,7 +2721,16 @@ impl KkulPixApp {
             match list_act {
                 ImageListAction::JumpTo(idx) => {
                     self.image_list.close();
-                    self.navigate_to(idx);
+                    if self.mode == AppMode::TextViewer {
+                        let enc = self.config.text_viewer.encoding;
+                        if self.text_viewer.go_to_chapter(idx, 0, enc) {
+                            self.record_current_auto_bookmark();
+                            self.update_window_title();
+                            self.request_redraw();
+                        }
+                    } else {
+                        self.navigate_to(idx);
+                    }
                 }
                 ImageListAction::Close => {
                     self.image_list.close();
@@ -2243,10 +2920,14 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                         self.bookmarks_panel.open = false;
                         self.request_redraw();
                     }
-                } else if self.mode == AppMode::Viewer && self.image_list.open {
+                } else if matches!(self.mode, AppMode::Viewer | AppMode::TextViewer)
+                    && self.image_list.open
+                {
                     self.handle_image_list_key_event(&event);
                 } else if self.mode == AppMode::Browser {
                     self.handle_browser_key_event(&event, event_loop);
+                } else if self.mode == AppMode::TextViewer {
+                    self.handle_text_viewer_key_event(&event, event_loop);
                 } else if let Some(action) = map_key_event(&event, self.modifiers) {
                     self.handle_action(action, event_loop);
                 }
@@ -2278,7 +2959,7 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.mode == AppMode::Browser
+                if matches!(self.mode, AppMode::Browser | AppMode::TextViewer)
                     || self.image_list.open
                     || self.bookmarks_panel.open
                     || egui_consumed
@@ -2324,8 +3005,55 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 if self.mode == AppMode::Browser
                     || self.image_list.open
                     || self.bookmarks_panel.open
-                    || egui_consumed
                 {
+                    return;
+                }
+                if self.mode == AppMode::TextViewer {
+                    if self.text_viewer.show_settings {
+                        return;
+                    }
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * 54.0,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                    };
+                    if dy.abs() < 0.01 {
+                        return;
+                    }
+                    if self.modifiers.super_key() || self.modifiers.control_key() {
+                        let step = if dy > 0.0 { 1.0 } else { -1.0 };
+                        self.config.text_viewer.font_size =
+                            (self.config.text_viewer.font_size + step).clamp(12.0, 36.0);
+                        let _ = self.config.save();
+                        self.request_redraw();
+                    } else if self.config.text_viewer.reading_mode
+                        == TextReadingMode::ContinuousScroll
+                    {
+                        let _ = self
+                            .text_viewer
+                            .scroll_by_pixels(-dy, &self.config.text_viewer);
+                        self.request_redraw();
+                    } else {
+                        self.wheel_accum += dy;
+                        let threshold = 36.0;
+                        if self.wheel_accum <= -threshold {
+                            self.wheel_accum = 0.0;
+                            if self.text_viewer.page_forward(&self.config.text_viewer) {
+                                self.record_current_auto_bookmark();
+                                self.update_window_title();
+                                self.request_redraw();
+                            }
+                        } else if self.wheel_accum >= threshold {
+                            self.wheel_accum = 0.0;
+                            if self.text_viewer.page_backward(&self.config.text_viewer) {
+                                self.record_current_auto_bookmark();
+                                self.update_window_title();
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                    return;
+                }
+                if egui_consumed {
                     return;
                 }
                 let dy = match delta {
@@ -2378,7 +3106,7 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if self.mode == AppMode::Browser
+                if matches!(self.mode, AppMode::Browser | AppMode::TextViewer)
                     || self.image_list.open
                     || self.bookmarks_panel.open
                     || egui_consumed

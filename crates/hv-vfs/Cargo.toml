@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 hv-core.workspace = true
+hv-text.workspace = true
 alphanumeric-sort.workspace = true
 zip.workspace = true
 unrar.workspace = true

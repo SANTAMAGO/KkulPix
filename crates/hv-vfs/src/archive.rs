@@ -2,8 +2,9 @@ use crate::container::{
     DEFAULT_MAX_COVER_BYTES, DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError,
     read_bounded,
 };
-use crate::supported::is_archive_image_entry;
+use crate::supported::{is_archive_image_entry, is_archive_text_entry};
 use hv_core::{ContainerKind, ImageEntry};
+use hv_text::{DetectedEncoding, decode_bytes};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -93,12 +94,43 @@ impl SolidBuffer {
     }
 }
 
-/// Virtual container reading images directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR archives
-/// without extracting files to disk, enforcing strict per-entry, streaming, and decoder memory limits.
+/// Entry filter mode for `ArchiveContainer`: image archives vs text/web-novel archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveContentKind {
+    Images,
+    Texts,
+}
+
+impl ArchiveContentKind {
+    #[inline]
+    pub fn matches(self, entry_name: &str) -> bool {
+        match self {
+            Self::Images => is_archive_image_entry(entry_name),
+            Self::Texts => is_archive_text_entry(entry_name),
+        }
+    }
+}
+
+/// Decodes a raw ZIP entry name, preferring UTF-8 and falling back to CP949 (for Korean Windows ZIPs).
+fn decode_zip_entry_name(entry: &zip::read::ZipFile<'_, File>) -> String {
+    if let Ok(utf8) = entry.name() {
+        return utf8.into_owned();
+    }
+    let raw = entry.name_raw();
+    if let Ok(s) = std::str::from_utf8(raw) {
+        s.to_owned()
+    } else {
+        decode_bytes(raw, DetectedEncoding::Cp949)
+    }
+}
+
+/// Virtual container reading images or text chapters directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR
+/// archives without extracting files to disk, enforcing strict per-entry, streaming, and decoder memory limits.
 pub struct ArchiveContainer {
     archive_path: PathBuf,
     entries: Vec<ImageEntry>,
     backend: ArchiveBackend,
+    content_kind: ArchiveContentKind,
     max_entry_bytes: usize,
     max_solid_bytes: usize,
 }
@@ -107,6 +139,17 @@ impl ArchiveContainer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VfsError> {
         Self::open_with_full_limits(
             path,
+            DEFAULT_MAX_ENTRY_BYTES,
+            DEFAULT_MAX_SOLID_BUFFER_BYTES,
+            DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
+        )
+    }
+
+    /// Opens an archive in Text Viewer mode, indexing natural-sorted text entries (e.g. `1화.txt`, `2화.txt`, `10화.txt`).
+    pub fn open_texts(path: impl AsRef<Path>) -> Result<Self, VfsError> {
+        Self::open_kind_with_full_limits(
+            path,
+            ArchiveContentKind::Texts,
             DEFAULT_MAX_ENTRY_BYTES,
             DEFAULT_MAX_SOLID_BUFFER_BYTES,
             DEFAULT_MAX_7Z_MEMORY_LIMIT_KB,
@@ -132,6 +175,22 @@ impl ArchiveContainer {
         max_solid_bytes: usize,
         max_7z_mem_limit_kb: usize,
     ) -> Result<Self, VfsError> {
+        Self::open_kind_with_full_limits(
+            path,
+            ArchiveContentKind::Images,
+            max_entry_bytes,
+            max_solid_bytes,
+            max_7z_mem_limit_kb,
+        )
+    }
+
+    pub fn open_kind_with_full_limits(
+        path: impl AsRef<Path>,
+        content_kind: ArchiveContentKind,
+        max_entry_bytes: usize,
+        max_solid_bytes: usize,
+        max_7z_mem_limit_kb: usize,
+    ) -> Result<Self, VfsError> {
         let path = path.as_ref();
         if !path.exists() {
             return Err(VfsError::NotFound(path.display().to_string()));
@@ -142,20 +201,28 @@ impl ArchiveContainer {
         })?;
 
         match format {
-            ArchiveFormat::Zip => Self::open_zip(canonical, max_entry_bytes, max_solid_bytes),
-            ArchiveFormat::Rar => Self::open_rar(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::Zip => {
+                Self::open_zip(canonical, content_kind, max_entry_bytes, max_solid_bytes)
+            }
+            ArchiveFormat::Rar => {
+                Self::open_rar(canonical, content_kind, max_entry_bytes, max_solid_bytes)
+            }
             ArchiveFormat::SevenZ => Self::open_sevenz(
                 canonical,
+                content_kind,
                 max_entry_bytes,
                 max_solid_bytes,
                 max_7z_mem_limit_kb,
             ),
-            ArchiveFormat::Tar => Self::open_tar(canonical, max_entry_bytes, max_solid_bytes),
+            ArchiveFormat::Tar => {
+                Self::open_tar(canonical, content_kind, max_entry_bytes, max_solid_bytes)
+            }
         }
     }
 
     fn open_zip(
         path: PathBuf,
+        content_kind: ArchiveContentKind,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
     ) -> Result<Self, VfsError> {
@@ -169,11 +236,8 @@ impl ArchiveContainer {
             let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
-            let name = entry
-                .name()
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
-            if is_archive_image_entry(&name) {
+            let name = decode_zip_entry_name(&entry);
+            if content_kind.matches(&name) {
                 items.push((name, idx, entry.size()));
             }
         }
@@ -203,6 +267,7 @@ impl ArchiveContainer {
                 archive: Mutex::new(archive),
                 zip_indices,
             },
+            content_kind,
             max_entry_bytes,
             max_solid_bytes,
         })
@@ -210,6 +275,7 @@ impl ArchiveContainer {
 
     fn open_rar(
         path: PathBuf,
+        content_kind: ArchiveContentKind,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
     ) -> Result<Self, VfsError> {
@@ -229,7 +295,7 @@ impl ArchiveContainer {
                     let entry = header.entry();
                     let name = entry.filename.to_string_lossy().into_owned();
                     let size = entry.unpacked_size;
-                    if !entry.is_directory() && is_archive_image_entry(&name) {
+                    if !entry.is_directory() && content_kind.matches(&name) {
                         items.push((name, size));
                     }
                     open_archive = header
@@ -267,6 +333,7 @@ impl ArchiveContainer {
                 inner_names,
                 buffered: Mutex::new(SolidBuffer::default()),
             },
+            content_kind,
             max_entry_bytes,
             max_solid_bytes,
         })
@@ -274,6 +341,7 @@ impl ArchiveContainer {
 
     fn open_sevenz(
         path: PathBuf,
+        content_kind: ArchiveContentKind,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
         max_7z_mem_limit_kb: usize,
@@ -298,7 +366,7 @@ impl ArchiveContainer {
             .files
             .iter()
             .take(MAX_ARCHIVE_ENTRIES)
-            .filter(|f| !f.is_directory && is_archive_image_entry(&f.name))
+            .filter(|f| !f.is_directory && content_kind.matches(&f.name))
             .map(|f| (f.name.clone(), f.size))
             .collect();
 
@@ -331,6 +399,7 @@ impl ArchiveContainer {
                 #[cfg(test)]
                 last_visited: std::sync::atomic::AtomicUsize::new(0),
             },
+            content_kind,
             max_entry_bytes,
             max_solid_bytes,
         })
@@ -338,6 +407,7 @@ impl ArchiveContainer {
 
     fn open_tar(
         path: PathBuf,
+        content_kind: ArchiveContentKind,
         max_entry_bytes: usize,
         max_solid_bytes: usize,
     ) -> Result<Self, VfsError> {
@@ -359,7 +429,7 @@ impl ArchiveContainer {
             }
             let Ok(path_cow) = entry.path() else { continue };
             let name = path_cow.to_string_lossy().into_owned();
-            if is_archive_image_entry(&name) {
+            if content_kind.matches(&name) {
                 items.push((name, entry.raw_file_position(), entry.size()));
             }
         }
@@ -390,6 +460,7 @@ impl ArchiveContainer {
                 file: Mutex::new(seek_file),
                 ranges,
             },
+            content_kind,
             max_entry_bytes,
             max_solid_bytes,
         })
@@ -466,6 +537,7 @@ impl ImageContainer for ArchiveContainer {
                 let batch = rar_stream::read_rar_entry_bounded(
                     archive_path,
                     target_name,
+                    self.content_kind,
                     max_entry,
                     max_solid,
                 )?;
@@ -536,10 +608,10 @@ impl ImageContainer for ArchiveContainer {
                         visited_count += 1;
                     }
                     let is_target = entry.name == *target_name;
-                    let is_img = is_archive_image_entry(&entry.name);
+                    let is_matching = self.content_kind.matches(&entry.name);
                     let remaining_solid = max_solid.saturating_sub(batch_bytes);
                     let can_buffer = buffer_siblings
-                        && is_img
+                        && is_matching
                         && entry.size <= max_entry as u64
                         && entry.size <= remaining_solid as u64;
 
@@ -628,7 +700,7 @@ impl ImageContainer for ArchiveContainer {
 /// and a `UCM_PROCESSDATA` callback that returns `-1` to abort UnRAR mid-stream the instant
 /// decompressed output exceeds `max_bytes`.
 mod rar_stream {
-    use super::is_archive_image_entry;
+    use super::ArchiveContentKind;
     use crate::container::VfsError;
     use std::ffi::c_int;
     use std::path::Path;
@@ -778,6 +850,7 @@ mod rar_stream {
     pub(super) fn read_rar_entry_bounded(
         archive_path: &Path,
         target_name: &str,
+        content_kind: ArchiveContentKind,
         max_entry: usize,
         max_solid: usize,
     ) -> Result<RarReadBatch, VfsError> {
@@ -801,7 +874,7 @@ mod rar_stream {
             let unpacked = ((header.unp_size_high as u64) << 32) | (header.unp_size as u64);
             let is_dir = (header.flags & unrar_sys::RHDF_DIRECTORY) != 0;
             let is_target = name == target_name;
-            let is_img = !is_dir && is_archive_image_entry(&name);
+            let is_matching = !is_dir && content_kind.matches(&name);
 
             if is_target && unpacked > max_entry as u64 {
                 return Err(VfsError::LimitExceeded {
@@ -811,7 +884,7 @@ mod rar_stream {
             }
 
             let remaining_solid = max_solid.saturating_sub(batch_bytes);
-            let can_buffer = is_img
+            let can_buffer = is_matching
                 && unpacked <= max_entry as u64
                 && unpacked <= remaining_solid as u64;
 
@@ -1537,5 +1610,59 @@ mod tests {
         assert_eq!(tight.read_bytes(1).unwrap().as_ref(), small.as_slice());
 
         let _ = std::fs::remove_file(&tar_path);
+    }
+
+    #[test]
+    fn opens_text_chapters_directly_from_zip_and_7z_in_korean_natural_order() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("hv_zip_novel_test_{nanos}.zip"));
+        let sz_path = std::env::temp_dir().join(format!("hv_7z_novel_test_{nanos}.7z"));
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+
+            zw.start_file("10화.txt", opts).unwrap();
+            zw.write_all("열 번째 이야기".as_bytes()).unwrap();
+            zw.start_file("2화.txt", opts).unwrap();
+            zw.write_all("두 번째 이야기".as_bytes()).unwrap();
+            zw.start_file("1화.txt", opts).unwrap();
+            zw.write_all("첫 번째 이야기".as_bytes()).unwrap();
+            zw.start_file("cover.jpg", opts).unwrap();
+            zw.write_all(b"jpeg-bytes").unwrap();
+            zw.start_file("__MACOSX/._1화.txt", opts).unwrap();
+            zw.write_all(b"junk").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let zip_texts = ArchiveContainer::open_texts(&zip_path).unwrap();
+        let zip_names: Vec<&str> = zip_texts.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(zip_names, vec!["1화.txt", "2화.txt", "10화.txt"]);
+        assert_eq!(
+            zip_texts.read_bytes(0).unwrap().as_ref(),
+            "첫 번째 이야기".as_bytes()
+        );
+        assert_eq!(
+            zip_texts.read_bytes(2).unwrap().as_ref(),
+            "열 번째 이야기".as_bytes()
+        );
+
+        let sz_bytes = build_minimal_7z(&[
+            ("제10화.txt", "십화".as_bytes()),
+            ("제2화.txt", "이화".as_bytes()),
+            ("제1화.txt", "일화".as_bytes()),
+        ]);
+        std::fs::write(&sz_path, sz_bytes).unwrap();
+        let sz_texts = ArchiveContainer::open_texts(&sz_path).unwrap();
+        let sz_names: Vec<&str> = sz_texts.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(sz_names, vec!["제1화.txt", "제2화.txt", "제10화.txt"]);
+        assert_eq!(sz_texts.read_bytes(1).unwrap().as_ref(), "이화".as_bytes());
+
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_file(&sz_path);
     }
 }

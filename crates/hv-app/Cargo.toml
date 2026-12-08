@@ -11,6 +11,7 @@ path = "src/main.rs"
 hv-core.workspace = true
 hv-vfs.workspace = true
 hv-decoder.workspace = true
+hv-text.workspace = true
 hv-cache.workspace = true
 hv-renderer.workspace = true
 hv-platform-macos.workspace = true

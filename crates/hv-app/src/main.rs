@@ -2,6 +2,7 @@ mod app;
 mod browser;
 mod keymap;
 mod overlays;
+mod text_viewer;
 mod ui;
 
 use app::{KkulPixApp, UserEvent};

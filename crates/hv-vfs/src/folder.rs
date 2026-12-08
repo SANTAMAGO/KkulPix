@@ -1,5 +1,5 @@
 use crate::container::{DEFAULT_MAX_ENTRY_BYTES, ImageBytes, ImageContainer, VfsError, read_bounded};
-use crate::supported::is_supported_image;
+use crate::supported::{is_supported_image, is_supported_text};
 use hv_core::{ContainerKind, ImageEntry};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -19,10 +19,24 @@ impl FolderContainer {
         Self::open_from_path_with_limit(path, DEFAULT_MAX_ENTRY_BYTES)
     }
 
+    /// Opens a folder of natural-sorted text chapters (e.g. `1화.txt`, `2화.txt`, `10화.txt`),
+    /// returning `(FolderContainer, initial_index)`.
+    pub fn open_texts_from_path(path: impl AsRef<Path>) -> Result<(Self, usize), VfsError> {
+        Self::open_filtered(path, DEFAULT_MAX_ENTRY_BYTES, is_supported_text)
+    }
+
     /// Opens a folder with a custom maximum per-file read byte limit.
     pub fn open_from_path_with_limit(
         path: impl AsRef<Path>,
         max_entry_bytes: usize,
+    ) -> Result<(Self, usize), VfsError> {
+        Self::open_filtered(path, max_entry_bytes, is_supported_image)
+    }
+
+    fn open_filtered(
+        path: impl AsRef<Path>,
+        max_entry_bytes: usize,
+        predicate: fn(&Path) -> bool,
     ) -> Result<(Self, usize), VfsError> {
         let path = path.as_ref();
         if !path.exists() {
@@ -40,12 +54,12 @@ impl FolderContainer {
             (parent, Some(canonical))
         };
 
-        let mut entries = scan_directory(&root_dir)?;
+        let mut entries = scan_directory_filtered(&root_dir, predicate)?;
         if entries.is_empty() {
             return Err(VfsError::EmptyContainer(root_dir.display().to_string()));
         }
 
-        // Natural sort: 1.jpg < 2.jpg < 10.jpg (matching Finder & KkulPix)
+        // Natural sort: 1화.txt < 2화.txt < 10화.txt and 1.jpg < 2.jpg < 10.jpg
         entries.sort_by(|a, b| alphanumeric_sort::compare_str(&a.name, &b.name));
 
         let initial_index = target_file
@@ -122,12 +136,15 @@ impl ImageContainer for FolderContainer {
     }
 }
 
-pub(crate) fn scan_directory(dir: &Path) -> Result<Vec<ImageEntry>, VfsError> {
+fn scan_directory_filtered(
+    dir: &Path,
+    predicate: fn(&Path) -> bool,
+) -> Result<Vec<ImageEntry>, VfsError> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(dir)? {
         let Ok(dir_entry) = item else { continue };
         let path = dir_entry.path();
-        if !is_supported_image(&path) {
+        if !predicate(&path) {
             continue;
         }
         let Ok(metadata) = dir_entry.metadata() else {
@@ -214,6 +231,27 @@ mod tests {
             container.read_bytes(1),
             Err(VfsError::LimitExceeded { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_folder_sorts_korean_web_novel_chapters_naturally() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hv_vfs_text_chapters_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for name in ["10화.txt", "2화.txt", "1화.txt", "100화.txt", "표지.jpg", ".hidden.txt"] {
+            std::fs::write(dir.join(name), b"chapter body").unwrap();
+        }
+
+        let (container, idx) = FolderContainer::open_texts_from_path(dir.join("2화.txt")).unwrap();
+        let names: Vec<&str> = container.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["1화.txt", "2화.txt", "10화.txt", "100화.txt"]);
+        assert_eq!(idx, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

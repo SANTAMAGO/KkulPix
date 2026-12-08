@@ -1,5 +1,5 @@
 use crate::container::VfsError;
-use crate::supported::{is_supported_archive, is_supported_image};
+use crate::supported::{is_supported_archive, is_supported_image, is_supported_text};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -8,6 +8,7 @@ pub enum BrowserEntryKind {
     Directory,
     Archive,
     Image,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +54,7 @@ pub fn list_directory(
     let mut dirs = Vec::new();
     let mut archives = Vec::new();
     let mut images = Vec::new();
+    let mut texts = Vec::new();
 
     for item in std::fs::read_dir(dir)? {
         let Ok(dir_entry) = item else { continue };
@@ -89,15 +91,25 @@ pub fn list_directory(
                 file_size: meta.len(),
                 modified: meta.modified().ok(),
             });
+        } else if meta.is_file() && is_supported_text(&path) {
+            texts.push(BrowserEntry {
+                name,
+                path,
+                kind: BrowserEntryKind::Text,
+                file_size: meta.len(),
+                modified: meta.modified().ok(),
+            });
         }
     }
 
     sort_entries(&mut dirs, sort);
     sort_entries(&mut archives, sort);
     sort_entries(&mut images, sort);
+    sort_entries(&mut texts, sort);
 
     dirs.extend(archives);
     dirs.extend(images);
+    dirs.extend(texts);
     Ok(dirs)
 }
 
@@ -142,7 +154,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub_2")).unwrap();
         std::fs::write(dir.join("10.jpg"), b"123456").unwrap();
         std::fs::write(dir.join("2.png"), b"12").unwrap();
-        std::fs::write(dir.join("readme.txt"), b"ignored").unwrap();
+        std::fs::write(dir.join("10화.txt"), b"chapter 10").unwrap();
+        std::fs::write(dir.join("2화.txt"), b"chapter 2").unwrap();
+        std::fs::write(dir.join("1화.txt"), b"chapter 1").unwrap();
+        std::fs::write(dir.join("unknown.bin"), b"ignored").unwrap();
 
         let entries = list_directory(&dir, false, BrowserSort::NameAsc).unwrap();
         let summary: Vec<(&str, BrowserEntryKind)> = entries
@@ -157,6 +172,9 @@ mod tests {
                 ("sub_10", BrowserEntryKind::Directory),
                 ("2.png", BrowserEntryKind::Image),
                 ("10.jpg", BrowserEntryKind::Image),
+                ("1화.txt", BrowserEntryKind::Text),
+                ("2화.txt", BrowserEntryKind::Text),
+                ("10화.txt", BrowserEntryKind::Text),
             ]
         );
 

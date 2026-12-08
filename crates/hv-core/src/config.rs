@@ -13,6 +13,133 @@ pub enum WheelBehavior {
     Zoom,
 }
 
+/// Reading layout mode for the built-in Korean web-novel text viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextReadingMode {
+    /// Page-turning mode (clean line-aligned viewport pagination).
+    #[default]
+    Paged,
+    /// Continuous vertical scroll mode.
+    ContinuousScroll,
+}
+
+impl TextReadingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paged => "Paged",
+            Self::ContinuousScroll => "Scroll",
+        }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Paged => "페이지 넘김",
+            Self::ContinuousScroll => "연속 스크롤",
+        }
+    }
+}
+
+/// Font family presets backed by native macOS Korean system fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextFontFamily {
+    /// Apple SD Gothic Neo / AppleGothic (clean modern Sans-serif).
+    #[default]
+    SansSerif,
+    /// AppleMyungjo (book-style Korean Serif, popular for web novels).
+    Serif,
+    /// SF Mono / Menlo with Korean fallback (monospace).
+    Monospace,
+}
+
+impl TextFontFamily {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SansSerif => "Gothic (Apple SD)",
+            Self::Serif => "Myungjo (Serif)",
+            Self::Monospace => "Monospace",
+        }
+    }
+}
+
+/// Reading color theme for the text viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextTheme {
+    #[default]
+    Dark,
+    Sepia,
+    Light,
+    OledBlack,
+}
+
+impl TextTheme {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Sepia => "Sepia",
+            Self::Light => "Light",
+            Self::OledBlack => "OLED",
+        }
+    }
+}
+
+/// Encoding preference for text files (`Auto` detects UTF-8 / CP949 / EUC-KR / UTF-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextEncodingPreference {
+    #[default]
+    Auto,
+    Utf8,
+    Cp949,
+    EucKr,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncodingPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Utf8 => "UTF-8",
+            Self::Cp949 => "CP949",
+            Self::EucKr => "EUC-KR",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// Persisted typography, layout, theme, and reading preferences for the text viewer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextViewerConfig {
+    pub reading_mode: TextReadingMode,
+    pub font_family: TextFontFamily,
+    pub font_size: f32,
+    pub letter_spacing: f32,
+    pub line_height_multiplier: f32,
+    pub margin_horizontal: f32,
+    pub margin_vertical: f32,
+    pub max_column_width: f32,
+    pub theme: TextTheme,
+    pub encoding: TextEncodingPreference,
+}
+
+impl Default for TextViewerConfig {
+    fn default() -> Self {
+        Self {
+            reading_mode: TextReadingMode::Paged,
+            font_family: TextFontFamily::SansSerif,
+            font_size: 19.0,
+            letter_spacing: 0.4,
+            line_height_multiplier: 1.75,
+            margin_horizontal: 84.0,
+            margin_vertical: 44.0,
+            max_column_width: 820.0,
+            theme: TextTheme::Dark,
+            encoding: TextEncodingPreference::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -31,6 +158,7 @@ pub struct AppConfig {
     pub zoom_step_factor: f32,
     pub window_width: u32,
     pub window_height: u32,
+    pub text_viewer: TextViewerConfig,
 }
 
 impl Default for AppConfig {
@@ -51,6 +179,7 @@ impl Default for AppConfig {
             zoom_step_factor: 1.25,
             window_width: 1280,
             window_height: 840,
+            text_viewer: TextViewerConfig::default(),
         }
     }
 }
@@ -96,5 +225,41 @@ impl AppConfig {
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         let serialized = toml::to_string_pretty(self).unwrap_or_default();
         crate::atomic_write_file(path, serialized.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_viewer_config_roundtrips_and_defaults_for_legacy_toml() {
+        let mut cfg = AppConfig::default();
+        cfg.text_viewer.reading_mode = TextReadingMode::ContinuousScroll;
+        cfg.text_viewer.font_family = TextFontFamily::Serif;
+        cfg.text_viewer.font_size = 22.0;
+        cfg.text_viewer.letter_spacing = 1.6;
+        cfg.text_viewer.line_height_multiplier = 2.0;
+        cfg.text_viewer.margin_horizontal = 120.0;
+        cfg.text_viewer.margin_vertical = 60.0;
+        cfg.text_viewer.theme = TextTheme::Sepia;
+        cfg.text_viewer.encoding = TextEncodingPreference::Cp949;
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.text_viewer.reading_mode, TextReadingMode::ContinuousScroll);
+        assert_eq!(parsed.text_viewer.font_family, TextFontFamily::Serif);
+        assert!((parsed.text_viewer.font_size - 22.0).abs() < 0.01);
+        assert!((parsed.text_viewer.letter_spacing - 1.6).abs() < 0.01);
+        assert!((parsed.text_viewer.line_height_multiplier - 2.0).abs() < 0.01);
+        assert!((parsed.text_viewer.margin_horizontal - 120.0).abs() < 0.01);
+        assert_eq!(parsed.text_viewer.theme, TextTheme::Sepia);
+        assert_eq!(parsed.text_viewer.encoding, TextEncodingPreference::Cp949);
+
+        // Legacy v0.1.3 config without `[text_viewer]` must deserialize with defaults
+        let legacy: AppConfig = toml::from_str("window_width = 1440\nwindow_height = 900\n").unwrap();
+        assert_eq!(legacy.window_width, 1440);
+        assert_eq!(legacy.text_viewer.reading_mode, TextReadingMode::Paged);
+        assert_eq!(legacy.text_viewer.encoding, TextEncodingPreference::Auto);
     }
 }

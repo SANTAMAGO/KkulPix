@@ -4,6 +4,7 @@ members = [
     "crates/hv-core",
     "crates/hv-vfs",
     "crates/hv-decoder",
+    "crates/hv-text",
     "crates/hv-cache",
     "crates/hv-renderer",
     "crates/hv-platform-macos",
@@ -11,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["KkulPix Contributors"]
@@ -21,6 +22,7 @@ authors = ["KkulPix Contributors"]
 hv-core = { path = "crates/hv-core" }
 hv-vfs = { path = "crates/hv-vfs" }
 hv-decoder = { path = "crates/hv-decoder" }
+hv-text = { path = "crates/hv-text" }
 hv-cache = { path = "crates/hv-cache" }
 hv-renderer = { path = "crates/hv-renderer" }
 hv-platform-macos = { path = "crates/hv-platform-macos" }

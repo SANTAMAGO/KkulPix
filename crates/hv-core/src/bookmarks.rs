@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_LAST_POSITIONS: usize = 200;
 const MAX_MANUAL_BOOKMARKS: usize = 200;
 
-/// Saved reading position for a folder or archive container.
+/// Saved reading position for a folder or archive container (images or text chapters).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkEntry {
     pub container_path: PathBuf,
@@ -19,6 +19,12 @@ pub struct BookmarkEntry {
     pub total_pages: usize,
     pub layout_mode: PageLayoutMode,
     pub saved_at_unix: u64,
+    /// True when this bookmark belongs to the text viewer (folder or archive of TXT chapters).
+    #[serde(default)]
+    pub is_text: bool,
+    /// Exact byte offset inside the active text file for pinpoint position restore.
+    #[serde(default)]
+    pub text_byte_offset: u64,
 }
 
 impl BookmarkEntry {
@@ -149,6 +155,8 @@ mod tests {
             total_pages: 100,
             layout_mode: PageLayoutMode::DoubleRightToLeft,
             saved_at_unix: 1000,
+            is_text: false,
+            text_byte_offset: 0,
         });
         store.record_last_position(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -159,6 +167,8 @@ mod tests {
             total_pages: 100,
             layout_mode: PageLayoutMode::DoubleRightToLeft,
             saved_at_unix: 2000,
+            is_text: false,
+            text_byte_offset: 0,
         });
         store.add_manual_bookmark(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -169,6 +179,8 @@ mod tests {
             total_pages: 100,
             layout_mode: PageLayoutMode::DoubleRightToLeft,
             saved_at_unix: 2000,
+            is_text: false,
+            text_byte_offset: 0,
         });
 
         store.save_to(&path).unwrap();
@@ -180,6 +192,56 @@ mod tests {
             loaded.find_last_position(Path::new("/tmp/vol01.cbz")).unwrap().entry_name,
             "025.jpg"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn text_bookmark_roundtrips_byte_offset_and_loads_legacy_toml_without_text_fields() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hv_text_bookmarks_test_{nanos}.toml"));
+
+        let mut store = BookmarkStore::default();
+        store.record_last_position(BookmarkEntry {
+            container_path: PathBuf::from("/tmp/novel.zip"),
+            container_kind: ContainerKind::Archive,
+            display_name: "novel.zip".to_string(),
+            entry_name: "10화.txt".to_string(),
+            page_index: 9,
+            total_pages: 120,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 3000,
+            is_text: true,
+            text_byte_offset: 1_234_567,
+        });
+        store.save_to(&path).unwrap();
+
+        let loaded = BookmarkStore::load_from(&path);
+        let found = loaded.find_last_position(Path::new("/tmp/novel.zip")).unwrap();
+        assert!(found.is_text);
+        assert_eq!(found.entry_name, "10화.txt");
+        assert_eq!(found.page_index, 9);
+        assert_eq!(found.text_byte_offset, 1_234_567);
+
+        // Legacy TOML without `is_text` / `text_byte_offset` must still deserialize cleanly
+        let legacy_toml = r#"
+[[last_positions]]
+container_path = "/tmp/old.cbz"
+container_kind = "Archive"
+display_name = "old.cbz"
+entry_name = "005.jpg"
+page_index = 4
+total_pages = 30
+layout_mode = "Single"
+saved_at_unix = 1000
+"#;
+        let legacy: BookmarkStore = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(legacy.last_positions.len(), 1);
+        assert!(!legacy.last_positions[0].is_text);
+        assert_eq!(legacy.last_positions[0].text_byte_offset, 0);
 
         let _ = std::fs::remove_file(&path);
     }

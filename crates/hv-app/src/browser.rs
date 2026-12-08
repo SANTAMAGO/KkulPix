@@ -29,6 +29,7 @@ pub enum BrowserViewMode {
 #[derive(Debug, Clone)]
 pub enum BrowserAction {
     OpenImage(PathBuf),
+    OpenText(PathBuf),
     OpenArchive(PathBuf),
     CloseToViewer,
     OpenNativeDialog,
@@ -343,6 +344,7 @@ impl FileBrowserState {
             }
             BrowserEntryKind::Archive => Some(BrowserAction::OpenArchive(entry.path.clone())),
             BrowserEntryKind::Image => Some(BrowserAction::OpenImage(entry.path.clone())),
+            BrowserEntryKind::Text => Some(BrowserAction::OpenText(entry.path.clone())),
         }
     }
 
@@ -539,7 +541,12 @@ impl FileBrowserState {
             .iter()
             .filter(|e| e.kind == BrowserEntryKind::Archive)
             .count();
-        let img_count = self.entries.len() - dir_count - archive_count;
+        let text_count = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == BrowserEntryKind::Text)
+            .count();
+        let img_count = self.entries.len() - dir_count - archive_count - text_count;
 
         egui::Panel::bottom("hv_browser_bottom")
             .default_size(32.0)
@@ -554,11 +561,17 @@ impl FileBrowserState {
             )
             .show(root_ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let counts = if archive_count > 0 {
-                        format!("{dir_count} folders, {archive_count} archives, {img_count} images")
-                    } else {
-                        format!("{dir_count} folders, {img_count} images")
-                    };
+                    let mut parts = vec![format!("{dir_count} folders")];
+                    if archive_count > 0 {
+                        parts.push(format!("{archive_count} archives"));
+                    }
+                    if img_count > 0 || text_count == 0 {
+                        parts.push(format!("{img_count} images"));
+                    }
+                    if text_count > 0 {
+                        parts.push(format!("{text_count} texts"));
+                    }
+                    let counts = parts.join(", ");
                     ui.label(
                         RichText::new(counts)
                             .size(12.0)
@@ -573,6 +586,9 @@ impl FileBrowserState {
                             }
                             BrowserEntryKind::Image => {
                                 format!("{} ({})", sel.name, format_bytes(sel.file_size))
+                            }
+                            BrowserEntryKind::Text => {
+                                format!("Text: {} ({})", sel.name, format_bytes(sel.file_size))
                             }
                         };
                         ui.label(
@@ -1264,6 +1280,50 @@ fn paint_grid_card(
                 );
             }
         }
+        BrowserEntryKind::Text => {
+            // Styled book/page card with teal TXT badge
+            let doc_rect = egui::Rect::from_center_size(
+                preview_rect.center(),
+                Vec2::new(62.0, 76.0),
+            );
+            painter.rect_filled(doc_rect, CornerRadius::same(6), Color32::from_rgb(36, 44, 54));
+            painter.rect_stroke(
+                doc_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.2, Color32::from_rgb(76, 138, 152)),
+                egui::StrokeKind::Inside,
+            );
+            // Decorative text lines
+            for i in 0..4 {
+                let y = doc_rect.min.y + 18.0 + (i as f32) * 10.0;
+                let w = if i == 3 { 28.0 } else { 42.0 };
+                painter.line_segment(
+                    [
+                        egui::pos2(doc_rect.min.x + 10.0, y),
+                        egui::pos2(doc_rect.min.x + 10.0 + w, y),
+                    ],
+                    Stroke::new(2.0, Color32::from_rgb(138, 168, 184)),
+                );
+            }
+            let pill = egui::Rect::from_center_size(
+                egui::pos2(doc_rect.center().x, doc_rect.max.y - 12.0),
+                Vec2::new(40.0, 16.0),
+            );
+            painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgb(42, 132, 128));
+            let ext_badge = entry
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "TXT".to_string());
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                ext_badge,
+                egui::FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+        }
     }
 
     // Filename & subtitle
@@ -1290,6 +1350,7 @@ fn paint_grid_card(
             format!("{badge} • {}", format_bytes(entry.file_size))
         }
         BrowserEntryKind::Image => format_bytes(entry.file_size),
+        BrowserEntryKind::Text => format!("TXT • {}", format_bytes(entry.file_size)),
     };
     painter.text(
         egui::pos2(rect.center().x, rect.max.y - 13.0),
@@ -1364,6 +1425,17 @@ fn paint_list_row(
                 }
             }
         }
+        BrowserEntryKind::Text => {
+            let pill = egui::Rect::from_center_size(icon_rect.center(), Vec2::new(28.0, 18.0));
+            painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgb(42, 132, 128));
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                "TXT",
+                egui::FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+        }
     }
 
     painter.text(
@@ -1387,6 +1459,7 @@ fn paint_list_row(
             format!("{badge} • {}", format_bytes(entry.file_size))
         }
         BrowserEntryKind::Image => format_bytes(entry.file_size),
+        BrowserEntryKind::Text => format!("TXT • {}", format_bytes(entry.file_size)),
     };
     painter.text(
         egui::pos2(rect.max.x - 12.0, rect.center().y),

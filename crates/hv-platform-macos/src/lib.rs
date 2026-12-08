@@ -1,17 +1,18 @@
 use std::path::{Path, PathBuf};
 
-/// Opens a native macOS file picker (`NSOpenPanel`) filtered to supported images and archives.
+/// Opens a native macOS file picker (`NSOpenPanel`) filtered to supported images, texts, and archives.
 pub fn open_image_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Open Image or Archive")
+        .set_title("Open Image, Text, or Archive")
         .add_filter(
-            "Images & Archives",
+            "Images, Texts & Archives",
             &[
                 "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga",
                 "ico", "pnm", "qoi", "dds", "heic", "heif", "hif", "avif", "avis", "jxl", "exr",
                 "hdr", "svg", "svgz", "psd", "clip", "dng", "cr2", "cr3", "crw", "nef", "nrw",
-                "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "iiq", "3fr", "rwl", "zip",
-                "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt",
+                "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "iiq", "3fr", "rwl", "txt",
+                "text", "md", "markdown", "log", "nfo", "zip", "cbz", "rar", "cbr", "7z", "cb7",
+                "tar", "cbt",
             ],
         )
         .pick_file()

@@ -1,6 +1,6 @@
 # KkulPix (꿀픽스)
 
-> **Ultra-fast, ad-free native image, RAW, animation, and comic archive viewer for Apple Silicon macOS — built in Rust with Metal (`wgpu`).**
+> **Ultra-fast, ad-free native image, RAW, animation, comic archive, and Korean web-novel text viewer for Apple Silicon macOS — built in Rust with Metal (`wgpu`).**
 
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md)
 
@@ -18,8 +18,16 @@
   - **Camera RAW**: DNG, CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, ORF, RW2, RAF, PEF, IIQ, 3FR, RWL (via macOS `ImageIO`)
   - **Multi-Frame Animations**: Animated AVIF, Animated GIF, Animated WebP, APNG, HEICS with Play/Pause (`P`) and frame stepping (`,` / `.`)
 - **Direct Archive Viewing (Zero Extraction to Disk)**
-  - Open **ZIP / CBZ**, **RAR / CBR**, **7Z / CB7**, and **TAR / CBT** directly in RAM without unpacking temporary files.
-  - Press **`Enter`** inside an archive to open the searchable internal **Image List** and jump directly to any page.
+  - Open **ZIP / CBZ**, **RAR / CBR**, **7Z / CB7**, and **TAR / CBT** directly in RAM without unpacking temporary files — supporting both comic/image archives and multi-chapter text/web-novel archives.
+  - Press **`Enter`** inside an image archive (or **`L`** in Text Viewer) to open the searchable internal list and jump directly to any page or chapter.
+- **Built-In Korean Web-Novel Text Viewer**
+  - **Auto Encoding Detection**: Automatically detects **UTF-8 (with/without BOM)**, **CP949**, **EUC-KR**, and **UTF-16 LE/BE**, with instant live encoding override (`T`) and CP949 filename fallback for Korean Windows ZIP archives.
+  - **Direct Text Reading Inside Archives**: Open `.txt`, `.text`, `.md`, `.log`, `.nfo` files directly from folders or ZIP / RAR / 7Z / TAR archives (even novel archives containing a cover image + chapters).
+  - **Natural Chapter Sorting**: Orders chapter filenames naturally (`1화.txt` → `2화.txt` → `10화.txt`).
+  - **Two Reading Modes (`M`)**: Switch instantly between clean line-aligned **Paged Mode** and smooth **Continuous Scroll Mode**.
+  - **Custom Typography & Themes (`T`)**: Native macOS Korean fonts (**Apple SD Gothic Neo**, **AppleMyungjo Serif**, **SF Mono**), real-time **font size**, **letter spacing (자간)**, **line height (행간)**, **horizontal/vertical margins (여백)**, **max column width**, and **Dark / Sepia / Light / OLED** themes — all saved automatically.
+  - **Lazy Loading for Large TXT Files**: Reads only a 64 KiB sample on open and streams newline-aligned 64 KiB chunks on demand with a bounded LRU cache (~1.5 MiB), so 100 MB+ single-file novels open and seek instantaneously.
+  - **Auto-Save Last Reading Position**: Automatically saves and restores both active chapter and exact byte offset on chapter switch, exit, or archive reopen, alongside manual bookmarks (`B` / `F3`).
 - **Smart Two-Page View & Continuous Webtoon Scroll**
   - **Two-Page Spread**: Left-to-Right (`7`) and Right-to-Left / Manga (`6`), with smart wide-spread detection, cover-page single option, `±1` pairing shift (`Shift + ← / →`), and persistent layout preferences.
   - **Webtoon Mode (`3`)**: Smooth virtualized vertical strip scrolling across consecutive pages.
@@ -45,7 +53,7 @@
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### Option 1: Install from `.dmg`
-1. Download or build `dist/KkulPix-0.1.3-arm64.dmg`.
+1. Download or build `dist/KkulPix-0.2.0-arm64.dmg`.
 2. Double-click the `.dmg` and drag **`KkulPix.app`** into **`Applications`**.
 3. Local builds created by `./bundle/build-dmg.sh` use ad-hoc signing for personal use. For public distribution to other macOS users, sign `KkulPix.app` with an Apple **Developer ID Application** certificate and notarize the DMG via Apple Notary (`xcrun notarytool`).
 
@@ -57,10 +65,10 @@ cd KkulPix
 # Run directly
 cargo run --release -- /path/to/image-or-archive
 
-# Build signed macOS KkulPix.app + KkulPix-0.1.3-arm64.dmg
+# Build signed macOS KkulPix.app + KkulPix-0.2.0-arm64.dmg
 ./bundle/build-dmg.sh
 ```
-The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app` and `dist/KkulPix-0.1.3-arm64.dmg`.
+The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app` and `dist/KkulPix-0.2.0-arm64.dmg`.
 
 ---
 
@@ -94,6 +102,20 @@ The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app
 | `I` / `E` | Invert Colors / Toggle EXIF Auto-Rotate |
 | `P` / `,` / `.` | Play·Pause / Prev Frame / Next Frame (Animations) |
 
+### Text Viewer (Web-Novel Reader)
+| Shortcut | Action |
+| :--- | :--- |
+| `Space` / `→` / `↓` / `PgDn` / `Wheel Down` | Next page (auto-advances to next chapter at EOF) or scroll down |
+| `Backspace` / `←` / `↑` / `PgUp` / `Wheel Up` | Previous page or scroll up |
+| `]` / `Shift + →` / `[` / `Shift + ←` | Next / Previous chapter (`1화` ↔ `2화` ↔ `10화`) |
+| `M` | Toggle Paged Mode ↔ Continuous Scroll Mode |
+| `T` | Open / Close Typography, Margins, Theme & Encoding Settings |
+| `Cmd + =` / `Cmd + -` / `Cmd + Wheel` | Increase / Decrease font size |
+| `L` | Open searchable Chapter List |
+| `H` / `Enter` | Toggle Distraction-Free UI Hide |
+| `B` / `F3` | Pin exact chapter + byte-offset Bookmark / Open Bookmarks Panel |
+| `F` / `Esc` | Return to File Manager (auto-saves exact reading position) |
+
 ### Overlays, Bookmarks & File Manager
 | Shortcut | Action |
 | :--- | :--- |
@@ -119,15 +141,16 @@ KkulPix/
 │   ├── hv-core                 # ViewState, AppConfig, BookmarkStore, D4 transforms, types
 │   ├── hv-vfs                  # Bounded local file I/O + ZIP/RAR/7Z/TAR virtual filesystem & navigator
 │   ├── hv-decoder              # zune-jpeg SIMD, ImageIO, resvg, psd, jxl-oxide, .clip, AI prompts, moxcms ICC
+│   ├── hv-text                 # CP949/EUC-KR/UTF-8/UTF-16 auto-detector + lazy chunked TXT document engine
 │   ├── hv-cache                # Rayon N±k prefetcher + memory-bounded LRU RAM cache
 │   ├── hv-renderer             # wgpu Metal renderer + WGSL Nearest/Bilinear/Bicubic/Lanczos3 shaders
 │   ├── hv-platform-macos       # objc2 AppKit NSScreen ICC, NSWorkspace Finder, NSFileManager Trash
-│   └── hv-app                  # winit + egui Dark Studio UI, File Manager, Webtoon, Bookmarks (bin: kkulpix)
+│   └── hv-app                  # winit + egui Dark Studio UI, File Manager, Webtoon, Text Viewer, Bookmarks (bin: kkulpix)
 └── bundle/
     ├── Info.plist              # macOS bundle metadata & document associations
     ├── AppIcon.icns            # Multi-resolution KkulPix icon
     ├── build-app.sh            # Build & ad-hoc sign dist/KkulPix.app
-    └── build-dmg.sh            # Package compressed dist/KkulPix-0.1.3-arm64.dmg
+    └── build-dmg.sh            # Package compressed dist/KkulPix-0.2.0-arm64.dmg
 ```
 
 ## License
