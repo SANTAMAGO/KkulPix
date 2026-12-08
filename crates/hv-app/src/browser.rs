@@ -8,6 +8,7 @@ use hv_vfs::{
     list_directory, read_zip_first_image_bytes,
 };
 use lru::LruCache;
+use unicode_segmentation::UnicodeSegmentation;
 use std::collections::HashSet;
 use std::io::Read;
 use std::num::NonZeroUsize;
@@ -883,6 +884,8 @@ impl FileBrowserState {
                                             self.selected_index = Some(entry_idx);
                                             activated_entry = Some(entry.clone());
                                         }
+                                        let tooltip_name = compose_hangul_for_display(&entry.name);
+                                        let response = response.on_hover_text(tooltip_name);
                                         let entry_clone = entry.clone();
                                         response.context_menu(|ui| {
                                             if ui.button("Open").clicked() {
@@ -1438,10 +1441,11 @@ fn paint_list_row(
         }
     }
 
+    let display_row_name = compose_hangul_for_display(&entry.name);
     painter.text(
         egui::pos2(icon_rect.max.x + 10.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        &entry.name,
+        &display_row_name,
         egui::FontId::proportional(13.0),
         if selected {
             Color32::from_rgb(255, 232, 140)
@@ -1470,15 +1474,75 @@ fn paint_list_row(
     );
 }
 
-fn truncate_middle(s: &str, max_chars: usize) -> String {
+/// Composes macOS NFD Hangul Jamo sequences (`L + V [+ T]`) into NFC syllables for display only.
+/// Original paths/names remain untouched for file opening and renaming.
+fn compose_hangul_for_display(s: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const L_END: u32 = 0x1112;
+    const V_BASE: u32 = 0x1161;
+    const V_END: u32 = 0x1175;
+    const T_BASE: u32 = 0x11A7;
+    const T_START: u32 = 0x11A8;
+    const T_END: u32 = 0x11C2;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+
     let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        return s.to_string();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c0 = chars[i] as u32;
+        if (L_BASE..=L_END).contains(&c0)
+            && i + 1 < chars.len()
+            && (V_BASE..=V_END).contains(&(chars[i + 1] as u32))
+        {
+            let l = c0 - L_BASE;
+            let v = (chars[i + 1] as u32) - V_BASE;
+            let mut syl = S_BASE + (l * V_COUNT + v) * T_COUNT;
+            i += 2;
+            if i < chars.len() && (T_START..=T_END).contains(&(chars[i] as u32)) {
+                syl += (chars[i] as u32) - T_BASE;
+                i += 1;
+            }
+            if let Some(composed) = char::from_u32(syl) {
+                out.push(composed);
+            }
+            continue;
+        }
+        // Precomposed LV syllable followed by trailing Jamo T
+        if (S_BASE..=(S_BASE + 19 * V_COUNT * T_COUNT - 1)).contains(&c0)
+            && (c0 - S_BASE).is_multiple_of(T_COUNT)
+            && i + 1 < chars.len()
+            && (T_START..=T_END).contains(&(chars[i + 1] as u32))
+        {
+            let syl = c0 + ((chars[i + 1] as u32) - T_BASE);
+            if let Some(composed) = char::from_u32(syl) {
+                out.push(composed);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
     }
-    let keep_end = (max_chars / 3).max(4);
-    let keep_start = max_chars.saturating_sub(keep_end + 1);
-    let start: String = chars[..keep_start].iter().collect();
-    let end: String = chars[chars.len() - keep_end..].iter().collect();
+    out
+}
+
+/// Truncates a display filename in the middle strictly on Unicode extended grapheme cluster
+/// boundaries after Hangul NFD->NFC display composition, so Korean syllables, combining marks,
+/// and ZWJ emojis are never split across `…`.
+fn truncate_middle(s: &str, max_graphemes: usize) -> String {
+    let normalized = compose_hangul_for_display(s);
+    let graphemes: Vec<&str> = normalized.graphemes(true).collect();
+    if graphemes.len() <= max_graphemes {
+        return normalized;
+    }
+    let keep_end = (max_graphemes / 3).max(4).min(max_graphemes.saturating_sub(2));
+    let keep_start = max_graphemes.saturating_sub(keep_end + 1);
+    let start: String = graphemes[..keep_start].concat();
+    let end: String = graphemes[graphemes.len() - keep_end..].concat();
     format!("{start}…{end}")
 }
 
@@ -1514,5 +1578,42 @@ mod tests {
         assert_eq!(cache.len(), MAX_BROWSER_THUMBNAILS);
         assert!(!cache.contains(&PathBuf::from("/folder/img_0000.jpg")));
         assert!(cache.contains(&PathBuf::from("/folder/img_0599.jpg")));
+    }
+
+    #[test]
+    fn truncate_middle_handles_macos_nfd_korean_combining_and_emoji_graphemes() {
+        // Exact example from Codex: `주술회전- 021권.zip` in NFC vs macOS APFS NFD
+        let nfc_short = "주술회전- 021권.zip";
+        // NFD decomposed Hangul Jamo for `주술회전- 021권.zip`
+        let nfd_short = "\u{110C}\u{116E}\u{1109}\u{116E}\u{11AF}\u{1112}\u{116C}\u{110C}\u{1165}\u{11AB}- 021\u{1100}\u{116F}\u{11AB}.zip";
+        assert_eq!(truncate_middle(nfc_short, 20), "주술회전- 021권.zip");
+        assert_eq!(truncate_middle(nfd_short, 20), "주술회전- 021권.zip");
+
+        // Long filename forcing middle truncation: NFC & NFD must yield identical output with
+        // zero split Hangul Jamo (`\u{1100}..=\u{11FF}`) and intact `.zip` extension!
+        let nfc_long = "한국웹소설모음집_주술회전- 021권.zip";
+        let nfd_long = format!(
+            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{116E}\u{11A8}\u{110B}\u{1170}\u{11B8}\u{1109}\u{1169}\u{1109}\u{1165}\u{11AF}\u{1106}\u{1169}\u{110B}\u{1173}\u{11B7}\u{110C}\u{1175}\u{11B8}_{nfd_short}"
+        );
+        let t_nfc = truncate_middle(nfc_long, 16);
+        let t_nfd = truncate_middle(&nfd_long, 16);
+        assert_eq!(t_nfc, t_nfd);
+        assert!(t_nfd.ends_with(".zip"));
+        assert!(t_nfd.contains('…'));
+        assert!(
+            !t_nfd.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c)),
+            "no stray Hangul Jamo may remain: {t_nfd:?}"
+        );
+
+        // Combining marks (`e\u{0301}`) and ZWJ family emoji (`👨‍👩‍👧‍👦`) must never split
+        let combining = "cafe\u{0301}_re\u{0301}sume\u{0301}_final_draft.txt";
+        let t_comb = truncate_middle(combining, 14);
+        assert!(t_comb.ends_with(".txt"));
+        assert!(!t_comb.starts_with('\u{0301}') && !t_comb.contains("…\u{0301}"));
+
+        let emoji_name = "family_👨‍👩‍👧‍👦_vacation_🇰🇷_album_2026.zip";
+        let t_emoji = truncate_middle(emoji_name, 16);
+        assert!(t_emoji.ends_with(".zip"));
+        assert!(t_emoji.contains("👨‍👩‍👧‍👦"));
     }
 }

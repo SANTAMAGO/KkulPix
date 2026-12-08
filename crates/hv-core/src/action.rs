@@ -46,6 +46,8 @@ pub enum AppAction {
     ToggleFullscreen,
     ToggleExifOverlay,
     ToggleBrowser,
+    /// Switches between Image Viewer and Text Viewer when the current archive contains both.
+    SwitchMixedArchiveMode,
     /// In an archive, opens/closes the internal image list picker; in folders toggles UI hidden.
     EnterKeyPressed,
     ToggleImageList,

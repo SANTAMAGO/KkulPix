@@ -25,6 +25,8 @@ pub struct OverlayContext<'a> {
     pub viewport_logical: (f32, f32),
     pub toast: Option<&'a ToastMessage>,
     pub cache_mb: f32,
+    /// When the open archive also contains text chapters, shows a 1-click switch button (`V`).
+    pub counterpart_text_count: usize,
 }
 
 /// Builds the Honeyview-inspired auto-hide overlay UI and returns any button-triggered action.
@@ -214,6 +216,29 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                                     .strong()
                                     .color(Color32::from_rgb(132, 232, 178)),
                             );
+                            ui.separator();
+                        }
+
+                        if info.counterpart_text_count > 0 {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "📖 텍스트 ({})",
+                                            info.counterpart_text_count
+                                        ))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(188, 245, 224)),
+                                    )
+                                    .fill(Color32::from_rgb(28, 72, 68))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(76, 172, 160))),
+                                )
+                                .on_hover_text("압축파일 내 텍스트 본문으로 전환 (V)")
+                                .clicked()
+                            {
+                                action = Some(AppAction::SwitchMixedArchiveMode);
+                            }
                             ui.separator();
                         }
 

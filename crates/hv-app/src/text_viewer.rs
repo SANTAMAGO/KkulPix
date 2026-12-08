@@ -33,6 +33,7 @@ struct PageCursor {
 #[derive(Debug, Clone)]
 pub enum TextViewerAction {
     OpenBrowser,
+    SwitchToImageViewer,
     OpenChapterList,
     AddBookmark,
     ConfigChanged,
@@ -118,6 +119,8 @@ pub struct TextViewerState {
     /// Pending scroll pixel delta from keyboard / wheel.
     pending_scroll_delta: f32,
 
+    /// Number of images available in the same mixed archive (0 if none), enabling `V` switch.
+    pub counterpart_image_count: usize,
     pub show_settings: bool,
     pub ui_hidden: bool,
 }
@@ -137,6 +140,7 @@ impl Default for TextViewerState {
             scroll_px: 0.0,
             last_content_height: 640.0,
             pending_scroll_delta: 0.0,
+            counterpart_image_count: 0,
             show_settings: false,
             ui_hidden: false,
         }
@@ -617,6 +621,21 @@ impl TextViewerState {
                                 .clicked()
                         {
                             actions.push(TextViewerAction::OpenChapterList);
+                        }
+
+                        if self.counterpart_image_count > 0
+                            && ui
+                                .button(
+                                    RichText::new(format!(
+                                        "🖼 이미지 ({})",
+                                        self.counterpart_image_count
+                                    ))
+                                    .size(12.0),
+                                )
+                                .on_hover_text("압축파일 내 이미지/표지 보기로 전환 (V)")
+                                .clicked()
+                        {
+                            actions.push(TextViewerAction::SwitchToImageViewer);
                         }
 
                         // 1-click toggle between Paged and Continuous Scroll mode

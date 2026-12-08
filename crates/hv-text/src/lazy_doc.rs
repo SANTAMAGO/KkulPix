@@ -200,12 +200,15 @@ impl LazyTextDocument {
             scan_start = scan_start.saturating_sub(1).max(start_min);
         }
         let raw = self.source.read_range(scan_start, (target - scan_start) as usize)?;
+        if raw.is_empty() {
+            return Ok(start_min);
+        }
         if let Some(after_nl) = find_last_newline_end(&raw, self.active_encoding) {
             Ok(scan_start + after_nl as u64)
         } else if scan_start == start_min {
             Ok(start_min)
         } else {
-            // Very long line (> 16 KiB): snap safely to a character boundary near `target`
+            // Very long line (> 16 KiB): snap safely to a character boundary (including UTF-16 surrogate pairs)
             let safe_len = snap_end_to_char_boundary(&raw, self.active_encoding);
             Ok((scan_start + safe_len as u64).max(start_min))
         }
@@ -232,7 +235,15 @@ impl LazyTextDocument {
         // Read target + small lookahead to align cleanly to a newline boundary
         let first_read_len = (CHUNK_TARGET_BYTES + 4096).min(MAX_CHUNK_BYTES);
         let mut raw = self.source.read_range(start, first_read_len)?;
-        let at_eof = start + raw.len() as u64 >= total;
+        if raw.is_empty() {
+            // File may have shrunk/truncated on disk since open: report clean EOF without panicking.
+            return Ok(Arc::new(TextChunk {
+                start_byte: start,
+                end_byte: start,
+                lines: Vec::new(),
+            }));
+        }
+        let at_eof = raw.len() < first_read_len || start.saturating_add(raw.len() as u64) >= total;
 
         let slice_len = if at_eof {
             raw.len()
@@ -247,17 +258,28 @@ impl LazyTextDocument {
                 // Pathological line > 68 KiB without newline: extend up to MAX_CHUNK_BYTES
                 if raw.len() < MAX_CHUNK_BYTES {
                     raw = self.source.read_range(start, MAX_CHUNK_BYTES)?;
+                    if raw.is_empty() {
+                        return Ok(Arc::new(TextChunk {
+                            start_byte: start,
+                            end_byte: start,
+                            lines: Vec::new(),
+                        }));
+                    }
                 }
-                if start + raw.len() as u64 >= total {
+                let ext_eof =
+                    raw.len() < MAX_CHUNK_BYTES || start.saturating_add(raw.len() as u64) >= total;
+                if ext_eof {
                     raw.len()
                 } else if let Some(nl_end) = find_first_newline_end(&raw, self.active_encoding) {
                     nl_end
                 } else {
-                    snap_end_to_char_boundary(&raw, self.active_encoding).max(1)
+                    let snapped = snap_end_to_char_boundary(&raw, self.active_encoding);
+                    if snapped > 0 { snapped } else { raw.len() }
                 }
             }
         };
 
+        let slice_len = slice_len.min(raw.len());
         let chunk_bytes = &raw[..slice_len];
         let end_byte = start + slice_len as u64;
         let lines = split_and_decode_lines(chunk_bytes, start, self.active_encoding);
@@ -287,31 +309,44 @@ impl LazyTextDocument {
         }
 
         let raw = self.source.read_range(raw_start, (end - raw_start) as usize)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let actual_end = raw_start + raw.len() as u64;
+
         let aligned_start = if raw_start == start_min {
             start_min
         } else if let Some(nl_end) = find_first_newline_end(&raw, self.active_encoding) {
-            if raw_start + (nl_end as u64) < end {
+            if raw_start + (nl_end as u64) < actual_end {
                 raw_start + nl_end as u64
             } else {
                 raw_start
             }
         } else {
-            // Long line without newline: align safely forward from `raw_start`
-            raw_start
+            // Long line without newline: skip any leading split character / UTF-16 low surrogate
+            let skip = snap_start_to_char_boundary(&raw, self.active_encoding);
+            if skip < raw.len() {
+                raw_start + skip as u64
+            } else {
+                raw_start
+            }
         };
 
         if let Some(cached) = self.chunk_cache.get(&aligned_start)
-            && cached.end_byte == end
+            && cached.end_byte == actual_end
         {
             return Ok(Some(Arc::clone(cached)));
         }
 
         let offset_in_raw = (aligned_start - raw_start) as usize;
         let slice = &raw[offset_in_raw..];
+        if slice.is_empty() {
+            return Ok(None);
+        }
         let lines = split_and_decode_lines(slice, aligned_start, self.active_encoding);
         let chunk = Arc::new(TextChunk {
             start_byte: aligned_start,
-            end_byte: end,
+            end_byte: actual_end,
             lines,
         });
         self.chunks_loaded_count += 1;
@@ -386,14 +421,59 @@ fn find_last_newline_end(raw: &[u8], enc: DetectedEncoding) -> Option<usize> {
     }
 }
 
-/// Snaps the end of a newline-less byte slice to a clean multibyte character boundary.
+#[inline]
+fn read_utf16_unit(bytes: &[u8], big_endian: bool) -> u16 {
+    if big_endian {
+        u16::from_be_bytes([bytes[0], bytes[1]])
+    } else {
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+}
+
+/// Snaps the start of a newline-less byte slice forward past any split leading code unit
+/// (UTF-16 low surrogate `0xDC00..=0xDFFF` or UTF-8 continuation bytes `0x80..=0xBF`).
+fn snap_start_to_char_boundary(raw: &[u8], enc: DetectedEncoding) -> usize {
+    match enc {
+        DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => {
+            if raw.len() >= 2 {
+                let unit = read_utf16_unit(raw, enc == DetectedEncoding::Utf16Be);
+                if (0xDC00..=0xDFFF).contains(&unit) {
+                    return 2;
+                }
+            }
+            0
+        }
+        DetectedEncoding::Utf8 | DetectedEncoding::Utf8Bom => {
+            let mut i = 0;
+            while i < raw.len() && i < 3 && (raw[i] & 0xC0) == 0x80 {
+                i += 1;
+            }
+            i
+        }
+        DetectedEncoding::Cp949 | DetectedEncoding::EucKr => 0,
+    }
+}
+
+/// Snaps the end of a newline-less byte slice to a clean multibyte character boundary,
+/// keeping UTF-16 surrogate pairs (`0xD800..=0xDBFF` + `0xDC00..=0xDFFF`) intact.
 fn snap_end_to_char_boundary(raw: &[u8], enc: DetectedEncoding) -> usize {
     let len = raw.len();
     if len == 0 {
         return 0;
     }
     match enc {
-        DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => len & !1,
+        DetectedEncoding::Utf16Le | DetectedEncoding::Utf16Be => {
+            let mut end = len & !1;
+            if end >= 2 {
+                let last_unit =
+                    read_utf16_unit(&raw[end - 2..end], enc == DetectedEncoding::Utf16Be);
+                // Never leave a dangling high surrogate at the end of a chunk!
+                if (0xD800..=0xDBFF).contains(&last_unit) {
+                    end -= 2;
+                }
+            }
+            end
+        }
         DetectedEncoding::Utf8 | DetectedEncoding::Utf8Bom => {
             for back in 1..=3.min(len) {
                 let idx = len - back;
@@ -593,5 +673,120 @@ mod tests {
             cursor = chunk.end_byte;
         }
         assert_eq!(total_lines, 3000);
+    }
+
+    #[test]
+    fn utf16_le_and_be_keep_emoji_surrogate_pairs_intact_across_chunk_boundaries() {
+        // Place a 4-byte UTF-16 emoji surrogate pair (`😀`, U+1F600) RIGHT across the 256 KiB
+        // `MAX_CHUNK_BYTES` boundary (high surrogate at 256KiB-2..256KiB, low at 256KiB..256KiB+2)
+        // AND across a 64 KiB backward chunk boundary!
+        let prefix_bmp_chars = (MAX_CHUNK_BYTES / 2) - 1; // 131_071 BMP chars = 262_142 bytes
+        let mut original = String::with_capacity(prefix_bmp_chars + 16);
+        for i in 0..prefix_bmp_chars {
+            original.push(if i % 2 == 0 { '가' } else { 'A' });
+        }
+        original.push_str("😀🎉🚀끝");
+
+        for big_endian in [false, true] {
+            let mut raw = if big_endian {
+                vec![0xFE, 0xFF]
+            } else {
+                vec![0xFF, 0xFE]
+            };
+            for u in original.encode_utf16() {
+                raw.extend_from_slice(&if big_endian {
+                    u.to_be_bytes()
+                } else {
+                    u.to_le_bytes()
+                });
+            }
+
+            let mut doc = LazyTextDocument::open(
+                TextSource::from_bytes(raw),
+                TextEncodingPreference::Auto,
+            )
+            .unwrap();
+            assert_eq!(
+                doc.active_encoding(),
+                if big_endian {
+                    DetectedEncoding::Utf16Be
+                } else {
+                    DetectedEncoding::Utf16Le
+                }
+            );
+
+            // 1. Forward pass across chunks must reconstruct the EXACT string with ZERO U+FFFD!
+            let mut cursor = doc.content_start_byte();
+            let mut rebuilt = String::new();
+            let mut chunk_count = 0usize;
+            while cursor < doc.total_bytes() {
+                let chunk = doc.load_chunk_starting_at(cursor).unwrap();
+                assert!(chunk.end_byte > cursor, "must make strict forward progress");
+                for line in &chunk.lines {
+                    assert!(!line.text.contains('\u{FFFD}'), "corrupted surrogate pair!");
+                    rebuilt.push_str(&line.text);
+                }
+                cursor = chunk.end_byte;
+                chunk_count += 1;
+            }
+            assert!(chunk_count >= 2, "test must span at least 2 chunks");
+            assert_eq!(rebuilt, original);
+
+            // 2. Backward pass from EOF across `load_chunk_ending_at` must also preserve every emoji!
+            let mut back_end = doc.total_bytes();
+            let mut pieces = Vec::new();
+            while back_end > doc.content_start_byte() {
+                let chunk = doc.load_chunk_ending_at(back_end).unwrap().unwrap();
+                assert!(chunk.start_byte < back_end, "must make strict backward progress");
+                let text: String = chunk.lines.iter().map(|l| l.text.as_str()).collect();
+                assert!(!text.contains('\u{FFFD}'), "corrupted surrogate on backward load!");
+                pieces.push(text);
+                back_end = chunk.start_byte;
+            }
+            pieces.reverse();
+            assert_eq!(pieces.concat(), original);
+        }
+    }
+
+    #[test]
+    fn truncated_local_file_handles_short_and_empty_reads_without_panicking() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("kkulpix_trunc_txt_{nanos}.txt"));
+
+        // Create a 300 KiB file without newlines, open it lazily, then truncate it to 100 bytes on disk!
+        std::fs::write(&path, vec![b'X'; 300 * 1024]).unwrap();
+        let mut doc = LazyTextDocument::open(
+            TextSource::from_file(&path).unwrap(),
+            TextEncodingPreference::Auto,
+        )
+        .unwrap();
+        assert_eq!(doc.total_bytes(), 300 * 1024);
+
+        // Shrink the file on disk while the document is open (simulating external truncation)
+        std::fs::write(&path, b"shortened content").unwrap();
+
+        // 1. Short read at offset 0 returns actual 17 bytes cleanly without out-of-bounds panic
+        let c0 = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(c0.end_byte, 17);
+        assert_eq!(c0.lines.len(), 1);
+        assert_eq!(c0.lines[0].text, "shortened content");
+
+        // 2. Empty read past new EOF (offset 100_000 < stale total_bytes 307_200) returns clean EOF
+        let c_empty = doc.load_chunk_starting_at(100_000).unwrap();
+        assert_eq!(c_empty.start_byte, 100_000);
+        assert_eq!(c_empty.end_byte, 100_000);
+        assert!(c_empty.lines.is_empty());
+
+        // 3. Backward load past new EOF returns Ok(None) cleanly without panicking
+        assert!(doc.load_chunk_ending_at(200_000).unwrap().is_none());
+
+        // 4. `snap_to_line_start` past new EOF does not panic
+        let snapped = doc.snap_to_line_start(200_000).unwrap();
+        assert_eq!(snapped, 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

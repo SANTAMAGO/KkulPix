@@ -53,7 +53,7 @@
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### 方法 1: `.dmg` インストーラーから導入
-1. `dist/KkulPix-0.2.0-arm64.dmg` を開きます。
+1. [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) から公開済みの Apple Silicon 版 DMG をダウンロードします（公開中の最新版: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg)。`v0.2.0` のローカルビルドは下記の方法 2 を使用してください）。
 2. **`KkulPix.app`** を **`Applications`** フォルダへドラッグします。
 3. `./bundle/build-dmg.sh` のローカルビルドは個人利用向けの Ad-hoc 署名を使用します。一般配布する場合は Apple の **Developer ID Application** 証明書による署名と Apple 公証（`xcrun notarytool`）を実施してください。
 
@@ -65,9 +65,13 @@ cd KkulPix
 # 直接起動
 cargo run --release -- /path/to/image-or-archive
 
-# 署名済み KkulPix.app および KkulPix-0.2.0-arm64.dmg を生成
+# オフラインでのパッケージ作成に必要な依存関係を取得
+cargo fetch --locked
+
+# KkulPix.app とローカル DMG を生成
 ./bundle/build-dmg.sh
 ```
+ローカルビルドが完了すると、お使いの Mac に `dist/KkulPix.app` と `dist/KkulPix-0.2.0-arm64.dmg` が生成されます。`dist/` はビルド時に作成され、Git の追跡対象外です。
 
 ---
 
@@ -111,6 +115,7 @@ cargo run --release -- /path/to/image-or-archive
 | `T` | フォント・字間・行間・余白・テーマ・文字コード設定を開く |
 | `Cmd + =` / `Cmd + -` / `Cmd + ホイール` | 文字サイズ拡大 / 縮小 |
 | `L` | 検索可能な話数一覧を開く |
+| `V` | 画像・テキスト混在書庫/フォルダでテキスト ↔ 画像（表紙）表示を切替 |
 | `H` / `Enter` | UI 非表示切替（集中閲覧モード） |
 | `B` / `F3` | 現在位置のブックマーク登録 / ブックマークパネル |
 | `F` / `Esc` | ファイルマネージャーへ戻る（最終位置を自動保存） |

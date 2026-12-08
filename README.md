@@ -53,7 +53,7 @@
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### Option 1: Install from `.dmg`
-1. Download or build `dist/KkulPix-0.2.0-arm64.dmg`.
+1. Download the latest published Apple Silicon DMG from [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) (latest published release: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg); for `v0.2.0` builds from this branch, use Option 2 below).
 2. Double-click the `.dmg` and drag **`KkulPix.app`** into **`Applications`**.
 3. Local builds created by `./bundle/build-dmg.sh` use ad-hoc signing for personal use. For public distribution to other macOS users, sign `KkulPix.app` with an Apple **Developer ID Application** certificate and notarize the DMG via Apple Notary (`xcrun notarytool`).
 
@@ -65,10 +65,13 @@ cd KkulPix
 # Run directly
 cargo run --release -- /path/to/image-or-archive
 
-# Build signed macOS KkulPix.app + KkulPix-0.2.0-arm64.dmg
+# Fetch the locked dependencies before the offline packaging build
+cargo fetch --locked
+
+# Build KkulPix.app and the local DMG
 ./bundle/build-dmg.sh
 ```
-The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app` and `dist/KkulPix-0.2.0-arm64.dmg`.
+The local build creates `dist/KkulPix.app` and `dist/KkulPix-0.2.0-arm64.dmg` on your Mac. The `dist/` directory is created by the build and is excluded from Git.
 
 ---
 
@@ -112,6 +115,7 @@ The compiled app bundle and DMG installer will be generated in `dist/KkulPix.app
 | `T` | Open / Close Typography, Margins, Theme & Encoding Settings |
 | `Cmd + =` / `Cmd + -` / `Cmd + Wheel` | Increase / Decrease font size |
 | `L` | Open searchable Chapter List |
+| `V` | Switch between Text Viewer and Image Viewer in mixed archives/folders (e.g., cover + novel ZIP) |
 | `H` / `Enter` | Toggle Distraction-Free UI Hide |
 | `B` / `F3` | Pin exact chapter + byte-offset Bookmark / Open Bookmarks Panel |
 | `F` / `Esc` | Return to File Manager (auto-saves exact reading position) |

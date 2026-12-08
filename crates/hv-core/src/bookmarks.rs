@@ -94,25 +94,37 @@ impl BookmarkStore {
         crate::atomic_write_file(path, serialized.as_bytes())
     }
 
-    /// Records/updates the automatic last-read position for a container (moved to front).
+    /// Records/updates the automatic last-read position for a `(container_path, is_text)` pair
+    /// (moved to front), so image and text positions in the same folder or mixed archive stay separate.
     pub fn record_last_position(&mut self, entry: BookmarkEntry) {
         self.last_positions
-            .retain(|e| e.container_path != entry.container_path);
+            .retain(|e| !(e.container_path == entry.container_path && e.is_text == entry.is_text));
         self.last_positions.insert(0, entry);
         self.last_positions.truncate(MAX_LAST_POSITIONS);
     }
 
-    /// Looks up the last-read position for a container path.
-    pub fn find_last_position(&self, container_path: &Path) -> Option<&BookmarkEntry> {
+    /// Looks up the last-read position for a container path and viewer kind (`is_text`).
+    pub fn find_last_position_for(
+        &self,
+        container_path: &Path,
+        is_text: bool,
+    ) -> Option<&BookmarkEntry> {
         self.last_positions
             .iter()
-            .find(|e| e.container_path == container_path)
+            .find(|e| e.container_path == container_path && e.is_text == is_text)
     }
 
-    /// Adds or updates a manual bookmark (deduplicated by container_path + page_index).
+    /// Looks up the last-read image position for a container path (legacy helper).
+    pub fn find_last_position(&self, container_path: &Path) -> Option<&BookmarkEntry> {
+        self.find_last_position_for(container_path, false)
+    }
+
+    /// Adds or updates a manual bookmark (deduplicated by `container_path + is_text + page_index`).
     pub fn add_manual_bookmark(&mut self, entry: BookmarkEntry) {
         self.bookmarks.retain(|e| {
-            !(e.container_path == entry.container_path && e.page_index == entry.page_index)
+            !(e.container_path == entry.container_path
+                && e.is_text == entry.is_text
+                && e.page_index == entry.page_index)
         });
         self.bookmarks.insert(0, entry);
         self.bookmarks.truncate(MAX_MANUAL_BOOKMARKS);
@@ -220,11 +232,58 @@ mod tests {
         store.save_to(&path).unwrap();
 
         let loaded = BookmarkStore::load_from(&path);
-        let found = loaded.find_last_position(Path::new("/tmp/novel.zip")).unwrap();
+        let found = loaded
+            .find_last_position_for(Path::new("/tmp/novel.zip"), true)
+            .unwrap();
         assert!(found.is_text);
         assert_eq!(found.entry_name, "10화.txt");
         assert_eq!(found.page_index, 9);
         assert_eq!(found.text_byte_offset, 1_234_567);
+
+        // Saving image and text positions & manual bookmarks for the EXACT SAME folder/page 0
+        // must keep both independently without overwriting each other!
+        let shared_dir = PathBuf::from("/tmp/shared_folder");
+        let img_bm = BookmarkEntry {
+            container_path: shared_dir.clone(),
+            container_kind: ContainerKind::Folder,
+            display_name: "shared_folder".to_string(),
+            entry_name: "cover.png".to_string(),
+            page_index: 0,
+            total_pages: 3,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 4000,
+            is_text: false,
+            text_byte_offset: 0,
+        };
+        let txt_bm = BookmarkEntry {
+            container_path: shared_dir.clone(),
+            container_kind: ContainerKind::Folder,
+            display_name: "shared_folder".to_string(),
+            entry_name: "1화.txt".to_string(),
+            page_index: 0,
+            total_pages: 10,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 4001,
+            is_text: true,
+            text_byte_offset: 8192,
+        };
+        store.record_last_position(img_bm.clone());
+        store.record_last_position(txt_bm.clone());
+        store.add_manual_bookmark(img_bm);
+        store.add_manual_bookmark(txt_bm);
+        store.save_to(&path).unwrap();
+
+        let reloaded = BookmarkStore::load_from(&path);
+        let img_last = reloaded.find_last_position_for(&shared_dir, false).unwrap();
+        let txt_last = reloaded.find_last_position_for(&shared_dir, true).unwrap();
+        assert_eq!(img_last.entry_name, "cover.png");
+        assert!(!img_last.is_text);
+        assert_eq!(txt_last.entry_name, "1화.txt");
+        assert!(txt_last.is_text);
+        assert_eq!(txt_last.text_byte_offset, 8192);
+        assert_eq!(reloaded.bookmarks.len(), 2);
+        assert!(reloaded.bookmarks.iter().any(|b| !b.is_text && b.entry_name == "cover.png"));
+        assert!(reloaded.bookmarks.iter().any(|b| b.is_text && b.entry_name == "1화.txt"));
 
         // Legacy TOML without `is_text` / `text_byte_offset` must still deserialize cleanly
         let legacy_toml = r#"

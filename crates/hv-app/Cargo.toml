@@ -19,6 +19,7 @@ winit.workspace = true
 egui.workspace = true
 egui-winit.workspace = true
 lru.workspace = true
+unicode-segmentation.workspace = true
 rayon.workspace = true
 directories.workspace = true
 tracing.workspace = true

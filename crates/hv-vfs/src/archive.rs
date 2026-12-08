@@ -111,17 +111,135 @@ impl ArchiveContentKind {
     }
 }
 
-/// Decodes a raw ZIP entry name, preferring UTF-8 and falling back to CP949 (for Korean Windows ZIPs).
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Extracts a verified UTF-8 filename from Info-ZIP Unicode Path Extra Field (`0x7075`) if present.
+fn extract_zip_unicode_path_extra(extra: &[u8], name_raw: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let data_size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let data_start = pos + 4;
+        let data_end = data_start.checked_add(data_size)?;
+        if data_end > extra.len() {
+            break;
+        }
+        if header_id == 0x7075 && data_size >= 5 && extra[data_start] == 1 {
+            let expected_crc = u32::from_le_bytes([
+                extra[data_start + 1],
+                extra[data_start + 2],
+                extra[data_start + 3],
+                extra[data_start + 4],
+            ]);
+            if expected_crc == crc32_ieee(name_raw)
+                && let Ok(s) = std::str::from_utf8(&extra[data_start + 5..data_end])
+                && !s.is_empty()
+            {
+                return Some(s.to_owned());
+            }
+        }
+        pos = data_end;
+    }
+    None
+}
+
+/// Decodes a legacy non-UTF-8 ZIP filename as CP949 ONLY when the raw bytes strictly form valid
+/// CP949/EUC-KR Korean sequences, preserving genuine CP437 European names (e.g. `café.txt`, `über.txt`).
+fn try_decode_cp949_filename(raw: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    let mut euckr_pairs = 0usize;
+    let mut cp949_high_trail_pairs = 0usize;
+    let mut cp949_ascii_trail_pairs = 0usize;
+
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= raw.len() {
+            // Stray trailing high byte -> not valid CP949
+            return None;
+        }
+        let next = raw[i + 1];
+        if (0xA1..=0xFE).contains(&b) && (0xA1..=0xFE).contains(&next) {
+            euckr_pairs += 1;
+            i += 2;
+        } else if (0x81..=0xA0).contains(&b) && matches!(next, 0x81..=0xFE)
+            || (0xA1..=0xC6).contains(&b) && matches!(next, 0x81..=0xA0)
+        {
+            cp949_high_trail_pairs += 1;
+            i += 2;
+        } else if (0x81..=0xC6).contains(&b) && matches!(next, 0x41..=0x5A | 0x61..=0x7A) {
+            cp949_ascii_trail_pairs += 1;
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+
+    let total_pairs = euckr_pairs + cp949_high_trail_pairs + cp949_ascii_trail_pairs;
+    if total_pairs == 0 {
+        return None;
+    }
+    // Avoid misclassifying single-byte CP437 accented Latin words like `über.txt` (`0x81 'b'`)
+    // as a lone obscure CP949 ASCII-trail UHC syllable.
+    if euckr_pairs == 0 && cp949_high_trail_pairs == 0 && cp949_ascii_trail_pairs < 2 {
+        return None;
+    }
+
+    let decoded = decode_bytes(raw, DetectedEncoding::Cp949);
+    if decoded.contains('\u{FFFD}') {
+        return None;
+    }
+    let has_cjk_or_hangul = decoded.chars().any(|c| {
+        matches!(
+            c,
+            '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' | '\u{4E00}'..='\u{9FFF}'
+        )
+    });
+    has_cjk_or_hangul.then_some(decoded)
+}
+
+/// Resolves a ZIP entry filename with explicit precedence:
+/// 1. Verified Info-ZIP Unicode Path Extra Field (`0x7075`)
+/// 2. Pure ASCII or valid UTF-8 in `name_raw()`
+/// 3. Validated CP949/EUC-KR Korean bytes in `name_raw()` (Korean Windows legacy ZIPs)
+/// 4. Standard ZIP CP437 decoding (`entry.name()`) fallback
+fn resolve_zip_entry_name_from_parts(
+    name_raw: &[u8],
+    extra_data: Option<&[u8]>,
+    cp437_fallback: Option<String>,
+) -> String {
+    if let Some(extra) = extra_data
+        && let Some(unicode_name) = extract_zip_unicode_path_extra(extra, name_raw)
+    {
+        return unicode_name;
+    }
+    if let Ok(utf8) = std::str::from_utf8(name_raw) {
+        return utf8.to_owned();
+    }
+    if let Some(cp949_name) = try_decode_cp949_filename(name_raw) {
+        return cp949_name;
+    }
+    cp437_fallback.unwrap_or_else(|| String::from_utf8_lossy(name_raw).into_owned())
+}
+
+/// Decodes a ZIP entry's display filename while preserving the raw ZIP index for extraction.
 fn decode_zip_entry_name(entry: &zip::read::ZipFile<'_, File>) -> String {
-    if let Ok(utf8) = entry.name() {
-        return utf8.into_owned();
-    }
-    let raw = entry.name_raw();
-    if let Ok(s) = std::str::from_utf8(raw) {
-        s.to_owned()
-    } else {
-        decode_bytes(raw, DetectedEncoding::Cp949)
-    }
+    let extra = entry.extra_data();
+    let fallback = entry.name().ok().map(|c| c.into_owned());
+    resolve_zip_entry_name_from_parts(entry.name_raw(), extra.as_deref(), fallback)
 }
 
 /// Virtual container reading images or text chapters directly from ZIP/CBZ, RAR/CBR, 7Z/CB7, or TAR
@@ -1014,10 +1132,7 @@ pub fn read_zip_first_image_bytes_with_limit(
         let Ok(raw) = archive.by_index_raw(idx) else {
             continue;
         };
-        let name = raw
-            .name()
-            .map(|c| c.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(raw.name_raw()).into_owned());
+        let name = decode_zip_entry_name(&raw);
         if is_archive_image_entry(&name) {
             let replace = match &best {
                 None => true,
@@ -1046,18 +1161,6 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn crc32_ieee(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
 
     /// Builds a valid minimal RAR 4.x archive containing stored (method 0x30) files.
     fn build_minimal_rar4(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1664,5 +1767,184 @@ mod tests {
 
         let _ = std::fs::remove_file(&zip_path);
         let _ = std::fs::remove_file(&sz_path);
+    }
+
+    struct RawZipEntry<'a> {
+        name_raw: &'a [u8],
+        utf8_flag: bool,
+        extra: &'a [u8],
+        body: &'a [u8],
+    }
+
+    /// Builds a raw legacy Stored ZIP archive where each entry can carry arbitrary raw filename bytes
+    /// (with UTF-8 flag bit 11 CLEARED unless `utf8_flag == true`) and optional extra fields.
+    fn build_raw_zip(entries: &[RawZipEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+
+        for entry in entries {
+            let RawZipEntry {
+                name_raw,
+                utf8_flag,
+                extra,
+                body,
+            } = *entry;
+            let local_offset = out.len() as u32;
+            let flags: u16 = if utf8_flag { 1 << 11 } else { 0 };
+            let crc = crc32_ieee(body);
+            let len = body.len() as u32;
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name_raw);
+            out.extend_from_slice(extra);
+            out.extend_from_slice(body);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&flags.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attr
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_raw);
+            central.extend_from_slice(extra);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // End of central directory
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_cp949_zip_filenames_decode_naturally_while_preserving_utf8_and_cp437() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("hv_cp949_zip_test_{nanos}.zip"));
+
+        let ch10_cp949 = hv_text::encode_for_test_cp949("제10화.txt");
+        let ch2_cp949 = hv_text::encode_for_test_cp949("제2화.txt");
+        let ch1_cp949 = hv_text::encode_for_test_cp949("제1화.txt");
+        let utf8_name = "외전.txt".as_bytes();
+        // Genuine CP437 filenames (`café.txt` = 0x82, `über.txt` = 0x81)
+        let cafe_cp437 = b"caf\x82.txt";
+        let uber_cp437 = b"\x81ber.txt";
+
+        // Info-ZIP Unicode Path Extra Field (`0x7075`) overriding legacy ASCII placeholder
+        let placeholder_raw = b"fallback.txt";
+        let unicode_target = "에필로그.txt".as_bytes();
+        let mut extra_7075 = Vec::new();
+        extra_7075.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra_7075.extend_from_slice(&((5 + unicode_target.len()) as u16).to_le_bytes());
+        extra_7075.push(1u8); // version 1
+        extra_7075.extend_from_slice(&crc32_ieee(placeholder_raw).to_le_bytes());
+        extra_7075.extend_from_slice(unicode_target);
+
+        let zip_bytes = build_raw_zip(&[
+            RawZipEntry {
+                name_raw: &ch10_cp949,
+                utf8_flag: false,
+                extra: &[],
+                body: b"chapter-10-body",
+            },
+            RawZipEntry {
+                name_raw: &ch2_cp949,
+                utf8_flag: false,
+                extra: &[],
+                body: b"chapter-2-body",
+            },
+            RawZipEntry {
+                name_raw: &ch1_cp949,
+                utf8_flag: false,
+                extra: &[],
+                body: b"chapter-1-body",
+            },
+            RawZipEntry {
+                name_raw: utf8_name,
+                utf8_flag: true,
+                extra: &[],
+                body: b"side-story-body",
+            },
+            RawZipEntry {
+                name_raw: cafe_cp437,
+                utf8_flag: false,
+                extra: &[],
+                body: b"cafe-body",
+            },
+            RawZipEntry {
+                name_raw: uber_cp437,
+                utf8_flag: false,
+                extra: &[],
+                body: b"uber-body",
+            },
+            RawZipEntry {
+                name_raw: placeholder_raw,
+                utf8_flag: false,
+                extra: &extra_7075,
+                body: b"epilogue-body",
+            },
+        ]);
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+
+        let arc = ArchiveContainer::open_texts(&zip_path).unwrap();
+        let names: Vec<&str> = arc.entries().iter().map(|e| e.name.as_str()).collect();
+
+        // CP949 entries MUST decode to crisp Korean (`제1화.txt`, NOT `┴ª1╚¡.txt`) and sort naturally!
+        let pos_1 = names.iter().position(|&n| n == "제1화.txt").expect("제1화.txt");
+        let pos_2 = names.iter().position(|&n| n == "제2화.txt").expect("제2화.txt");
+        let pos_10 = names.iter().position(|&n| n == "제10화.txt").expect("제10화.txt");
+        assert!(pos_1 < pos_2 && pos_2 < pos_10, "natural order failed: {names:?}");
+
+        // UTF-8, Info-ZIP 0x7075 Unicode extra, and genuine CP437 names must all be preserved!
+        let pos_utf8 = names.iter().position(|&n| n == "외전.txt").expect("외전.txt");
+        let pos_7075 = names.iter().position(|&n| n == "에필로그.txt").expect("에필로그.txt");
+        let pos_cafe = names.iter().position(|&n| n == "café.txt").expect("café.txt");
+        let pos_uber = names.iter().position(|&n| n == "über.txt").expect("über.txt");
+
+        // Reading each entry by index must return its exact original body
+        assert_eq!(arc.read_bytes(pos_1).unwrap().as_ref(), b"chapter-1-body");
+        assert_eq!(arc.read_bytes(pos_2).unwrap().as_ref(), b"chapter-2-body");
+        assert_eq!(arc.read_bytes(pos_10).unwrap().as_ref(), b"chapter-10-body");
+        assert_eq!(arc.read_bytes(pos_utf8).unwrap().as_ref(), b"side-story-body");
+        assert_eq!(arc.read_bytes(pos_7075).unwrap().as_ref(), b"epilogue-body");
+        assert_eq!(arc.read_bytes(pos_cafe).unwrap().as_ref(), b"cafe-body");
+        assert_eq!(arc.read_bytes(pos_uber).unwrap().as_ref(), b"uber-body");
+
+        let _ = std::fs::remove_file(&zip_path);
     }
 }

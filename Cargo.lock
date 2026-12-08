@@ -1414,6 +1414,7 @@ dependencies = [
  "rayon",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "winit",
 ]
 

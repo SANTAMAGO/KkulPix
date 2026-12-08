@@ -85,6 +85,7 @@ pub fn map_key_event(event: &KeyEvent, mods: ModifiersState) -> Option<AppAction
 
                 // Real-time GPU options, Bookmarks & Folder Browser
                 "f" if !cmd && !ctrl => Some(AppAction::ToggleBrowser),
+                "v" if !cmd && !ctrl => Some(AppAction::SwitchMixedArchiveMode),
                 "b" if !cmd => Some(AppAction::AddBookmark),
                 "h" if !cmd => Some(AppAction::ToggleUiHidden),
                 "s" if !cmd => Some(AppAction::CycleFilterMode),

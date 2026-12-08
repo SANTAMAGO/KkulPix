@@ -62,6 +62,7 @@ moxcms = "0.8"
 
 # VFS, sorting & caching
 alphanumeric-sort = "1.5"
+unicode-segmentation = "1.13"
 lru = "0.16"
 rayon = "1.10"
 crossbeam-channel = "0.5"
