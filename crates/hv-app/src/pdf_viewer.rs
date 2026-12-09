@@ -90,7 +90,7 @@ impl PdfViewerState {
         self.locked_prompt = None;
         self.load_error = None;
         self.current_page = clamped;
-        self.current_scale = scale.clamp(0.25, 6.0);
+        self.current_scale = scale;
         self.page_input = format!("{}", clamped + 1);
         self.search_snapshot = PdfSearchSnapshot::default();
         self.search_query.clear();

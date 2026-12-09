@@ -17,7 +17,7 @@ use hv_core::PdfFitMode;
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Minimum and maximum allowed PDF zoom scale factors (25% .. 600%).
+/// Manual PDF zoom limits (25% .. 600%). Automatic fit can scale further down.
 pub const PDF_MIN_SCALE: f32 = 0.25;
 pub const PDF_MAX_SCALE: f32 = 6.0;
 /// Extra horizontal viewport padding (in logical points) beyond `PDFView.pageBreakMargins`
@@ -71,13 +71,13 @@ pub fn compute_pdf_fit_scale(
             if !page_w.is_finite() || !page_h.is_finite() || page_w <= 1.0 || page_h <= 1.0 {
                 return None;
             }
-            let avail_w = (view_w - margin_h.max(0.0)).max(40.0);
-            let avail_h = (view_h - margin_v.max(0.0)).max(40.0);
-            let scale = (avail_w / page_w).min(avail_h / page_h);
+            let avail_w = (view_w - margin_h.max(0.0)).max(1.0);
+            let avail_h = (view_h - margin_v.max(0.0)).max(1.0);
+            let scale = (avail_w / page_w).min(avail_h / page_h) as f32;
             if !scale.is_finite() || scale <= 0.0 {
                 return None;
             }
-            Some((scale as f32).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE))
+            Some(scale.min(PDF_MAX_SCALE))
         }
         PdfFitMode::FitWidth => {
             if !view_w.is_finite() || view_w <= 20.0 {
@@ -87,12 +87,12 @@ pub fn compute_pdf_fit_scale(
             if !page_w.is_finite() || page_w <= 1.0 {
                 return None;
             }
-            let avail_w = (view_w - margin_h.max(0.0)).max(40.0);
-            let scale = avail_w / page_w;
+            let avail_w = (view_w - margin_h.max(0.0)).max(1.0);
+            let scale = (avail_w / page_w) as f32;
             if !scale.is_finite() || scale <= 0.0 {
                 return None;
             }
-            Some((scale as f32).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE))
+            Some(scale.min(PDF_MAX_SCALE))
         }
     }
 }
@@ -642,6 +642,7 @@ mod mac {
         last_applied_page_index: Option<usize>,
         pending_initial_dest: Option<(PdfDestinationPos, bool)>,
         last_scroll_fit_transition: Option<(usize, usize, Instant)>,
+        scroll_fit_retry_at: Option<Instant>,
     }
 
     impl NativePdfController {
@@ -752,6 +753,7 @@ mod mac {
                 last_applied_page_index: None,
                 pending_initial_dest: None,
                 last_scroll_fit_transition: None,
+                scroll_fit_retry_at: None,
             })
         }
 
@@ -913,6 +915,7 @@ mod mac {
             trigger: FitTrigger,
             explicit_anchor: Option<ReadingAnchor>,
         ) -> bool {
+            self.scroll_fit_retry_at = None;
             if self.page_count == 0 {
                 return false;
             }
@@ -963,21 +966,26 @@ mod mac {
 
             let cur_scale = self.scale_factor();
             let scale_delta = (target_scale - cur_scale).abs();
+            let scale_changed = scale_delta > 0.002_f32.min(target_scale * 0.002);
 
             if trigger == FitTrigger::ScrollPageChanged {
-                if self.last_fit_sig == Some(sig) && scale_delta <= 0.005 {
+                if self.last_fit_sig == Some(sig) && !scale_changed {
                     return false;
                 }
                 // Break rapid A -> B -> A scroll-boundary oscillation on mixed-size documents.
                 if let Some((prev_from, prev_to, when)) = self.last_scroll_fit_transition
-                    && when.elapsed() < Duration::from_millis(200)
                     && anchor.page_index == prev_from
                     && prev_from != prev_to
                 {
-                    return false;
+                    let retry_at = when + Duration::from_millis(200);
+                    if Instant::now() < retry_at {
+                        // Revisit the current page after the guard expires even if scrolling stops.
+                        self.scroll_fit_retry_at = Some(retry_at);
+                        return false;
+                    }
                 }
             } else if self.last_fit_sig == Some(sig)
-                && scale_delta <= 0.005
+                && !scale_changed
                 && trigger == FitTrigger::ExplicitNavigation
             {
                 if self.fit_mode == PdfFitMode::FitPage
@@ -991,11 +999,14 @@ mod mac {
             }
 
             let prev_page_for_bounce = self.last_applied_page_index.unwrap_or(anchor.page_index);
-            let scale_changed = scale_delta > 0.002;
 
             self.with_suppressed_notifications(|| {
                 unsafe {
                     let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                    let _: () = msg_send![
+                        &*self.pdf_view,
+                        setMinScaleFactor: PDF_MIN_SCALE.min(target_scale) as f64
+                    ];
                     if scale_changed {
                         let _: () = msg_send![&*self.pdf_view, setScaleFactor: target_scale as f64];
                     }
@@ -1147,6 +1158,7 @@ mod mac {
             self.last_applied_page_index = None;
             self.pending_initial_dest = None;
             self.last_scroll_fit_transition = None;
+            self.scroll_fit_retry_at = None;
             PdfOpenOutcome::Opened(info)
         }
 
@@ -1174,6 +1186,7 @@ mod mac {
             self.last_applied_page_index = None;
             self.pending_initial_dest = None;
             self.last_scroll_fit_transition = None;
+            self.scroll_fit_retry_at = None;
             self.set_visible(false);
         }
 
@@ -1318,6 +1331,7 @@ mod mac {
 
         pub fn set_fit_mode(&mut self, mode: PdfFitMode, custom_scale: f32) {
             let anchor = self.capture_reading_anchor();
+            self.scroll_fit_retry_at = None;
             self.fit_mode = mode;
             self.custom_scale = custom_scale.clamp(PDF_MIN_SCALE, PDF_MAX_SCALE);
             self.last_fit_sig = None;
@@ -1335,6 +1349,8 @@ mod mac {
                     self.with_suppressed_notifications(|| unsafe {
                         let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
                         let _: () =
+                            msg_send![&*self.pdf_view, setMinScaleFactor: PDF_MIN_SCALE as f64];
+                        let _: () =
                             msg_send![&*self.pdf_view, setScaleFactor: self.custom_scale as f64];
                     });
                 }
@@ -1347,15 +1363,28 @@ mod mac {
             self.apply_fit_scale(FitTrigger::ScrollPageChanged, None)
         }
 
-        pub fn scale_factor(&self) -> f32 {
-            let s: f64 = unsafe { msg_send![&*self.pdf_view, scaleFactor] };
-            (s as f32).clamp(0.1, 10.0)
+        pub fn scroll_fit_retry_at(&self) -> Option<Instant> {
+            self.scroll_fit_retry_at
         }
 
-        pub fn zoom_by(&mut self, factor: f32) -> f32 {
-            let next = (self.scale_factor() * factor).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE);
+        pub fn scale_factor(&self) -> f32 {
+            let s: f64 = unsafe { msg_send![&*self.pdf_view, scaleFactor] };
+            let scale = s as f32;
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        }
+
+        pub fn zoom_by(&mut self, factor: f32) -> Option<f32> {
+            let current = self.scale_factor();
+            let next = (current * factor).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE);
+            if next == current || (factor < 1.0 && next > current) {
+                return None;
+            }
             self.set_fit_mode(PdfFitMode::CustomZoom, next);
-            next
+            Some(self.scale_factor())
         }
 
         pub fn go_to_page(&mut self, page_index: usize) {
@@ -1818,11 +1847,14 @@ impl NativePdfController {
     pub fn sync_fit_for_current_page(&mut self) -> bool {
         false
     }
+    pub fn scroll_fit_retry_at(&self) -> Option<std::time::Instant> {
+        None
+    }
     pub fn scale_factor(&self) -> f32 {
         1.0
     }
-    pub fn zoom_by(&mut self, _factor: f32) -> f32 {
-        1.0
+    pub fn zoom_by(&mut self, _factor: f32) -> Option<f32> {
+        None
     }
     pub fn go_to_page(&mut self, _page_index: usize) {}
     pub fn next_page(&mut self) {}
@@ -2423,6 +2455,48 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
             ctrl.scale_factor()
         );
 
+        let poster_path = std::env::temp_dir().join(format!("kkulpix_fit_a0_{nanos}.pdf"));
+        std::fs::write(
+            &poster_path,
+            build_custom_pages_pdf(&[TestPdfPageSpec {
+                media_w: 2384.0,
+                media_h: 3370.0,
+                crop_box: None,
+                rotate: 0,
+            }]),
+        )
+        .unwrap();
+        assert!(matches!(ctrl.open_url(&poster_path), PdfOpenOutcome::Opened(_)));
+        ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0);
+        ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
+        for mode in [PdfDisplayMode::Paged, PdfDisplayMode::ContinuousScroll] {
+            ctrl.set_display_mode(mode);
+            let scale = ctrl.scale_factor();
+            let (rect, view) = ctrl.current_page_rect_in_view().unwrap();
+            assert!((0.20..0.23).contains(&scale), "{mode:?}: {scale}");
+            assert!(
+                rect.origin.x >= -1.5
+                    && rect.origin.x + rect.size.width <= view.size.width + 1.5
+                    && rect.origin.y >= -1.5
+                    && rect.origin.y + rect.size.height <= view.size.height + 1.5,
+                "{mode:?} clipped A0 page: rect={rect:?} view={view:?}"
+            );
+        }
+        let fit_scale = ctrl.scale_factor();
+        assert_eq!(ctrl.zoom_by(1.0 / 1.15), None);
+        assert_eq!(ctrl.scale_factor(), fit_scale);
+        assert!(ctrl.zoom_by(1.15).is_some_and(|scale| scale > fit_scale));
+        ctrl.set_frame_logical(0.0, 42.0, 500.0, 748.0);
+        ctrl.set_fit_mode(PdfFitMode::FitWidth, 1.0);
+        let (rect, view) = ctrl.current_page_rect_in_view().unwrap();
+        assert!(
+            rect.origin.x >= -1.5 && rect.origin.x + rect.size.width <= view.size.width + 1.5,
+            "FitWidth clipped A0 page: rect={rect:?} view={view:?}"
+        );
+        ctrl.set_fit_mode(PdfFitMode::CustomZoom, 0.20);
+        assert!((ctrl.scale_factor() - PDF_MIN_SCALE).abs() < 0.001);
+
+        let _ = std::fs::remove_file(&poster_path);
         let _ = std::fs::remove_file(&pdf_path);
     }
 
@@ -2666,6 +2740,22 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
             !ctrl.sync_fit_for_current_page(),
             "second sync_fit_for_current_page must be a no-op (zero oscillation)"
         );
+
+        ctrl.simulate_raw_scroll_to_page(0);
+        assert_eq!(ctrl.current_page_index(), 0);
+        if !ctrl.sync_fit_for_current_page() {
+            let retry_at = ctrl
+                .scroll_fit_retry_at()
+                .expect("reverse scroll fit must be retried");
+            std::thread::sleep(retry_at.saturating_duration_since(std::time::Instant::now()));
+            assert!(
+                ctrl.sync_fit_for_current_page(),
+                "the deferred fit must update the reverse scroll page"
+            );
+        }
+        assert_eq!(ctrl.current_page_index(), 0);
+        assert!((1.30..=1.38).contains(&ctrl.scale_factor()));
+        assert_eq!(ctrl.scroll_fit_retry_at(), None);
 
         // Simulate scrolling onto landscape Page 2 (842x595)
         ctrl.simulate_raw_scroll_to_page(2);

@@ -2991,25 +2991,21 @@ impl KkulPixApp {
                 let _ = self.config.save();
                 self.show_toast(format!("PDF 확대: {}", mode.label_ko()));
             }
-            PdfViewerAction::ZoomIn => {
-                if let Some(ref mut pdf) = self.native_pdf {
-                    let s = pdf.zoom_by(1.15);
+            action @ (PdfViewerAction::ZoomIn | PdfViewerAction::ZoomOut) => {
+                let factor = if matches!(action, PdfViewerAction::ZoomIn) {
+                    1.15
+                } else {
+                    1.0 / 1.15
+                };
+                if let Some(ref mut pdf) = self.native_pdf
+                    && let Some(scale) = pdf.zoom_by(factor)
+                {
                     self.config.pdf_viewer.fit_mode = PdfFitMode::CustomZoom;
-                    self.config.pdf_viewer.zoom_scale = s;
-                    self.pdf_viewer.current_scale = s;
+                    self.config.pdf_viewer.zoom_scale = scale;
+                    self.pdf_viewer.current_scale = scale;
+                    let _ = self.config.save();
+                    self.request_redraw();
                 }
-                let _ = self.config.save();
-                self.request_redraw();
-            }
-            PdfViewerAction::ZoomOut => {
-                if let Some(ref mut pdf) = self.native_pdf {
-                    let s = pdf.zoom_by(1.0 / 1.15);
-                    self.config.pdf_viewer.fit_mode = PdfFitMode::CustomZoom;
-                    self.config.pdf_viewer.zoom_scale = s;
-                    self.pdf_viewer.current_scale = s;
-                }
-                let _ = self.config.save();
-                self.request_redraw();
             }
             PdfViewerAction::ResetZoom => {
                 self.config.pdf_viewer.fit_mode = PdfFitMode::FitPage;
@@ -5196,6 +5192,18 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
+        if self.mode == AppMode::PdfViewer
+            && let Some(ref mut pdf) = self.native_pdf
+            && pdf.scroll_fit_retry_at().is_some_and(|deadline| now >= deadline)
+            && pdf.sync_fit_for_current_page()
+        {
+            self.pdf_viewer.sync_page(pdf.current_page_index());
+            self.pdf_viewer.current_scale = pdf.scale_factor();
+            self.record_current_auto_bookmark_throttled();
+            self.update_window_title();
+            self.request_redraw();
+        }
+
         // Advance active animation frame when due
         if self.mode == AppMode::Viewer
             && self.anim_playing
@@ -5237,6 +5245,14 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
             && let Some(next_at) = self.anim_next_frame_at
         {
             consider(next_at);
+        }
+        if self.mode == AppMode::PdfViewer
+            && let Some(deadline) = self
+                .native_pdf
+                .as_ref()
+                .and_then(NativePdfController::scroll_fit_retry_at)
+        {
+            consider(deadline);
         }
 
         match earliest {
