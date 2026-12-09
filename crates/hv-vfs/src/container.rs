@@ -29,6 +29,15 @@ pub enum ImageBytes {
     Owned(Vec<u8>),
 }
 
+impl ImageBytes {
+    /// Transfers ownership of the underlying byte buffer without copying.
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+        }
+    }
+}
+
 impl AsRef<[u8]> for ImageBytes {
     fn as_ref(&self) -> &[u8] {
         match self {
@@ -78,6 +87,17 @@ pub trait ImageContainer: Send + Sync {
     fn display_name(&self) -> String;
     fn entries(&self) -> &[ImageEntry];
     fn read_bytes(&self, index: usize) -> Result<ImageBytes, VfsError>;
+
+    /// Stable container-internal identity for `index` that survives filename-encoding changes
+    /// and re-sorting (e.g. ZIP central-directory index + raw-name/body CRC32 + size).
+    fn stable_entry_id(&self, _index: usize) -> Option<&str> {
+        None
+    }
+
+    /// Resolves the current sorted display index matching `entry_id`, if supported by this container.
+    fn index_of_stable_entry_id(&self, _entry_id: &str) -> Option<usize> {
+        None
+    }
 
     fn len(&self) -> usize {
         self.entries().len()

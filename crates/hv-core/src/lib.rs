@@ -123,6 +123,7 @@ mod tests {
                             text_byte_offset: 0,
                             text_row_offset: 0,
                             text_char_offset: 0,
+                            entry_id: None,
                         });
                         store.save_to(&bm_p).unwrap();
                     }

@@ -52,6 +52,8 @@ enum ArchiveBackend {
     Zip {
         archive: Mutex<zip::ZipArchive<File>>,
         zip_indices: Vec<usize>,
+        /// Stable per-entry identity (`zip:<idx>:<name_crc>:<body_crc>:<size>`) surviving encoding re-sorts.
+        stable_ids: Vec<String>,
     },
     Rar {
         archive_path: PathBuf,
@@ -409,14 +411,18 @@ impl ArchiveContainer {
             .map_err(|e| VfsError::Archive(format!("ZIP open error: {e}")))?;
 
         let scan_count = archive.len().min(MAX_ARCHIVE_ENTRIES);
-        let mut items: Vec<(String, usize, u64)> = Vec::new();
+        let mut items: Vec<(String, usize, u64, String)> = Vec::new();
         for idx in 0..scan_count {
             let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
             let name = decode_zip_entry_name(&entry, filename_encoding);
             if content_kind.matches(&name) {
-                items.push((name, idx, entry.size()));
+                let name_crc = crc32_ieee(entry.name_raw());
+                let body_crc = entry.crc32();
+                let size = entry.size();
+                let stable_id = format!("zip:{idx}:{name_crc:08x}:{body_crc:08x}:{size}");
+                items.push((name, idx, size, stable_id));
             }
         }
 
@@ -428,7 +434,8 @@ impl ArchiveContainer {
 
         let mut entries = Vec::with_capacity(items.len());
         let mut zip_indices = Vec::with_capacity(items.len());
-        for (name, zidx, size) in items {
+        let mut stable_ids = Vec::with_capacity(items.len());
+        for (name, zidx, size, stable_id) in items {
             entries.push(ImageEntry {
                 path: path.join(&name),
                 name,
@@ -436,6 +443,7 @@ impl ArchiveContainer {
                 modified: None,
             });
             zip_indices.push(zidx);
+            stable_ids.push(stable_id);
         }
 
         Ok(Self {
@@ -444,6 +452,7 @@ impl ArchiveContainer {
             backend: ArchiveBackend::Zip {
                 archive: Mutex::new(archive),
                 zip_indices,
+                stable_ids,
             },
             content_kind,
             max_entry_bytes,
@@ -666,6 +675,22 @@ impl ImageContainer for ArchiveContainer {
         &self.entries
     }
 
+    fn stable_entry_id(&self, index: usize) -> Option<&str> {
+        match &self.backend {
+            ArchiveBackend::Zip { stable_ids, .. } => stable_ids.get(index).map(|s| s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn index_of_stable_entry_id(&self, entry_id: &str) -> Option<usize> {
+        match &self.backend {
+            ArchiveBackend::Zip { stable_ids, .. } => {
+                stable_ids.iter().position(|id| id == entry_id)
+            }
+            _ => None,
+        }
+    }
+
     fn read_bytes(&self, index: usize) -> Result<ImageBytes, VfsError> {
         if index >= self.entries.len() {
             return Err(VfsError::IndexOutOfBounds(index));
@@ -678,6 +703,7 @@ impl ImageContainer for ArchiveContainer {
             ArchiveBackend::Zip {
                 archive,
                 zip_indices,
+                ..
             } => {
                 let zidx = zip_indices[index];
                 let entry_label = &self.entries[index].name;
@@ -2119,6 +2145,124 @@ mod tests {
             .position(|&n| n == "créé.png")
             .expect("CP437 mode must decode créé.png in Image Viewer too");
         assert_eq!(img_cp437.read_bytes(pos_cree_img).unwrap().as_ref(), b"PNG-CREE-COVER");
+
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stable_zip_entry_id_tracks_same_text_and_image_when_encoding_flips_sort_order() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("hv_zip_sort_flip_{nanos}.zip"));
+
+        // Under CP949: `가.txt` < `똠.txt`, `가.png` < `똠.png`.
+        // Under CP437: `가` (0xB0 0xA1 -> `░í`) sorts AFTER `똠` (0x8E 0x63 -> `Äc`) — sort order FLIPS!
+        let ga_txt = hv_text::encode_for_test_cp949("가.txt");
+        let ddom_txt = hv_text::encode_for_test_cp949("똠.txt");
+        let ga_png = hv_text::encode_for_test_cp949("가.png");
+        let ddom_png = hv_text::encode_for_test_cp949("똠.png");
+
+        let zip_bytes = build_raw_zip(&[
+            RawZipEntry {
+                name_raw: &ga_txt,
+                utf8_flag: false,
+                extra: &[],
+                body: b"body-of-ga-txt",
+            },
+            RawZipEntry {
+                name_raw: &ddom_txt,
+                utf8_flag: false,
+                extra: &[],
+                body: b"body-of-ddom-txt",
+            },
+            RawZipEntry {
+                name_raw: &ga_png,
+                utf8_flag: false,
+                extra: &[],
+                body: b"bytes-of-ga-png",
+            },
+            RawZipEntry {
+                name_raw: &ddom_png,
+                utf8_flag: false,
+                extra: &[],
+                body: b"bytes-of-ddom-png",
+            },
+        ]);
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+
+        let txt_cp949 = ArchiveContainer::open_texts_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp949,
+        )
+        .unwrap();
+        let ga_idx_cp949 = txt_cp949
+            .entries()
+            .iter()
+            .position(|e| e.name == "가.txt")
+            .unwrap();
+        let ga_txt_id = txt_cp949.stable_entry_id(ga_idx_cp949).unwrap().to_owned();
+
+        let img_cp949 = ArchiveContainer::open_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp949,
+        )
+        .unwrap();
+        let ga_img_idx_cp949 = img_cp949
+            .entries()
+            .iter()
+            .position(|e| e.name == "가.png")
+            .unwrap();
+        let ga_img_id = img_cp949
+            .stable_entry_id(ga_img_idx_cp949)
+            .unwrap()
+            .to_owned();
+
+        // Confirm sort order actually flipped under CP437, yet stable_entry_id finds the EXACT same body!
+        let txt_cp437 = ArchiveContainer::open_texts_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp437,
+        )
+        .unwrap();
+        let ga_idx_cp437 = txt_cp437.index_of_stable_entry_id(&ga_txt_id).unwrap();
+        assert_ne!(
+            ga_idx_cp949, ga_idx_cp437,
+            "CP949 vs CP437 must flip sort order of 가.txt and 똠.txt"
+        );
+        assert_eq!(
+            txt_cp437.read_bytes(ga_idx_cp437).unwrap().as_ref(),
+            b"body-of-ga-txt"
+        );
+
+        let img_cp437 = ArchiveContainer::open_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp437,
+        )
+        .unwrap();
+        let ga_img_idx_cp437 = img_cp437.index_of_stable_entry_id(&ga_img_id).unwrap();
+        assert_ne!(ga_img_idx_cp949, ga_img_idx_cp437);
+        assert_eq!(
+            img_cp437.read_bytes(ga_img_idx_cp437).unwrap().as_ref(),
+            b"bytes-of-ga-png"
+        );
+
+        // Full cycle Auto -> CP949 -> CP437 -> Auto keeps pointing to the exact same bodies!
+        for enc in [
+            ArchiveFilenameEncoding::Auto,
+            ArchiveFilenameEncoding::Cp949,
+            ArchiveFilenameEncoding::Cp437,
+            ArchiveFilenameEncoding::Auto,
+        ] {
+            let t = ArchiveContainer::open_texts_with_filename_encoding(&zip_path, enc).unwrap();
+            let ti = t.index_of_stable_entry_id(&ga_txt_id).unwrap();
+            assert_eq!(t.read_bytes(ti).unwrap().as_ref(), b"body-of-ga-txt");
+
+            let im = ArchiveContainer::open_with_filename_encoding(&zip_path, enc).unwrap();
+            let ii = im.index_of_stable_entry_id(&ga_img_id).unwrap();
+            assert_eq!(im.read_bytes(ii).unwrap().as_ref(), b"bytes-of-ga-png");
+        }
 
         let _ = std::fs::remove_file(&zip_path);
     }

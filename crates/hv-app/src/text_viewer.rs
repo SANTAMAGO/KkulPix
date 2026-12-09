@@ -46,6 +46,46 @@ struct PageCursor {
     char_offset: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextPageState {
+    /// Layout not yet computed or invalidated after file shrink/replace/resize; must recompute before deciding EOF.
+    NeedsLayout,
+    /// Concrete next page cursor within the current chapter.
+    Cursor(PageCursor),
+    /// Confirmed at the actual end of the current chapter.
+    AtEof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PagedLayoutSignature {
+    width_tenths: i32,
+    height_tenths: i32,
+    font_family: TextFontFamily,
+    font_size_tenths: i32,
+    letter_spacing_tenths: i32,
+    line_height_hundredths: i32,
+}
+
+impl PagedLayoutSignature {
+    fn from_rect_and_cfg(rect: Rect, cfg: &TextViewerConfig) -> Self {
+        Self {
+            width_tenths: (rect.width() * 10.0).round() as i32,
+            height_tenths: (rect.height() * 10.0).round() as i32,
+            font_family: cfg.font_family,
+            font_size_tenths: (cfg.font_size * 10.0).round() as i32,
+            letter_spacing_tenths: (cfg.letter_spacing * 10.0).round() as i32,
+            line_height_hundredths: (cfg.line_height_multiplier * 100.0).round() as i32,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedLayoutEnv {
+    ctx: egui::Context,
+    content_width: f32,
+    content_height: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum TextViewerAction {
     OpenBrowser,
@@ -124,6 +164,9 @@ pub struct TextViewerState {
     pub current_row_offset: usize,
     /// Character offset of the top visible row within the line at `current_byte_offset`.
     pub current_char_offset: usize,
+    /// Authoritative character anchor within the current line that remains stable across live
+    /// window resizes and font-size adjustments without drifting backward.
+    anchor_char_offset: usize,
     /// Deferred character anchor resolved into the exact wrapped row on the next layout pass
     /// (makes restored mid-paragraph positions resilient even if window width or font size changed).
     pending_restore_char_offset: Option<usize>,
@@ -132,8 +175,12 @@ pub struct TextViewerState {
     /// Number of wrapped rows rendered on the most recent Paged frame (used for backward stepping
     /// after restoring a mid-paragraph position with empty `page_history`).
     last_paged_rows: usize,
-    /// Cursor immediately following the last rendered line/row of the current page (Paged mode).
-    next_page_cursor: Option<PageCursor>,
+    /// Next-page pagination state for Paged mode (distinguishes NeedsLayout from confirmed AtEof).
+    next_page_state: NextPageState,
+    /// Layout signature of the most recently rendered Paged frame (detects live width/font changes).
+    last_layout_sig: Option<PagedLayoutSignature>,
+    /// Cached egui context and content column dimensions for on-demand repagination before next draw.
+    cached_layout_env: Option<CachedLayoutEnv>,
     /// History stack of previous page cursors for exact backward page turns.
     page_history: Vec<PageCursor>,
 
@@ -162,10 +209,13 @@ impl Default for TextViewerState {
             current_byte_offset: 0,
             current_row_offset: 0,
             current_char_offset: 0,
+            anchor_char_offset: 0,
             pending_restore_char_offset: None,
             pending_scroll_restore: false,
             last_paged_rows: 1,
-            next_page_cursor: None,
+            next_page_state: NextPageState::NeedsLayout,
+            last_layout_sig: None,
+            cached_layout_env: None,
             page_history: Vec::new(),
             window_chunks: Vec::new(),
             scroll_px: 0.0,
@@ -275,10 +325,11 @@ impl TextViewerState {
         self.load_error = None;
         self.window_chunks.clear();
         self.page_history.clear();
-        self.next_page_cursor = None;
+        self.next_page_state = NextPageState::NeedsLayout;
         self.current_byte_offset = 0;
         self.current_row_offset = 0;
         self.current_char_offset = 0;
+        self.anchor_char_offset = 0;
         self.pending_restore_char_offset = None;
         self.pending_scroll_restore = false;
         self.scroll_px = 0.0;
@@ -293,12 +344,13 @@ impl TextViewerState {
         };
 
         // Local disk TXT files open via `TextSource::from_file` (true O(1) lazy seek, never reads
-        // full file into RAM!). Archive entries read bounded bytes and still decode lazily in 64 KiB chunks.
+        // full file into RAM!). Archive entries move ownership of `ImageBytes::Owned` directly
+        // into `TextSource` with zero full-buffer copy, while still decoding lazily in 64 KiB chunks.
         let source_res = match container.kind() {
             ContainerKind::Folder => TextSource::from_file(&entry.path).map_err(|e| e.to_string()),
             ContainerKind::Archive => container
                 .read_bytes(self.current_index)
-                .map(|b| TextSource::from_bytes(b.as_ref().to_vec()))
+                .map(|b| TextSource::from_bytes(b.into_vec()))
                 .map_err(|e| e.to_string()),
         };
 
@@ -347,16 +399,22 @@ impl TextViewerState {
         if same_line_anchor {
             self.current_row_offset = target.row_offset;
             self.current_char_offset = target.char_offset;
+            self.anchor_char_offset = target.char_offset;
             self.pending_restore_char_offset = (target.char_offset > 0).then_some(target.char_offset);
             self.pending_scroll_restore = target.row_offset > 0 || target.char_offset > 0;
         } else {
             self.current_row_offset = 0;
             self.current_char_offset = 0;
+            self.anchor_char_offset = 0;
             self.pending_restore_char_offset = None;
             self.pending_scroll_restore = false;
         }
 
-        self.next_page_cursor = None;
+        self.next_page_state = if snapped >= total {
+            NextPageState::AtEof
+        } else {
+            NextPageState::NeedsLayout
+        };
         self.page_history.clear();
         self.scroll_px = 0.0;
         self.pending_scroll_delta = 0.0;
@@ -385,60 +443,95 @@ impl TextViewerState {
         self.seek_to_byte(cur);
     }
 
-    /// Synchronizes active window chunks and cursors when a backing local TXT file shrinks on disk.
-    fn sync_doc_truncation(&mut self) {
+    /// Synchronizes active window chunks and cursors when a backing local TXT file is atomically
+    /// replaced (temp write + rename) or resized/truncated in place on disk.
+    /// Returns `true` when an external file replacement occurred.
+    fn sync_doc_changes(&mut self) -> bool {
         let Some(ref mut doc) = self.doc else {
-            return;
+            return false;
         };
-        let total = doc.refresh_total_bytes();
+        let outcome = doc.refresh_backing();
+        let total = outcome.total_bytes;
         let start_min = doc.content_start_byte();
 
+        if outcome.replaced {
+            self.window_chunks.clear();
+            self.page_history.clear();
+            self.scroll_px = 0.0;
+            self.pending_scroll_delta = 0.0;
+            self.current_row_offset = 0;
+            self.current_char_offset = 0;
+            self.anchor_char_offset = 0;
+            self.pending_restore_char_offset = None;
+            self.pending_scroll_restore = false;
+
+            if total <= start_min {
+                self.current_byte_offset = total;
+                self.next_page_state = NextPageState::AtEof;
+                return true;
+            }
+
+            let clamped = self.current_byte_offset.clamp(start_min, total);
+            let target = if clamped >= total {
+                start_min
+            } else {
+                doc.snap_to_line_start(clamped).unwrap_or(start_min)
+            };
+            self.current_byte_offset = target;
+            self.next_page_state = if target >= total {
+                NextPageState::AtEof
+            } else {
+                NextPageState::NeedsLayout
+            };
+
+            if let Ok(first) = doc.load_chunk_starting_at(target) {
+                let next_start = first.end_byte;
+                if !first.lines.is_empty() || first.end_byte > first.start_byte {
+                    self.window_chunks.push(first);
+                }
+                if next_start < doc.total_bytes()
+                    && let Ok(second) = doc.load_chunk_starting_at(next_start)
+                    && !second.lines.is_empty()
+                {
+                    self.window_chunks.push(second);
+                }
+            }
+            return true;
+        }
+
         let window_has_stale = self.window_chunks.iter().any(|c| {
-            c.end_byte > total
-                || c.start_byte > total
-                || (total == 0 && !c.lines.is_empty())
+            c.end_byte > total || c.start_byte > total || (total == 0 && !c.lines.is_empty())
         });
         let cursor_past_eof = self.current_byte_offset > total
             || (self.current_byte_offset == total
                 && (self.current_row_offset > 0 || self.current_char_offset > 0));
 
         if !window_has_stale && !cursor_past_eof {
-            if let Some(next) = self.next_page_cursor
+            if let NextPageState::Cursor(next) = self.next_page_state
                 && next.byte_offset > total
             {
-                self.next_page_cursor = Some(PageCursor {
-                    byte_offset: total,
-                    row_offset: 0,
-                    char_offset: 0,
-                });
+                self.next_page_state = NextPageState::NeedsLayout;
             }
-            return;
+            return false;
         }
 
-        // Prune stale chunks past the new real EOF and clamp cursor cleanly.
+        // File shrank in place: prune stale chunks past real EOF and update cursor/next_page_state.
         self.window_chunks.clear();
         if self.current_byte_offset >= total {
             self.current_byte_offset = total.max(start_min).min(total);
             self.current_row_offset = 0;
             self.current_char_offset = 0;
+            self.anchor_char_offset = 0;
             self.pending_restore_char_offset = None;
             self.pending_scroll_restore = false;
             self.scroll_px = 0.0;
-            self.next_page_cursor = Some(PageCursor {
-                byte_offset: total,
-                row_offset: 0,
-                char_offset: 0,
-            });
-            return;
+            self.next_page_state = NextPageState::AtEof;
+            return false;
         }
 
-        // File shrank while current_byte_offset is still < total: invalidate stale next_page_cursor
-        // if it pointed past EOF or into rows of the truncated current line, then reload window.
-        if let Some(next) = self.next_page_cursor
-            && (next.byte_offset >= total || next.byte_offset == self.current_byte_offset)
-        {
-            self.next_page_cursor = None;
-        }
+        // File shrank while `current_byte_offset < total`: invalidate next_page_state as
+        // `NeedsLayout` (NOT `AtEof`!) so `page_forward` recomputes pagination on remaining content.
+        self.next_page_state = NextPageState::NeedsLayout;
         self.scroll_px = 0.0;
 
         if let Ok(first) = doc.load_chunk_starting_at(self.current_byte_offset) {
@@ -453,41 +546,258 @@ impl TextViewerState {
                 self.window_chunks.push(second);
             }
         }
+        false
+    }
+
+    /// Recomputes `next_page_state` (and resolves current row/char bounds) using the cached egui
+    /// font metrics when pagination was invalidated before the next render frame (e.g. file shrunk
+    /// on disk immediately prior to pressing Page Down).
+    fn recompute_next_page_state(&mut self, cfg: &TextViewerConfig) {
+        let total_bytes = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
+        if self.current_byte_offset >= total_bytes || total_bytes == 0 {
+            self.next_page_state = NextPageState::AtEof;
+            return;
+        }
+        self.ensure_window_covers(self.current_byte_offset);
+        let Some(env) = self.cached_layout_env.clone() else {
+            return;
+        };
+
+        let line_px = (cfg.font_size * cfg.line_height_multiplier).max(cfg.font_size + 2.0);
+        let blank_line_px = line_px * 0.65;
+        let font_id = FontId::new(cfg.font_size, egui_font_family_for(cfg.font_family));
+        let pal = palette_for(cfg.theme);
+
+        let mut cursor_y = 0.0f32;
+        let max_y = env.content_height;
+        let mut next_state = NextPageState::AtEof;
+        let mut rendered_any = false;
+        let mut reached_doc_end = true;
+        let mut total_rows_rendered = 0usize;
+        let mut resolved_top: Option<(usize, usize, usize)> = None;
+
+        let pending_char = self.pending_restore_char_offset;
+
+        'chunks: for chunk in &self.window_chunks {
+            if chunk.end_byte <= self.current_byte_offset {
+                continue;
+            }
+            for line in &chunk.lines {
+                if line.end_byte <= self.current_byte_offset {
+                    continue;
+                }
+                let is_anchor_line = line.start_byte == self.current_byte_offset;
+
+                if line.text.trim().is_empty() {
+                    if rendered_any {
+                        if cursor_y + blank_line_px > max_y {
+                            next_state = NextPageState::Cursor(PageCursor {
+                                byte_offset: line.end_byte,
+                                row_offset: 0,
+                                char_offset: 0,
+                            });
+                            reached_doc_end = false;
+                            break 'chunks;
+                        }
+                        cursor_y += blank_line_px;
+                    }
+                    continue;
+                }
+
+                let galley = layout_line_with_ctx(
+                    &env.ctx,
+                    &line.text,
+                    &font_id,
+                    pal.text,
+                    cfg.letter_spacing,
+                    line_px,
+                    env.content_width,
+                );
+                let total_rows = galley.rows.len();
+                if total_rows == 0 {
+                    continue;
+                }
+
+                let start_row = if is_anchor_line {
+                    let row = if let Some(target_char) = pending_char {
+                        row_for_char_offset(&galley, target_char)
+                    } else if self.current_row_offset < total_rows {
+                        self.current_row_offset
+                    } else if self.anchor_char_offset > 0 {
+                        row_for_char_offset(&galley, self.anchor_char_offset)
+                    } else {
+                        total_rows.saturating_sub(1)
+                    };
+                    let row_start = char_offset_for_row(&galley, row);
+                    let row_end = row_start + galley.rows[row].glyphs.len();
+                    resolved_top = Some((row, row_start, row_end));
+                    row
+                } else {
+                    0
+                };
+
+                let mut rows_that_fit = 0usize;
+                let mut used_h = 0.0f32;
+                for r_idx in start_row..total_rows {
+                    let row_h = galley.rows[r_idx].rect().height().max(line_px);
+                    if cursor_y + used_h + row_h > max_y && (rendered_any || rows_that_fit > 0) {
+                        break;
+                    }
+                    used_h += row_h;
+                    rows_that_fit += 1;
+                }
+
+                if rows_that_fit == 0 {
+                    next_state = NextPageState::Cursor(PageCursor {
+                        byte_offset: line.start_byte,
+                        row_offset: start_row,
+                        char_offset: char_offset_for_row(&galley, start_row),
+                    });
+                    reached_doc_end = false;
+                    break 'chunks;
+                }
+
+                let first_row_top = galley.rows[start_row].rect().min.y;
+                let last_row_bot = galley.rows[start_row + rows_that_fit - 1].rect().max.y;
+                let clip_h = (last_row_bot - first_row_top).max(used_h);
+                cursor_y += clip_h;
+                rendered_any = true;
+                total_rows_rendered += rows_that_fit;
+
+                let next_row = start_row + rows_that_fit;
+                if next_row < total_rows {
+                    next_state = NextPageState::Cursor(PageCursor {
+                        byte_offset: line.start_byte,
+                        row_offset: next_row,
+                        char_offset: char_offset_for_row(&galley, next_row),
+                    });
+                    reached_doc_end = false;
+                    break 'chunks;
+                }
+            }
+        }
+
+        if let Some((row, row_start, row_end)) = resolved_top {
+            self.current_row_offset = row;
+            if self.anchor_char_offset < row_start || self.anchor_char_offset >= row_end.max(row_start + 1) {
+                self.anchor_char_offset = row_start;
+                self.current_char_offset = row_start;
+            }
+            self.pending_restore_char_offset = None;
+        }
+        if total_rows_rendered > 0 {
+            self.last_paged_rows = total_rows_rendered;
+        }
+
+        if reached_doc_end {
+            let last_window_end = self
+                .window_chunks
+                .last()
+                .map(|c| c.end_byte.min(total_bytes))
+                .unwrap_or(total_bytes);
+            if last_window_end < total_bytes && last_window_end > self.current_byte_offset {
+                next_state = NextPageState::Cursor(PageCursor {
+                    byte_offset: last_window_end,
+                    row_offset: 0,
+                    char_offset: 0,
+                });
+            } else {
+                next_state = NextPageState::AtEof;
+            }
+        }
+
+        self.next_page_state = next_state;
+    }
+
+    /// Syncs `current_char_offset` & `anchor_char_offset` immediately from `current_row_offset`
+    /// using cached font metrics (e.g. after stepping backward within a paragraph when `page_history`
+    /// was empty after resize or bookmark restore).
+    fn sync_char_offset_from_current_row(&mut self, cfg: &TextViewerConfig) {
+        if self.current_row_offset == 0 {
+            self.current_char_offset = 0;
+            self.anchor_char_offset = 0;
+            return;
+        }
+        let Some(env) = self.cached_layout_env.clone() else {
+            return;
+        };
+        let line_px = (cfg.font_size * cfg.line_height_multiplier).max(cfg.font_size + 2.0);
+        let font_id = FontId::new(cfg.font_size, egui_font_family_for(cfg.font_family));
+        let pal = palette_for(cfg.theme);
+
+        for chunk in &self.window_chunks {
+            for line in &chunk.lines {
+                if line.start_byte == self.current_byte_offset {
+                    let galley = layout_line_with_ctx(
+                        &env.ctx,
+                        &line.text,
+                        &font_id,
+                        pal.text,
+                        cfg.letter_spacing,
+                        line_px,
+                        env.content_width,
+                    );
+                    if !galley.rows.is_empty() {
+                        let clamped = self.current_row_offset.min(galley.rows.len() - 1);
+                        let ch = char_offset_for_row(&galley, clamped);
+                        self.current_row_offset = clamped;
+                        self.current_char_offset = ch;
+                        self.anchor_char_offset = ch;
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     /// Advances forward by one page (Paged mode) or ~85% viewport height (Continuous Scroll).
     /// Returns `true` if chapter or reading position changed.
     pub fn page_forward(&mut self, cfg: &TextViewerConfig) -> bool {
-        self.sync_doc_truncation();
+        self.sync_doc_changes();
         match cfg.reading_mode {
             TextReadingMode::Paged => {
+                if self.next_page_state == NextPageState::NeedsLayout {
+                    self.recompute_next_page_state(cfg);
+                }
                 let total = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
                 let current = PageCursor {
                     byte_offset: self.current_byte_offset,
                     row_offset: self.current_row_offset,
                     char_offset: self.current_char_offset,
                 };
-                if let Some(next) = self.next_page_cursor {
-                    let makes_forward_progress = next.byte_offset > current.byte_offset
-                        || (next.byte_offset == current.byte_offset
-                            && next.row_offset > current.row_offset);
-                    let before_eof = next.byte_offset < total
-                        || (next.byte_offset == total && next.row_offset > 0);
-                    if makes_forward_progress && before_eof {
-                        self.page_history.push(current);
-                        if self.page_history.len() > 256 {
-                            self.page_history.remove(0);
+                match self.next_page_state {
+                    NextPageState::Cursor(next) => {
+                        let makes_forward_progress = next.byte_offset > current.byte_offset
+                            || (next.byte_offset == current.byte_offset
+                                && next.row_offset > current.row_offset);
+                        let before_eof = next.byte_offset < total
+                            || (next.byte_offset == total && next.row_offset > 0);
+                        if makes_forward_progress && before_eof {
+                            self.page_history.push(current);
+                            if self.page_history.len() > 256 {
+                                self.page_history.remove(0);
+                            }
+                            self.current_byte_offset = next.byte_offset;
+                            self.current_row_offset = next.row_offset;
+                            self.current_char_offset = next.char_offset;
+                            self.anchor_char_offset = next.char_offset;
+                            self.pending_restore_char_offset = None;
+                            self.next_page_state = NextPageState::NeedsLayout;
+                            self.ensure_window_covers(self.current_byte_offset);
+                            return true;
                         }
-                        self.current_byte_offset = next.byte_offset;
-                        self.current_row_offset = next.row_offset;
-                        self.current_char_offset = next.char_offset;
-                        self.pending_restore_char_offset = None;
-                        self.ensure_window_covers(self.current_byte_offset);
-                        return true;
+                        self.next_page_state = NextPageState::AtEof;
+                        self.next_chapter(cfg.encoding)
+                    }
+                    NextPageState::AtEof => {
+                        // Confirmed at actual EOF of chapter -> auto-advance to next chapter!
+                        self.next_chapter(cfg.encoding)
+                    }
+                    NextPageState::NeedsLayout => {
+                        // No layout context yet (before first frame): do not skip chapter prematurely
+                        false
                     }
                 }
-                // Reached actual EOF of chapter -> auto-advance to next chapter!
-                self.next_chapter(cfg.encoding)
             }
             TextReadingMode::ContinuousScroll => {
                 self.pending_scroll_delta += (self.last_content_height * 0.85).max(160.0);
@@ -498,26 +808,28 @@ impl TextViewerState {
 
     /// Steps backward by one page (Paged mode) or ~85% viewport height (Continuous Scroll).
     pub fn page_backward(&mut self, cfg: &TextViewerConfig) -> bool {
-        self.sync_doc_truncation();
+        self.sync_doc_changes();
         match cfg.reading_mode {
             TextReadingMode::Paged => {
                 if let Some(prev) = self.page_history.pop() {
                     self.current_byte_offset = prev.byte_offset;
                     self.current_row_offset = prev.row_offset;
                     self.current_char_offset = prev.char_offset;
+                    self.anchor_char_offset = prev.char_offset;
                     self.pending_restore_char_offset = None;
+                    self.next_page_state = NextPageState::NeedsLayout;
                     self.ensure_window_covers(self.current_byte_offset);
                     return true;
                 }
                 if self.current_row_offset > 0 {
-                    // Mid-paragraph restore without page_history: step back within the same paragraph
+                    // Mid-paragraph restore or post-resize without page_history: step back within
+                    // the same paragraph using the current layout's measured row count.
                     let step = self.last_paged_rows.max(1);
                     self.current_row_offset = self.current_row_offset.saturating_sub(step);
                     self.pending_restore_char_offset = None;
-                    if self.current_row_offset == 0 {
-                        self.current_char_offset = 0;
-                    }
+                    self.next_page_state = NextPageState::NeedsLayout;
                     self.ensure_window_covers(self.current_byte_offset);
+                    self.sync_char_offset_from_current_row(cfg);
                     return true;
                 }
                 let start_min = self
@@ -537,7 +849,9 @@ impl TextViewerState {
                         };
                         self.current_row_offset = 0;
                         self.current_char_offset = 0;
+                        self.anchor_char_offset = 0;
                         self.pending_restore_char_offset = None;
+                        self.next_page_state = NextPageState::NeedsLayout;
                         self.ensure_window_covers(self.current_byte_offset);
                         return true;
                     }
@@ -958,8 +1272,26 @@ impl TextViewerState {
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
-        self.sync_doc_truncation();
+        if self.sync_doc_changes() {
+            actions.push(TextViewerAction::PositionChanged);
+            actions.push(TextViewerAction::Toast(
+                "파일이 변경되어 다시 불러왔습니다".to_string(),
+            ));
+        }
         self.ensure_window_covers(self.current_byte_offset);
+
+        let sig = PagedLayoutSignature::from_rect_and_cfg(content_rect, cfg);
+        let layout_changed = self.last_layout_sig.is_some_and(|prev| prev != sig);
+        self.last_layout_sig = Some(sig);
+        self.cached_layout_env = Some(CachedLayoutEnv {
+            ctx: ui.ctx().clone(),
+            content_width: content_rect.width(),
+            content_height: content_rect.height(),
+        });
+        if layout_changed {
+            // Previous page_history row offsets belong to the old viewport/font geometry
+            self.page_history.clear();
+        }
 
         let line_px = (cfg.font_size * cfg.line_height_multiplier).max(cfg.font_size + 2.0);
         let blank_line_px = line_px * 0.65;
@@ -992,10 +1324,11 @@ impl TextViewerState {
         let mut cursor_y = content_rect.min.y;
         let max_y = content_rect.max.y;
         let painter = ui.painter_at(content_rect);
-        let mut next_cursor: Option<PageCursor> = None;
+        let mut next_state = NextPageState::AtEof;
         let mut rendered_any = false;
         let mut reached_doc_end = true;
-        let mut resolved_top_row_and_char: Option<(usize, usize)> = None;
+        // (resolved_row, row_start_char, row_end_char, total_line_chars)
+        let mut resolved_top_row: Option<(usize, usize, usize, usize)> = None;
         let mut total_rows_rendered = 0usize;
 
         let total_bytes = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
@@ -1014,7 +1347,7 @@ impl TextViewerState {
                 if line.text.trim().is_empty() {
                     if rendered_any {
                         if cursor_y + blank_line_px > max_y {
-                            next_cursor = Some(PageCursor {
+                            next_state = NextPageState::Cursor(PageCursor {
                                 byte_offset: line.end_byte,
                                 row_offset: 0,
                                 char_offset: 0,
@@ -1043,17 +1376,22 @@ impl TextViewerState {
                 }
 
                 let start_row = if is_anchor_line {
+                    let total_line_chars: usize = galley.rows.iter().map(|r| r.glyphs.len()).sum();
                     let row = if let Some(target_char) = pending_char_anchor {
                         row_for_char_offset(&galley, target_char)
+                    } else if layout_changed && self.anchor_char_offset > 0 {
+                        // Live width or font-size change: keep the exact sentence/character anchored at top!
+                        row_for_char_offset(&galley, self.anchor_char_offset)
                     } else if self.current_row_offset < total_rows {
                         self.current_row_offset
-                    } else if self.current_char_offset > 0 {
-                        row_for_char_offset(&galley, self.current_char_offset)
+                    } else if self.anchor_char_offset > 0 {
+                        row_for_char_offset(&galley, self.anchor_char_offset)
                     } else {
                         total_rows.saturating_sub(1)
                     };
-                    let char_off = char_offset_for_row(&galley, row);
-                    resolved_top_row_and_char = Some((row, char_off));
+                    let row_start = char_offset_for_row(&galley, row);
+                    let row_end = row_start + galley.rows[row].glyphs.len();
+                    resolved_top_row = Some((row, row_start, row_end, total_line_chars));
                     row
                 } else {
                     0
@@ -1073,7 +1411,7 @@ impl TextViewerState {
 
                 if rows_that_fit == 0 {
                     // Paragraph starts on the next page
-                    next_cursor = Some(PageCursor {
+                    next_state = NextPageState::Cursor(PageCursor {
                         byte_offset: line.start_byte,
                         row_offset: start_row,
                         char_offset: char_offset_for_row(&galley, start_row),
@@ -1110,7 +1448,7 @@ impl TextViewerState {
 
                 if let Some(next_char) = next_row_char_offset {
                     // Mid-paragraph clean break right between wrapped lines!
-                    next_cursor = Some(PageCursor {
+                    next_state = NextPageState::Cursor(PageCursor {
                         byte_offset: line.start_byte,
                         row_offset: next_row,
                         char_offset: next_char,
@@ -1121,10 +1459,24 @@ impl TextViewerState {
             }
         }
 
-        if let Some((row, char_off)) = resolved_top_row_and_char {
+        if let Some((row, row_start, row_end, total_line_chars)) = resolved_top_row {
             self.current_row_offset = row;
-            self.current_char_offset = char_off;
-            self.pending_restore_char_offset = None;
+            if let Some(target_char) = pending_char_anchor {
+                let clamped = target_char.min(total_line_chars.saturating_sub(1));
+                self.anchor_char_offset = clamped;
+                self.current_char_offset = clamped;
+                self.pending_restore_char_offset = None;
+            } else if layout_changed && self.anchor_char_offset > 0 {
+                // Keep authoritative anchor char steady across resizes (zero drift!)
+                let clamped = self.anchor_char_offset.min(total_line_chars.saturating_sub(1));
+                self.anchor_char_offset = clamped;
+                self.current_char_offset = clamped;
+            } else if self.anchor_char_offset < row_start
+                || self.anchor_char_offset >= row_end.max(row_start + 1)
+            {
+                self.anchor_char_offset = row_start;
+                self.current_char_offset = row_start;
+            }
         }
         if total_rows_rendered > 0 {
             self.last_paged_rows = total_rows_rendered;
@@ -1137,25 +1489,19 @@ impl TextViewerState {
                 .map(|c| c.end_byte.min(total_bytes))
                 .unwrap_or(total_bytes);
             if last_window_end < total_bytes && last_window_end > self.current_byte_offset {
-                next_cursor = Some(PageCursor {
+                next_state = NextPageState::Cursor(PageCursor {
                     byte_offset: last_window_end,
                     row_offset: 0,
                     char_offset: 0,
                 });
             } else {
-                next_cursor = Some(PageCursor {
-                    byte_offset: total_bytes,
-                    row_offset: 0,
-                    char_offset: 0,
-                });
+                next_state = NextPageState::AtEof;
             }
         }
-        self.next_page_cursor = next_cursor;
+        self.next_page_state = next_state;
 
         // Subtle footer hint at the end of a chapter
-        if self
-            .next_page_cursor
-            .is_some_and(|c| c.byte_offset >= total_bytes && c.row_offset == 0)
+        if self.next_page_state == NextPageState::AtEof
             && self
                 .container
                 .as_ref()
@@ -1181,7 +1527,12 @@ impl TextViewerState {
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
-        self.sync_doc_truncation();
+        if self.sync_doc_changes() {
+            actions.push(TextViewerAction::PositionChanged);
+            actions.push(TextViewerAction::Toast(
+                "파일이 변경되어 다시 불러왔습니다".to_string(),
+            ));
+        }
         if self.window_chunks.is_empty() {
             self.ensure_window_covers(self.current_byte_offset);
         }
@@ -1365,6 +1716,7 @@ impl TextViewerState {
             self.current_byte_offset = pos.byte_offset;
             self.current_row_offset = pos.row_offset;
             self.current_char_offset = pos.char_offset;
+            self.anchor_char_offset = pos.char_offset;
             actions.push(TextViewerAction::PositionChanged);
         }
 
@@ -1718,6 +2070,26 @@ fn layout_line(
     line_height: f32,
     wrap_width: f32,
 ) -> Arc<egui::Galley> {
+    layout_line_with_ctx(
+        ui.ctx(),
+        text,
+        font_id,
+        color,
+        extra_letter_spacing,
+        line_height,
+        wrap_width,
+    )
+}
+
+fn layout_line_with_ctx(
+    ctx: &egui::Context,
+    text: &str,
+    font_id: &FontId,
+    color: Color32,
+    extra_letter_spacing: f32,
+    line_height: f32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let format = TextFormat {
@@ -1728,7 +2100,7 @@ fn layout_line(
         ..Default::default()
     };
     job.append(text, 0.0, format);
-    ui.fonts_mut(|f| f.layout_job(job))
+    ctx.fonts_mut(|f| f.layout_job(job))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1891,6 +2263,7 @@ mod tests {
             text_byte_offset: saved_pos.byte_offset,
             text_row_offset: saved_pos.row_offset,
             text_char_offset: saved_pos.char_offset,
+            entry_id: None,
         });
         store.save_to(&bm_path).unwrap();
         let reloaded_store = BookmarkStore::load_from(&bm_path);
@@ -2062,5 +2435,371 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_single);
         let _ = std::fs::remove_dir_all(&dir_multi);
+    }
+
+    #[test]
+    fn shrinking_open_txt_before_rerender_advances_within_remaining_text_then_reaches_next_chapter()
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_shrink_no_skip_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ch1 = dir.join("01.txt");
+        let ch2 = dir.join("02.txt");
+
+        // Long single paragraph (> 40 KiB) in 01.txt + second chapter 02.txt
+        let mut long_para = String::new();
+        for i in 0..800 {
+            long_para.push_str(&format!(
+                "Sentence {i:04} inside chapter one without newlines for truncation test. "
+            ));
+        }
+        assert!(long_para.len() > 40_000);
+        std::fs::write(&ch1, &long_para).unwrap();
+        std::fs::write(&ch2, "Chapter two begins here.\n").unwrap();
+
+        let (folder, idx) = FolderContainer::open_texts_from_path(&ch1).unwrap();
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::Paged,
+            font_size: 18.0,
+            margin_horizontal: 30.0,
+            margin_vertical: 20.0,
+            max_column_width: 600.0,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(Arc::new(folder), idx, TextPosition::default(), cfg.encoding);
+
+        // Render page 1 of 01.txt
+        run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 400.0);
+        assert_eq!(viewer.current_index, 0);
+        assert_eq!(viewer.current_entry_name(), Some("01.txt"));
+
+        // Externally shrink 01.txt to 24,000 bytes (still dozens of pages remaining!),
+        // and immediately press Page Down BEFORE rendering another frame!
+        let mut cut = 24_000usize;
+        while !long_para.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        std::fs::write(&ch1, &long_para.as_bytes()[..cut]).unwrap();
+
+        assert!(
+            viewer.page_forward(&cfg),
+            "page_forward must advance inside remaining 24,000 bytes of 01.txt"
+        );
+        assert_eq!(
+            viewer.current_index, 0,
+            "must NOT jump to 02.txt while 01.txt still has unread pages"
+        );
+        assert!(viewer.current_row_offset > 0);
+        assert!(viewer.current_char_offset > 0);
+
+        // Continue paging through the rest of the shrunk 01.txt until reaching actual EOF -> 02.txt
+        let mut steps = 0usize;
+        while viewer.current_index == 0 && steps < 200 {
+            run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 400.0);
+            assert!(viewer.page_forward(&cfg));
+            steps += 1;
+        }
+        assert!(steps >= 2, "24,000 bytes must span multiple pages before EOF");
+        assert_eq!(viewer.current_index, 1, "must advance cleanly to 02.txt at real EOF");
+        assert_eq!(viewer.current_entry_name(), Some("02.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_window_width_and_font_size_changes_keep_top_sentence_anchored_and_navigation_consistent()
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_live_resize_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("1화.txt");
+
+        let mut long_para = String::new();
+        for i in 0..260 {
+            long_para.push_str(&format!(
+                "Segment {i:03}: keeping the exact reading position anchored across live resizes. "
+            ));
+        }
+        std::fs::write(&txt_path, &long_para).unwrap();
+
+        let (folder, idx) = FolderContainer::open_texts_from_path(&txt_path).unwrap();
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::Paged,
+            font_size: 18.0,
+            margin_horizontal: 30.0,
+            margin_vertical: 20.0,
+            max_column_width: 820.0,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(Arc::new(folder), idx, TextPosition::default(), cfg.encoding);
+
+        // 1. Render page 1 at 780px -> advance to page 2
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        assert!(viewer.page_forward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        let orig_row_780 = viewer.current_row_offset;
+        let orig_char = viewer.current_char_offset;
+        assert!(orig_row_780 > 0);
+        assert!(orig_char > 100);
+
+        // Helper verifying the top visible row in the current galley actually CONTAINS `target_char`
+        let assert_top_row_contains = |v: &TextViewerState, c: &TextViewerConfig, w: f32, target: usize| {
+            let line_px = (c.font_size * c.line_height_multiplier).max(c.font_size + 2.0);
+            let font_id = FontId::new(c.font_size, egui_font_family_for(c.font_family));
+            let col_w = (w - c.margin_horizontal * 2.0).max(200.0).min(c.max_column_width);
+            let galley = layout_line_with_ctx(
+                &ctx,
+                &long_para,
+                &font_id,
+                Color32::WHITE,
+                c.letter_spacing,
+                line_px,
+                col_w,
+            );
+            let row_start = char_offset_for_row(&galley, v.current_row_offset);
+            let row_end = row_start + galley.rows[v.current_row_offset].glyphs.len();
+            assert!(
+                target >= row_start && target < row_end,
+                "expected top row {} ([{}..{})) at width={} font={} to contain anchor char {}",
+                v.current_row_offset,
+                row_start,
+                row_end,
+                w,
+                c.font_size,
+                target
+            );
+        };
+
+        // 2. Shrink live window from 780px -> 510px WITHOUT reopening:
+        // top row must advance to the row containing `orig_char` (NOT stay on row 9 / jump backward!)
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        assert!(
+            viewer.current_row_offset > orig_row_780,
+            "narrowing 780->510 must move to a later wrapped row (orig={orig_row_780}, now={})",
+            viewer.current_row_offset
+        );
+        assert_eq!(viewer.current_char_offset, orig_char);
+        assert_top_row_contains(&viewer, &cfg, 510.0, orig_char);
+
+        // 3. Widen back 510px -> 780px -> returns to the EXACT original row with zero drift!
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        assert_eq!(viewer.current_row_offset, orig_row_780);
+        assert_eq!(viewer.current_char_offset, orig_char);
+
+        // 4. Increase font size 18pt -> 24pt and shrink back 24pt -> 18pt
+        cfg.font_size = 24.0;
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        assert_top_row_contains(&viewer, &cfg, 780.0, orig_char);
+        assert_eq!(viewer.current_char_offset, orig_char);
+
+        cfg.font_size = 18.0;
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        assert_eq!(viewer.current_row_offset, orig_row_780);
+        assert_eq!(viewer.current_char_offset, orig_char);
+
+        // 5. Resize to 510px, then verify page_forward & page_backward work cleanly in the new layout!
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        let row_at_510 = viewer.current_row_offset;
+        assert!(viewer.page_forward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        assert!(viewer.current_row_offset > row_at_510);
+
+        // Step backward returns right to `row_at_510` (orig_char)
+        assert!(viewer.page_backward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        assert_eq!(viewer.current_row_offset, row_at_510);
+        assert_eq!(viewer.current_char_offset, orig_char);
+
+        // Step backward again (empty page_history after resize) moves cleanly backward inside 510px layout!
+        assert!(viewer.page_backward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        assert!(viewer.current_row_offset < row_at_510);
+        assert!(viewer.current_char_offset < orig_char);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewer_reloads_when_open_local_txt_is_atomically_replaced_by_rename() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_viewer_replace_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("novel.txt");
+        let tmp = dir.join("novel.txt.tmp");
+
+        std::fs::write(&path, "B".repeat(19_000)).unwrap();
+        let (folder, idx) = FolderContainer::open_texts_from_path(&path).unwrap();
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig::default();
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(Arc::new(folder), idx, TextPosition::default(), cfg.encoding);
+        run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 420.0);
+        assert_eq!(viewer.doc.as_ref().unwrap().total_bytes(), 19_000);
+
+        // Atomically replace via temp write + rename with a 19-byte file
+        let replacement = b"replaced 19b text!!";
+        assert_eq!(replacement.len(), 19);
+        std::fs::write(&tmp, replacement).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let actions = run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 420.0);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, TextViewerAction::Toast(_))),
+            "viewer should notify user on external file replacement"
+        );
+        assert_eq!(viewer.doc.as_ref().unwrap().total_bytes(), 19);
+        assert_eq!(
+            viewer.window_chunks[0].lines[0].text,
+            "replaced 19b text!!"
+        );
+        assert!(!viewer.page_forward(&cfg), "single-chapter replaced 19-byte file is at EOF");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn archived_txt_zero_copy_open_supports_paging_backward_and_encoding_switch() {
+        use hv_vfs::ArchiveContainer;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("kkulpix_arc_txt_zero_copy_{nanos}.zip"));
+
+        // Build a CP949-encoded multi-page novel chapter inside a ZIP archive
+        let mut body_utf8 = String::new();
+        for i in 0..160 {
+            body_utf8.push_str(&format!(
+                "[{i:03}] 압축파일 내부 뷁 한글 웹소설 본문 테스트 문장입니다. 제1화 페이지 이동 확인.\n"
+            ));
+        }
+        let body_cp949 = hv_text::encode_for_test_cp949(&body_utf8);
+
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn build_stored_zip(name_raw: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let c = crc32(body);
+            let len = body.len() as u32;
+            let flags: u16 = 1 << 11; // UTF-8 filename flag
+            // Local file header
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_raw);
+            out.extend_from_slice(body);
+            let cd_off = out.len() as u32;
+            // Central directory header
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&c.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attr
+            cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+            cd.extend_from_slice(name_raw);
+            let cd_sz = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // End of central directory
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        std::fs::write(&zip_path, build_stored_zip("1화.txt".as_bytes(), &body_cp949)).unwrap();
+
+        let archive = ArchiveContainer::open_texts(&zip_path).unwrap();
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::Paged,
+            font_size: 18.0,
+            margin_horizontal: 30.0,
+            margin_vertical: 20.0,
+            encoding: TextEncodingPreference::Auto,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(Arc::new(archive), 0, TextPosition::default(), cfg.encoding);
+
+        // 1. First page opens & decodes CP949 cleanly
+        run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 380.0);
+        assert_eq!(viewer.active_encoding(), Some(DetectedEncoding::Cp949));
+        assert!(viewer.window_chunks[0].lines[0].text.contains("압축파일 내부 뷁 한글 웹소설"));
+
+        // 2. Page forward -> page backward returns cleanly to byte 0 / row 0
+        assert!(viewer.page_forward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 380.0);
+        assert!(viewer.current_byte_offset > 0 || viewer.current_row_offset > 0);
+        assert!(viewer.page_backward(&cfg));
+        run_frame(&ctx, &mut viewer, &mut cfg, 760.0, 380.0);
+        assert_eq!(viewer.current_byte_offset, 0);
+        assert_eq!(viewer.current_row_offset, 0);
+
+        // 3. Switching encoding preference (`CP949` -> `UTF-8` -> `CP949`) works cleanly on the owned archive buffer
+        viewer.apply_encoding_preference(TextEncodingPreference::Utf8);
+        assert_eq!(viewer.active_encoding(), Some(DetectedEncoding::Utf8));
+        viewer.apply_encoding_preference(TextEncodingPreference::Cp949);
+        assert_eq!(viewer.active_encoding(), Some(DetectedEncoding::Cp949));
+        assert!(viewer.window_chunks[0].lines[0].text.contains("압축파일 내부 뷁 한글 웹소설"));
+
+        let _ = std::fs::remove_file(&zip_path);
     }
 }

@@ -31,6 +31,10 @@ pub struct BookmarkEntry {
     /// Character offset within the line at `text_byte_offset` (layout-resilient mid-paragraph restore).
     #[serde(default)]
     pub text_char_offset: usize,
+    /// Stable container-internal entry identity (e.g. ZIP index + raw-name/body CRC32 + size) so
+    /// changing ZIP filename encoding still resolves the exact same chapter/image even after re-sorting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
 }
 
 impl BookmarkEntry {
@@ -125,12 +129,17 @@ impl BookmarkStore {
         self.find_last_position_for(container_path, false)
     }
 
-    /// Adds or updates a manual bookmark (deduplicated by `container_path + is_text + page_index`).
+    /// Adds or updates a manual bookmark (deduplicated by `container_path + is_text` and either
+    /// stable `entry_id` when present or `page_index` otherwise).
     pub fn add_manual_bookmark(&mut self, entry: BookmarkEntry) {
         self.bookmarks.retain(|e| {
-            !(e.container_path == entry.container_path
-                && e.is_text == entry.is_text
-                && e.page_index == entry.page_index)
+            if e.container_path != entry.container_path || e.is_text != entry.is_text {
+                return true;
+            }
+            match (&e.entry_id, &entry.entry_id) {
+                (Some(a), Some(b)) => a != b,
+                _ => e.page_index != entry.page_index,
+            }
         });
         self.bookmarks.insert(0, entry);
         self.bookmarks.truncate(MAX_MANUAL_BOOKMARKS);
@@ -177,6 +186,7 @@ mod tests {
             text_byte_offset: 0,
             text_row_offset: 0,
             text_char_offset: 0,
+            entry_id: None,
         });
         store.record_last_position(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -191,6 +201,7 @@ mod tests {
             text_byte_offset: 0,
             text_row_offset: 0,
             text_char_offset: 0,
+            entry_id: None,
         });
         store.add_manual_bookmark(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -205,6 +216,7 @@ mod tests {
             text_byte_offset: 0,
             text_row_offset: 0,
             text_char_offset: 0,
+            entry_id: None,
         });
 
         store.save_to(&path).unwrap();
@@ -242,6 +254,7 @@ mod tests {
             text_byte_offset: 1_234_567,
             text_row_offset: 9,
             text_char_offset: 420,
+            entry_id: Some("zip:9:aabbccdd:11223344:2000000".to_string()),
         });
         store.save_to(&path).unwrap();
 
@@ -255,6 +268,10 @@ mod tests {
         assert_eq!(found.text_byte_offset, 1_234_567);
         assert_eq!(found.text_row_offset, 9);
         assert_eq!(found.text_char_offset, 420);
+        assert_eq!(
+            found.entry_id.as_deref(),
+            Some("zip:9:aabbccdd:11223344:2000000")
+        );
 
         // Saving image and text positions & manual bookmarks for the EXACT SAME folder/page 0
         // must keep both independently without overwriting each other!
@@ -272,6 +289,7 @@ mod tests {
             text_byte_offset: 0,
             text_row_offset: 0,
             text_char_offset: 0,
+            entry_id: None,
         };
         let txt_bm = BookmarkEntry {
             container_path: shared_dir.clone(),
@@ -286,6 +304,7 @@ mod tests {
             text_byte_offset: 8192,
             text_row_offset: 7,
             text_char_offset: 315,
+            entry_id: None,
         };
         store.record_last_position(img_bm.clone());
         store.record_last_position(txt_bm.clone());
@@ -310,8 +329,8 @@ mod tests {
             && b.text_row_offset == 7
             && b.text_char_offset == 315));
 
-        // Legacy TOML without `is_text` / `text_byte_offset` / `text_row_offset` / `text_char_offset`
-        // must still deserialize cleanly with zero defaults
+        // Legacy TOML without `is_text` / `text_byte_offset` / `text_row_offset` / `text_char_offset` / `entry_id`
+        // must still deserialize cleanly with zero/None defaults
         let legacy_toml = r#"
 [[last_positions]]
 container_path = "/tmp/old.cbz"
@@ -329,6 +348,7 @@ saved_at_unix = 1000
         assert_eq!(legacy.last_positions[0].text_byte_offset, 0);
         assert_eq!(legacy.last_positions[0].text_row_offset, 0);
         assert_eq!(legacy.last_positions[0].text_char_offset, 0);
+        assert_eq!(legacy.last_positions[0].entry_id, None);
 
         let _ = std::fs::remove_file(&path);
     }

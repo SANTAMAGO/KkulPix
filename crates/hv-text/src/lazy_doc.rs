@@ -10,6 +10,8 @@ use lru::LruCache;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,14 @@ pub enum TextError {
     Io(#[from] std::io::Error),
 }
 
+/// Outcome reported when refreshing a backing local file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshOutcome {
+    pub total_bytes: u64,
+    /// True when the file at `path` was atomically replaced (different inode/device) and reopened.
+    pub replaced: bool,
+}
+
 /// Backing raw data source for a lazy text document.
 pub enum TextSource {
     /// Local file opened on demand via `File::seek` (never loads entire file into RAM).
@@ -37,6 +47,8 @@ pub enum TextSource {
         path: PathBuf,
         file: Mutex<File>,
         total_bytes: AtomicU64,
+        #[cfg(unix)]
+        identity: Mutex<(u64, u64)>,
     },
     /// In-memory raw bytes (e.g. extracted bounded entry from ZIP/RAR/7Z/TAR), still decoded lazily
     /// in 64 KiB chunks so huge archive TXT files never allocate a giant UTF-8 string + layout all at once.
@@ -47,11 +59,16 @@ impl TextSource {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TextError> {
         let path = path.as_ref().to_path_buf();
         let file = File::open(&path)?;
-        let total_bytes = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let total_bytes = meta.len();
+        #[cfg(unix)]
+        let identity = (meta.dev(), meta.ino());
         Ok(Self::File {
             path,
             file: Mutex::new(file),
             total_bytes: AtomicU64::new(total_bytes),
+            #[cfg(unix)]
+            identity: Mutex::new(identity),
         })
     }
 
@@ -66,23 +83,65 @@ impl TextSource {
         }
     }
 
-    /// Queries the backing file's current metadata length so external truncation/growth on disk
-    /// is reflected immediately instead of relying on stale open-time size.
-    pub fn refresh_total_bytes(&self) -> u64 {
+    /// Checks whether the backing local file was replaced on disk (atomic write+rename) or resized
+    /// in place. On transient open/stat errors during an external save, keeps the existing handle
+    /// usable so the app continues cleanly and retries on the next refresh.
+    pub fn refresh_backing(&self) -> RefreshOutcome {
         match self {
             Self::File {
-                file, total_bytes, ..
+                path,
+                file,
+                total_bytes,
+                #[cfg(unix)]
+                identity,
             } => {
-                let guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(meta) = guard.metadata() {
-                    let actual = meta.len();
-                    total_bytes.store(actual, Ordering::Release);
-                    return actual;
+                #[cfg(unix)]
+                if let Ok(path_meta) = std::fs::metadata(path) {
+                    let path_id = (path_meta.dev(), path_meta.ino());
+                    let cur_id = *identity.lock().unwrap_or_else(|e| e.into_inner());
+                    if path_id != cur_id {
+                        // File at `path` was replaced by rename: try opening the new file.
+                        // If opening transiently fails, keep the existing handle and retry later.
+                        if let Ok(new_file) = File::open(path)
+                            && let Ok(new_meta) = new_file.metadata()
+                        {
+                            let new_len = new_meta.len();
+                            let new_id = (new_meta.dev(), new_meta.ino());
+                            let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut id_guard = identity.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = new_file;
+                            *id_guard = new_id;
+                            total_bytes.store(new_len, Ordering::Release);
+                            return RefreshOutcome {
+                                total_bytes: new_len,
+                                replaced: true,
+                            };
+                        }
+                    }
                 }
-                total_bytes.load(Ordering::Acquire)
+
+                let guard = file.lock().unwrap_or_else(|e| e.into_inner());
+                let actual = guard
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or_else(|_| total_bytes.load(Ordering::Acquire));
+                total_bytes.store(actual, Ordering::Release);
+                RefreshOutcome {
+                    total_bytes: actual,
+                    replaced: false,
+                }
             }
-            Self::Memory(buf) => buf.len() as u64,
+            Self::Memory(buf) => RefreshOutcome {
+                total_bytes: buf.len() as u64,
+                replaced: false,
+            },
         }
+    }
+
+    /// Queries the backing file's current metadata length so external truncation/growth/replacement
+    /// on disk is reflected immediately instead of relying on stale open-time size.
+    pub fn refresh_total_bytes(&self) -> u64 {
+        self.refresh_backing().total_bytes
     }
 
     fn read_range(&self, start: u64, max_len: usize) -> Result<Vec<u8>, TextError> {
@@ -139,6 +198,7 @@ pub struct TextChunk {
 /// Lazily loaded, encoding-aware text document with bounded LRU chunk cache.
 pub struct LazyTextDocument {
     source: TextSource,
+    encoding_pref: TextEncodingPreference,
     detected_encoding: DetectedEncoding,
     active_encoding: DetectedEncoding,
     bom_len: u64,
@@ -160,6 +220,7 @@ impl LazyTextDocument {
 
         Ok(Self {
             source,
+            encoding_pref,
             detected_encoding,
             active_encoding,
             bom_len,
@@ -172,15 +233,31 @@ impl LazyTextDocument {
         self.source.total_bytes()
     }
 
-    /// Refreshes the backing file's actual byte length and evicts any cached chunks that extend
-    /// past the new EOF when an open local file shrinks on disk.
-    pub fn refresh_total_bytes(&mut self) -> u64 {
+    /// Refreshes the backing file: detects atomic write+rename replacement (clearing all cached chunks
+    /// and re-detecting encoding/BOM) as well as in-place truncation (evicting stale chunks past EOF).
+    pub fn refresh_backing(&mut self) -> RefreshOutcome {
         let prev = self.source.total_bytes();
-        let actual = self.source.refresh_total_bytes();
-        if actual < prev {
-            self.prune_chunks_past_eof(actual);
+        let outcome = self.source.refresh_backing();
+        if outcome.replaced {
+            self.chunk_cache.clear();
+            if let Ok(sample) = self.source.read_range(0, SAMPLE_BYTES) {
+                self.detected_encoding = crate::encoding::detect_encoding(&sample);
+                self.active_encoding =
+                    DetectedEncoding::from_preference(self.encoding_pref, &sample);
+                self.bom_len = self.active_encoding.bom_len(&sample) as u64;
+            } else {
+                self.bom_len = 0;
+            }
+        } else if outcome.total_bytes < prev {
+            self.prune_chunks_past_eof(outcome.total_bytes);
         }
-        actual
+        outcome
+    }
+
+    /// Refreshes the backing file's actual byte length and evicts any cached chunks that extend
+    /// past the new EOF when an open local file shrinks or is replaced on disk.
+    pub fn refresh_total_bytes(&mut self) -> u64 {
+        self.refresh_backing().total_bytes
     }
 
     fn prune_chunks_past_eof(&mut self, actual_total: u64) {
@@ -225,6 +302,7 @@ impl LazyTextDocument {
         &mut self,
         pref: TextEncodingPreference,
     ) -> Result<(), TextError> {
+        self.encoding_pref = pref;
         let sample = self.source.read_range(0, 16)?;
         let next = match pref {
             TextEncodingPreference::Auto => self.detected_encoding,
@@ -929,5 +1007,63 @@ mod tests {
         assert!(empty.lines.is_empty());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_by_rename_reopens_new_file_and_recovers_from_transient_unreadable_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_atomic_replace_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chapter.txt");
+        let tmp_path = dir.join("chapter.txt.tmp");
+
+        // Open a 19,000-byte local TXT file and cache its first chunk
+        let original = "A".repeat(19_000);
+        std::fs::write(&path, &original).unwrap();
+        let mut doc = LazyTextDocument::open(
+            TextSource::from_file(&path).unwrap(),
+            TextEncodingPreference::Auto,
+        )
+        .unwrap();
+        let c0 = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(doc.total_bytes(), 19_000);
+        assert_eq!(c0.end_byte, 19_000);
+
+        // Simulate a transient unreadable replacement (chmod 000 tmp renamed over path):
+        // refresh must NOT panic and must keep serving the old handle until readable again!
+        let locked_tmp = dir.join("locked.tmp");
+        std::fs::write(&locked_tmp, b"unreadable temp").unwrap();
+        std::fs::set_permissions(&locked_tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::rename(&locked_tmp, &path).unwrap();
+
+        let transient = doc.refresh_backing();
+        assert!(!transient.replaced);
+        assert_eq!(transient.total_bytes, 19_000);
+
+        // Restore readability & perform normal atomic temp-write + rename to a 19-byte file!
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        let replaced_body = b"19-byte replacement";
+        assert_eq!(replaced_body.len(), 19);
+        std::fs::write(&tmp_path, replaced_body).unwrap();
+        std::fs::rename(&tmp_path, &path).unwrap();
+
+        let outcome = doc.refresh_backing();
+        assert!(outcome.replaced, "atomic rename replacement must be detected via inode change");
+        assert_eq!(outcome.total_bytes, 19);
+        assert_eq!(doc.total_bytes(), 19);
+        assert_eq!(doc.cached_chunk_count(), 0, "stale chunks must be cleared on replacement");
+
+        let reloaded = doc.load_chunk_starting_at(0).unwrap();
+        assert_eq!(reloaded.end_byte, 19);
+        assert_eq!(reloaded.lines.len(), 1);
+        assert_eq!(reloaded.lines[0].text, "19-byte replacement");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

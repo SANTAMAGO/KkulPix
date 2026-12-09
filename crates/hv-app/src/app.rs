@@ -307,6 +307,69 @@ fn choose_mixed_archive_prefers_text(image_count: usize, text_count: usize) -> b
     text_count > 0 && text_count >= image_count
 }
 
+/// Resolves which entry index and text reading position to restore from a saved bookmark.
+///
+/// - When the bookmark carries a stable ZIP `entry_id` and `container` provides stable IDs,
+///   matches by `entry_id` first so changing ZIP filename encoding (`Auto`/`CP949`/`CP437`)
+///   keeps opening the exact same chapter/image even if decoded names and sort order flip.
+/// - If the saved `entry_id` is absent from a stable-ID container (e.g. the archive on disk was
+///   replaced by a different ZIP), returns `(0, TextPosition::default(), false)` so stale paragraph
+///   offsets are NEVER applied to an unrelated chapter.
+/// - For legacy bookmarks (`entry_id == None`) or folders/non-ZIP archives, matches by `entry_name`
+///   and only restores `TextPosition` when the entry name actually matches.
+fn resolve_bookmark_target(
+    container: &dyn ImageContainer,
+    bm: &BookmarkEntry,
+) -> (usize, TextPosition, bool) {
+    let saved_pos = TextPosition {
+        byte_offset: bm.text_byte_offset,
+        row_offset: bm.text_row_offset,
+        char_offset: bm.text_char_offset,
+    };
+    let supports_stable_ids = container.stable_entry_id(0).is_some();
+
+    if let Some(ref stable_id) = bm.entry_id
+        && supports_stable_ids
+    {
+        if let Some(idx) = container.index_of_stable_entry_id(stable_id) {
+            return (idx, saved_pos, true);
+        }
+        return (0, TextPosition::default(), false);
+    }
+
+    if let Some(idx) = container.entries().iter().position(|e| e.name == bm.entry_name) {
+        return (idx, saved_pos, true);
+    }
+
+    let fallback_idx = if bm.is_text {
+        0
+    } else {
+        bm.page_index.min(container.len().saturating_sub(1))
+    };
+    (fallback_idx, TextPosition::default(), false)
+}
+
+/// Finds the matching entry index after reopening an archive with a different ZIP filename encoding,
+/// using the stable ZIP entry identity first so sort-order flips never jump to another chapter/image.
+fn resolve_reopened_entry_target(
+    reloaded: &dyn ImageContainer,
+    prev_stable_id: Option<&str>,
+    prev_entry_name: Option<&str>,
+    prev_pos: TextPosition,
+) -> (usize, TextPosition, bool) {
+    if let Some(id) = prev_stable_id
+        && let Some(idx) = reloaded.index_of_stable_entry_id(id)
+    {
+        return (idx, prev_pos, true);
+    }
+    if let Some(name) = prev_entry_name
+        && let Some(idx) = reloaded.entries().iter().position(|e| e.name == name)
+    {
+        return (idx, prev_pos, true);
+    }
+    (0, TextPosition::default(), false)
+}
+
 fn default_browser_dir() -> PathBuf {
     if let Some(dirs) = directories::UserDirs::new() {
         if let Some(dl) = dirs.download_dir()
@@ -573,21 +636,12 @@ impl KkulPixApp {
             .find_last_position_for(archive.root_path(), true)
             .cloned();
         let (start_index, restore_pos, resumed) = match saved {
-            Some(bm) => {
-                let idx = archive
-                    .entries()
-                    .iter()
-                    .position(|e| e.name == bm.entry_name)
-                    .unwrap_or_else(|| bm.page_index.min(archive.len().saturating_sub(1)));
-                let pos = TextPosition {
-                    byte_offset: bm.text_byte_offset,
-                    row_offset: bm.text_row_offset,
-                    char_offset: bm.text_char_offset,
-                };
-                let is_resumed = idx > 0 || pos.is_nonzero();
+            Some(ref bm) => {
+                let (idx, pos, matched) = resolve_bookmark_target(&archive, bm);
+                let is_resumed = matched && (idx > 0 || pos.is_nonzero());
                 (idx, pos, is_resumed)
             }
-            _ => (0, TextPosition::default(), false),
+            None => (0, TextPosition::default(), false),
         };
         let name = archive.display_name();
         let count = archive.len();
@@ -632,8 +686,11 @@ impl KkulPixApp {
             .find_last_position_for(archive.root_path(), false)
             .cloned();
         let (start_index, resumed) = match saved {
-            Some(bm) if bm.page_index > 0 && bm.page_index < archive.len() => (bm.page_index, true),
-            _ => (0, false),
+            Some(ref bm) => {
+                let (idx, _, matched) = resolve_bookmark_target(&archive, bm);
+                (idx, matched && idx > 0)
+            }
+            None => (0, false),
         };
         let name = archive.display_name();
         let count = archive.len();
@@ -681,22 +738,9 @@ impl KkulPixApp {
                                 .find_last_position_for(txt_folder.root_path(), true)
                                 .cloned();
                             let (idx, pos) = match saved {
-                                Some(bm) => {
-                                    let i = txt_folder
-                                        .entries()
-                                        .iter()
-                                        .position(|e| e.name == bm.entry_name)
-                                        .unwrap_or_else(|| {
-                                            bm.page_index.min(txt_folder.len().saturating_sub(1))
-                                        });
-                                    (
-                                        i,
-                                        TextPosition {
-                                            byte_offset: bm.text_byte_offset,
-                                            row_offset: bm.text_row_offset,
-                                            char_offset: bm.text_char_offset,
-                                        },
-                                    )
+                                Some(ref bm) => {
+                                    let (i, p, _) = resolve_bookmark_target(&txt_folder, bm);
+                                    (i, p)
                                 }
                                 None => (0, TextPosition::default()),
                             };
@@ -765,7 +809,8 @@ impl KkulPixApp {
     }
 
     /// Applies a new legacy ZIP filename encoding mode (`Auto` / `CP949` / `CP437`), persisting
-    /// config and immediately re-indexing the currently open archive while keeping current reading position.
+    /// config and immediately re-indexing the currently open archive while keeping the EXACT same
+    /// chapter/image via its stable ZIP entry identity even when sort order flips.
     fn apply_archive_filename_encoding(&mut self, next: ArchiveFilenameEncoding) {
         self.config.archive_filename_encoding = next;
         if let Err(err) = self.config.save() {
@@ -782,6 +827,8 @@ impl KkulPixApp {
                 }
                 let root = container.root_path().to_path_buf();
                 let prev_idx = self.text_viewer.current_index;
+                let prev_stable_id = container.stable_entry_id(prev_idx).map(str::to_owned);
+                let prev_name = container.entries().get(prev_idx).map(|e| e.name.clone());
                 let prev_pos = self.text_viewer.current_position();
                 let txt_enc = self.config.text_viewer.encoding;
 
@@ -791,10 +838,20 @@ impl KkulPixApp {
                             ArchiveContainer::open_with_filename_encoding(&root, next)
                                 .map(|i| i.len())
                                 .unwrap_or(0);
-                        let target = prev_idx.min(reloaded.len().saturating_sub(1));
+                        let (target, restore_pos, _) = resolve_reopened_entry_target(
+                            &reloaded,
+                            prev_stable_id.as_deref(),
+                            prev_name.as_deref(),
+                            prev_pos,
+                        );
                         self.text_viewer.counterpart_image_count = counterpart_images;
-                        self.text_viewer
-                            .set_container(Arc::new(reloaded), target, prev_pos, txt_enc);
+                        self.text_viewer.set_container(
+                            Arc::new(reloaded),
+                            target,
+                            restore_pos,
+                            txt_enc,
+                        );
+                        self.record_current_auto_bookmark();
                         self.update_window_title();
                         self.show_toast(format!("ZIP 파일명 인코딩: {}", next.label()));
                     }
@@ -812,6 +869,8 @@ impl KkulPixApp {
                 }
                 let root = container.root_path().to_path_buf();
                 let prev_idx = self.current_index;
+                let prev_stable_id = container.stable_entry_id(prev_idx).map(str::to_owned);
+                let prev_name = container.entries().get(prev_idx).map(|e| e.name.clone());
 
                 match ArchiveContainer::open_with_filename_encoding(&root, next) {
                     Ok(reloaded) => {
@@ -819,9 +878,15 @@ impl KkulPixApp {
                             ArchiveContainer::open_texts_with_filename_encoding(&root, next)
                                 .map(|t| t.len())
                                 .unwrap_or(0);
-                        let target = prev_idx.min(reloaded.len().saturating_sub(1));
+                        let (target, _, _) = resolve_reopened_entry_target(
+                            &reloaded,
+                            prev_stable_id.as_deref(),
+                            prev_name.as_deref(),
+                            TextPosition::default(),
+                        );
                         self.image_counterpart_text_count = counterpart_texts;
                         self.set_container(Arc::new(reloaded), target, false);
+                        self.record_current_auto_bookmark();
                         self.show_toast(format!("ZIP Filename Encoding: {}", next.label()));
                     }
                     Err(err) => {
@@ -855,6 +920,9 @@ impl KkulPixApp {
                 text_byte_offset: pos.byte_offset,
                 text_row_offset: pos.row_offset,
                 text_char_offset: pos.char_offset,
+                entry_id: container
+                    .stable_entry_id(self.text_viewer.current_index)
+                    .map(str::to_owned),
             });
         }
         let container = self.container.as_ref()?;
@@ -872,6 +940,9 @@ impl KkulPixApp {
             text_byte_offset: 0,
             text_row_offset: 0,
             text_char_offset: 0,
+            entry_id: container
+                .stable_entry_id(self.current_index)
+                .map(str::to_owned),
         })
     }
 
@@ -950,11 +1021,6 @@ impl KkulPixApp {
         if bm.is_text {
             self.record_current_auto_bookmark();
             let enc_pref = self.config.text_viewer.encoding;
-            let restore_pos = TextPosition {
-                byte_offset: bm.text_byte_offset,
-                row_offset: bm.text_row_offset,
-                char_offset: bm.text_char_offset,
-            };
             match bm.container_kind {
                 ContainerKind::Archive => {
                     match ArchiveContainer::open_texts_with_filename_encoding(
@@ -968,13 +1034,7 @@ impl KkulPixApp {
                             )
                             .map(|i| i.len())
                             .unwrap_or(0);
-                            let target = archive
-                                .entries()
-                                .iter()
-                                .position(|e| e.name == bm.entry_name)
-                                .unwrap_or_else(|| {
-                                    bm.page_index.min(archive.len().saturating_sub(1))
-                                });
+                            let (target, restore_pos, _) = resolve_bookmark_target(&archive, &bm);
                             let name = archive.display_name();
                             let total = archive.len();
                             self.text_viewer.counterpart_image_count = counterpart_images;
@@ -1003,11 +1063,7 @@ impl KkulPixApp {
                             let counterpart_images = FolderContainer::open_from_path(folder.root_path())
                                 .map(|(i, _)| i.len())
                                 .unwrap_or(0);
-                            let target = folder
-                                .entries()
-                                .iter()
-                                .position(|e| e.name == bm.entry_name)
-                                .unwrap_or_else(|| bm.page_index.min(folder.len().saturating_sub(1)));
+                            let (target, restore_pos, _) = resolve_bookmark_target(&folder, &bm);
                             let name = folder.display_name();
                             let total = folder.len();
                             self.text_viewer.counterpart_image_count = counterpart_images;
@@ -1045,7 +1101,7 @@ impl KkulPixApp {
                         )
                         .map(|t| t.len())
                         .unwrap_or(0);
-                        let target = bm.page_index.min(archive.len().saturating_sub(1));
+                        let (target, _, _) = resolve_bookmark_target(&archive, &bm);
                         let name = archive.display_name();
                         let total = archive.len();
                         self.mode = AppMode::Viewer;
@@ -3511,5 +3567,221 @@ mod tests {
         assert!(!choose_mixed_archive_prefers_text(10, 1));
         // 0 texts -> Image Viewer
         assert!(!choose_mixed_archive_prefers_text(5, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zip_encoding_cycle_preserves_same_entry_and_replaced_archive_resets_stale_offset() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn build_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for &(name_raw, body) in entries {
+                let offset = out.len() as u32;
+                let c = crc32(body);
+                let len = body.len() as u32;
+                out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&c.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_raw);
+                out.extend_from_slice(body);
+
+                cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&c.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(name_raw.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&offset.to_le_bytes());
+                cd.extend_from_slice(name_raw);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let zip_path = std::env::temp_dir().join(format!("kkulpix_app_zip_id_{nanos}.zip"));
+
+        let ga_txt = hv_text::encode_for_test_cp949("가.txt");
+        let ddom_txt = hv_text::encode_for_test_cp949("똠.txt");
+        let ga_png = hv_text::encode_for_test_cp949("가.png");
+        let ddom_png = hv_text::encode_for_test_cp949("똠.png");
+        std::fs::write(
+            &zip_path,
+            build_zip(&[
+                (&ga_txt, b"GA-NOVEL-BODY"),
+                (&ddom_txt, b"DDOM-NOVEL-BODY"),
+                (&ga_png, b"GA-IMAGE-BYTES"),
+                (&ddom_png, b"DDOM-IMAGE-BYTES"),
+            ]),
+        )
+        .unwrap();
+
+        // Save bookmark & reading position while viewing `가.txt` & `가.png` under CP949
+        let txt_cp949 = ArchiveContainer::open_texts_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp949,
+        )
+        .unwrap();
+        let ga_idx = txt_cp949
+            .entries()
+            .iter()
+            .position(|e| e.name == "가.txt")
+            .unwrap();
+        let saved_pos = TextPosition {
+            byte_offset: 0,
+            row_offset: 6,
+            char_offset: 240,
+        };
+        let txt_bm = BookmarkEntry {
+            container_path: zip_path.clone(),
+            container_kind: ContainerKind::Archive,
+            display_name: "novel.zip".to_string(),
+            entry_name: txt_cp949.entries()[ga_idx].name.clone(),
+            page_index: ga_idx,
+            total_pages: txt_cp949.len(),
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 1000,
+            is_text: true,
+            text_byte_offset: saved_pos.byte_offset,
+            text_row_offset: saved_pos.row_offset,
+            text_char_offset: saved_pos.char_offset,
+            entry_id: txt_cp949.stable_entry_id(ga_idx).map(str::to_owned),
+        };
+
+        let img_cp949 = ArchiveContainer::open_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp949,
+        )
+        .unwrap();
+        let ga_img_idx = img_cp949
+            .entries()
+            .iter()
+            .position(|e| e.name == "가.png")
+            .unwrap();
+        let img_bm = BookmarkEntry {
+            container_path: zip_path.clone(),
+            container_kind: ContainerKind::Archive,
+            display_name: "novel.zip".to_string(),
+            entry_name: img_cp949.entries()[ga_img_idx].name.clone(),
+            page_index: ga_img_idx,
+            total_pages: img_cp949.len(),
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 1000,
+            is_text: false,
+            text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
+            entry_id: img_cp949.stable_entry_id(ga_img_idx).map(str::to_owned),
+        };
+
+        // 1. Cycle Auto -> CP949 -> CP437 -> Auto: both live reopen AND bookmark restore stay on `가.txt` & `가.png`!
+        let mut cur_txt_id = txt_bm.entry_id.clone();
+        let mut cur_txt_name = Some(txt_bm.entry_name.clone());
+        let mut cur_img_id = img_bm.entry_id.clone();
+        let mut cur_img_name = Some(img_bm.entry_name.clone());
+
+        for enc in [
+            ArchiveFilenameEncoding::Auto,
+            ArchiveFilenameEncoding::Cp949,
+            ArchiveFilenameEncoding::Cp437,
+            ArchiveFilenameEncoding::Auto,
+        ] {
+            let t = ArchiveContainer::open_texts_with_filename_encoding(&zip_path, enc).unwrap();
+            let (reopen_idx, reopen_pos, reopen_matched) = resolve_reopened_entry_target(
+                &t,
+                cur_txt_id.as_deref(),
+                cur_txt_name.as_deref(),
+                saved_pos,
+            );
+            assert!(reopen_matched);
+            assert_eq!(reopen_pos, saved_pos);
+            assert_eq!(t.read_bytes(reopen_idx).unwrap().as_ref(), b"GA-NOVEL-BODY");
+            cur_txt_id = t.stable_entry_id(reopen_idx).map(str::to_owned);
+            cur_txt_name = Some(t.entries()[reopen_idx].name.clone());
+
+            let (bm_idx, bm_pos, bm_matched) = resolve_bookmark_target(&t, &txt_bm);
+            assert!(bm_matched);
+            assert_eq!(bm_pos, saved_pos);
+            assert_eq!(t.read_bytes(bm_idx).unwrap().as_ref(), b"GA-NOVEL-BODY");
+
+            let im = ArchiveContainer::open_with_filename_encoding(&zip_path, enc).unwrap();
+            let (im_idx, _, im_matched) = resolve_reopened_entry_target(
+                &im,
+                cur_img_id.as_deref(),
+                cur_img_name.as_deref(),
+                TextPosition::default(),
+            );
+            assert!(im_matched);
+            assert_eq!(im.read_bytes(im_idx).unwrap().as_ref(), b"GA-IMAGE-BYTES");
+            cur_img_id = im.stable_entry_id(im_idx).map(str::to_owned);
+            cur_img_name = Some(im.entries()[im_idx].name.clone());
+
+            let (ibm_idx, _, ibm_matched) = resolve_bookmark_target(&im, &img_bm);
+            assert!(ibm_matched);
+            assert_eq!(im.read_bytes(ibm_idx).unwrap().as_ref(), b"GA-IMAGE-BYTES");
+        }
+
+        // 2. Replace the ZIP on disk with a DIFFERENT archive -> saved paragraph offset MUST NOT apply to another chapter!
+        std::fs::write(
+            &zip_path,
+            build_zip(&[(b"different_novel_1.txt", b"OTHER-NOVEL-1"), (b"different_novel_2.txt", b"OTHER-NOVEL-2")]),
+        )
+        .unwrap();
+        let replaced = ArchiveContainer::open_texts(&zip_path).unwrap();
+        let (rep_idx, rep_pos, rep_matched) = resolve_bookmark_target(&replaced, &txt_bm);
+        assert!(!rep_matched);
+        assert_eq!(rep_idx, 0);
+        assert_eq!(
+            rep_pos,
+            TextPosition::default(),
+            "replaced archive must reset stale paragraph offset instead of applying it to a different chapter"
+        );
+
+        let _ = std::fs::remove_file(&zip_path);
     }
 }
