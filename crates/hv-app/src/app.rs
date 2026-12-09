@@ -349,18 +349,26 @@ fn resolve_bookmark_target(
     (fallback_idx, TextPosition::default(), false)
 }
 
-/// Finds the matching entry index after reopening an archive with a different ZIP filename encoding,
-/// using the stable ZIP entry identity first so sort-order flips never jump to another chapter/image.
+/// Finds the matching entry index after reopening an archive with a different ZIP filename encoding.
+///
+/// - When `prev_stable_id` is present and `reloaded` supports stable IDs (ZIP), matches STRICTLY
+///   by stable ID so a replaced ZIP on disk (even one containing an entry with the exact same
+///   filename!) NEVER inherits the previous archive's paragraph/byte offset.
+/// - Filename matching is used ONLY when no stable ID is available.
 fn resolve_reopened_entry_target(
     reloaded: &dyn ImageContainer,
     prev_stable_id: Option<&str>,
     prev_entry_name: Option<&str>,
     prev_pos: TextPosition,
 ) -> (usize, TextPosition, bool) {
+    let supports_stable_ids = reloaded.stable_entry_id(0).is_some();
     if let Some(id) = prev_stable_id
-        && let Some(idx) = reloaded.index_of_stable_entry_id(id)
+        && supports_stable_ids
     {
-        return (idx, prev_pos, true);
+        if let Some(idx) = reloaded.index_of_stable_entry_id(id) {
+            return (idx, prev_pos, true);
+        }
+        return (0, TextPosition::default(), false);
     }
     if let Some(name) = prev_entry_name
         && let Some(idx) = reloaded.entries().iter().position(|e| e.name == name)
@@ -368,6 +376,73 @@ fn resolve_reopened_entry_target(
         return (idx, prev_pos, true);
     }
     (0, TextPosition::default(), false)
+}
+
+fn build_text_bookmark_entry(
+    text_viewer: &TextViewerState,
+    layout_mode: PageLayoutMode,
+) -> Option<BookmarkEntry> {
+    let container = text_viewer.container.as_ref()?;
+    let entry = container.entries().get(text_viewer.current_index)?;
+    let pos = text_viewer.current_position();
+    Some(BookmarkEntry {
+        container_path: container.root_path().to_path_buf(),
+        container_kind: container.kind(),
+        display_name: container.display_name(),
+        entry_name: entry.name.clone(),
+        page_index: text_viewer.current_index,
+        total_pages: container.len(),
+        layout_mode,
+        saved_at_unix: BookmarkEntry::now_unix(),
+        is_text: true,
+        text_byte_offset: pos.byte_offset,
+        text_row_offset: pos.row_offset,
+        text_char_offset: pos.char_offset,
+        entry_id: container
+            .stable_entry_id(text_viewer.current_index)
+            .map(str::to_owned),
+    })
+}
+
+/// Core archive-reopen + auto-bookmark path executed by `apply_archive_filename_encoding` in
+/// Text Viewer mode: preserves the exact same ZIP entry and reading position across encoding
+/// switches, and resets to `(0, TextPosition::default())` if the ZIP on disk was replaced.
+fn reload_text_archive_for_filename_encoding(
+    text_viewer: &mut TextViewerState,
+    bookmarks: &mut BookmarkStore,
+    layout_mode: PageLayoutMode,
+    txt_enc: hv_core::TextEncodingPreference,
+    next: ArchiveFilenameEncoding,
+) -> Result<bool, String> {
+    let Some(ref container) = text_viewer.container else {
+        return Ok(false);
+    };
+    if container.kind() != ContainerKind::Archive {
+        return Ok(false);
+    }
+    let root = container.root_path().to_path_buf();
+    let prev_idx = text_viewer.current_index;
+    let prev_stable_id = container.stable_entry_id(prev_idx).map(str::to_owned);
+    let prev_name = container.entries().get(prev_idx).map(|e| e.name.clone());
+    let prev_pos = text_viewer.current_position();
+
+    let reloaded = ArchiveContainer::open_texts_with_filename_encoding(&root, next)
+        .map_err(|e| e.to_string())?;
+    let counterpart_images = ArchiveContainer::open_with_filename_encoding(&root, next)
+        .map(|i| i.len())
+        .unwrap_or(0);
+    let (target, restore_pos, _) = resolve_reopened_entry_target(
+        &reloaded,
+        prev_stable_id.as_deref(),
+        prev_name.as_deref(),
+        prev_pos,
+    );
+    text_viewer.counterpart_image_count = counterpart_images;
+    text_viewer.set_container(Arc::new(reloaded), target, restore_pos, txt_enc);
+    if let Some(bm) = build_text_bookmark_entry(text_viewer, layout_mode) {
+        bookmarks.record_last_position(bm);
+    }
+    Ok(true)
 }
 
 fn default_browser_dir() -> PathBuf {
@@ -819,42 +894,22 @@ impl KkulPixApp {
 
         match self.mode {
             AppMode::TextViewer => {
-                let Some(ref container) = self.text_viewer.container else {
-                    return;
-                };
-                if container.kind() != ContainerKind::Archive {
-                    return;
-                }
-                let root = container.root_path().to_path_buf();
-                let prev_idx = self.text_viewer.current_index;
-                let prev_stable_id = container.stable_entry_id(prev_idx).map(str::to_owned);
-                let prev_name = container.entries().get(prev_idx).map(|e| e.name.clone());
-                let prev_pos = self.text_viewer.current_position();
-                let txt_enc = self.config.text_viewer.encoding;
-
-                match ArchiveContainer::open_texts_with_filename_encoding(&root, next) {
-                    Ok(reloaded) => {
-                        let counterpart_images =
-                            ArchiveContainer::open_with_filename_encoding(&root, next)
-                                .map(|i| i.len())
-                                .unwrap_or(0);
-                        let (target, restore_pos, _) = resolve_reopened_entry_target(
-                            &reloaded,
-                            prev_stable_id.as_deref(),
-                            prev_name.as_deref(),
-                            prev_pos,
-                        );
-                        self.text_viewer.counterpart_image_count = counterpart_images;
-                        self.text_viewer.set_container(
-                            Arc::new(reloaded),
-                            target,
-                            restore_pos,
-                            txt_enc,
-                        );
-                        self.record_current_auto_bookmark();
+                match reload_text_archive_for_filename_encoding(
+                    &mut self.text_viewer,
+                    &mut self.bookmarks,
+                    self.view_state.layout_mode,
+                    self.config.text_viewer.encoding,
+                    next,
+                ) {
+                    Ok(true) => {
+                        self.last_bookmark_save_at = Some(Instant::now());
+                        if let Err(err) = self.bookmarks.save() {
+                            tracing::warn!("Failed to save bookmarks: {err}");
+                        }
                         self.update_window_title();
                         self.show_toast(format!("ZIP 파일명 인코딩: {}", next.label()));
                     }
+                    Ok(false) => {}
                     Err(err) => {
                         self.show_toast(format!("ZIP 다시 열기 실패: {err}"));
                     }
@@ -904,26 +959,7 @@ impl KkulPixApp {
                 && self.last_viewer_was_text
                 && self.text_viewer.has_document())
         {
-            let container = self.text_viewer.container.as_ref()?;
-            let entry = container.entries().get(self.text_viewer.current_index)?;
-            let pos = self.text_viewer.current_position();
-            return Some(BookmarkEntry {
-                container_path: container.root_path().to_path_buf(),
-                container_kind: container.kind(),
-                display_name: container.display_name(),
-                entry_name: entry.name.clone(),
-                page_index: self.text_viewer.current_index,
-                total_pages: container.len(),
-                layout_mode: self.view_state.layout_mode,
-                saved_at_unix: BookmarkEntry::now_unix(),
-                is_text: true,
-                text_byte_offset: pos.byte_offset,
-                text_row_offset: pos.row_offset,
-                text_char_offset: pos.char_offset,
-                entry_id: container
-                    .stable_entry_id(self.text_viewer.current_index)
-                    .map(str::to_owned),
-            });
+            return build_text_bookmark_entry(&self.text_viewer, self.view_state.layout_mode);
         }
         let container = self.container.as_ref()?;
         let entry = container.entries().get(self.current_index)?;
@@ -3769,7 +3805,10 @@ mod tests {
         // 2. Replace the ZIP on disk with a DIFFERENT archive -> saved paragraph offset MUST NOT apply to another chapter!
         std::fs::write(
             &zip_path,
-            build_zip(&[(b"different_novel_1.txt", b"OTHER-NOVEL-1"), (b"different_novel_2.txt", b"OTHER-NOVEL-2")]),
+            build_zip(&[
+                (b"different_novel_1.txt", b"OTHER-NOVEL-1"),
+                (b"different_novel_2.txt", b"OTHER-NOVEL-2"),
+            ]),
         )
         .unwrap();
         let replaced = ArchiveContainer::open_texts(&zip_path).unwrap();
@@ -3782,6 +3821,74 @@ mod tests {
             "replaced archive must reset stale paragraph offset instead of applying it to a different chapter"
         );
 
+        // 3. Replace the ZIP with a DIFFERENT archive that has the EXACT SAME inner filename (`novel.txt`)!
+        // Changing ZIP filename encoding via `reload_text_archive_for_filename_encoding` (used directly
+        // by `apply_archive_filename_encoding`), manual bookmark, and last_positions MUST ALL reset to
+        // page 1 (`TextPosition::default()`) and NEVER carry over row 9 / char 337!
+        let same_name_zip = std::env::temp_dir().join(format!("kkulpix_same_name_replace_{nanos}.zip"));
+        let old_body = "Old novel long paragraph sentence for mid-paragraph reading position. ".repeat(120);
+        let new_body = "Brand new replacement novel that also happens to be named novel.txt! ".repeat(120);
+        std::fs::write(&same_name_zip, build_zip(&[(b"novel.txt", old_body.as_bytes())])).unwrap();
+
+        let initial_arc = ArchiveContainer::open_texts_with_filename_encoding(
+            &same_name_zip,
+            ArchiveFilenameEncoding::Auto,
+        )
+        .unwrap();
+        let mut viewer = TextViewerState::default();
+        let mid_pos = TextPosition {
+            byte_offset: 0,
+            row_offset: 9,
+            char_offset: 337,
+        };
+        viewer.set_container(
+            Arc::new(initial_arc),
+            0,
+            mid_pos,
+            hv_core::TextEncodingPreference::Auto,
+        );
+        let mut bookmarks = BookmarkStore::default();
+        let old_bm = build_text_bookmark_entry(&viewer, PageLayoutMode::Single).unwrap();
+        assert_eq!(old_bm.text_row_offset, 9);
+        assert_eq!(old_bm.text_char_offset, 337);
+        bookmarks.record_last_position(old_bm.clone());
+        bookmarks.add_manual_bookmark(old_bm.clone());
+
+        // Replace `same_name_zip` on disk with different body under the EXACT SAME inner name `novel.txt`
+        std::fs::write(&same_name_zip, build_zip(&[(b"novel.txt", new_body.as_bytes())])).unwrap();
+
+        // 3a. Execute `apply_archive_filename_encoding`'s exact reload + last_position path
+        let reloaded_ok = reload_text_archive_for_filename_encoding(
+            &mut viewer,
+            &mut bookmarks,
+            PageLayoutMode::Single,
+            hv_core::TextEncodingPreference::Auto,
+            ArchiveFilenameEncoding::Cp949,
+        )
+        .unwrap();
+        assert!(reloaded_ok);
+        assert_eq!(
+            viewer.current_position(),
+            TextPosition::default(),
+            "replacing ZIP with same inner filename `novel.txt` must reset to start on encoding switch"
+        );
+        let canonical_same_name = viewer.container.as_ref().unwrap().root_path().to_path_buf();
+        let saved_last = bookmarks
+            .find_last_position_for(&canonical_same_name, true)
+            .unwrap();
+        assert_eq!(saved_last.text_byte_offset, 0);
+        assert_eq!(saved_last.text_row_offset, 0);
+        assert_eq!(saved_last.text_char_offset, 0);
+        assert_ne!(saved_last.entry_id, old_bm.entry_id);
+
+        // 3b. Opening the OLD manual bookmark against the replaced `novel.txt` ZIP also resets offset!
+        let new_arc = ArchiveContainer::open_texts(&same_name_zip).unwrap();
+        let (bm_idx, bm_pos, bm_matched) = resolve_bookmark_target(&new_arc, &old_bm);
+        assert!(!bm_matched);
+        assert_eq!(bm_idx, 0);
+        assert_eq!(bm_pos, TextPosition::default());
+
+        let _ = std::fs::remove_file(&same_name_zip);
         let _ = std::fs::remove_file(&zip_path);
     }
 }

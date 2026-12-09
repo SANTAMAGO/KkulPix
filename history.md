@@ -1,0 +1,65 @@
+# KkulPix 개발 변경 이력 (`history.md`)
+
+> 기록 범위: **2026-12-08 ~ 2026-12-09** (`feat/text-viewer` 브랜치 · `v0.2.0` 한국 웹소설 텍스트 뷰어 도입 및 검수·안정화 작업)
+
+---
+
+## 2026-12-09
+
+### 1. ZIP 교체 안전성 · 레거시 책갈피 보존 · 연속 스크롤 리사이즈 고정 (`feat/text-viewer` 최신)
+- **동일 내부 파일명 교체 ZIP 오프셋 차단** ([crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - `resolve_reopened_entry_target`에서 기존 ZIP 안정 식별자(`stable_entry_id`)가 있으면 새 ZIP 목록에서 ID 일치 여부만 엄격하게 확인하도록 수정했습니다.
+  - 같은 경로의 ZIP을 동일한 내부 파일명(`novel.txt`)이지만 본문이 다른 ZIP으로 교체한 뒤 ZIP 파일명 인코딩을 변경해도, 이전 문단의 행·문자 오프셋이 새 본문에 적용되거나 최근 위치(`last_positions`)에 잘못 기록되지 않고 첫 화면부터 열립니다.
+  - `reload_text_archive_for_filename_encoding`을 `apply_archive_filename_encoding`과 직접 연결해 동일 경로 단위 테스트로 검증했습니다.
+- **엔트리 ID가 없는 이전 버전 수동 책갈피 보존** ([crates/hv-core/src/bookmarks.rs](crates/hv-core/src/bookmarks.rs))
+  - `BookmarkStore::add_manual_bookmark`에서 새 ZIP 책갈피(`entry_id: Some(...)`)와 기존 레거시 책갈피(`entry_id: None`)를 비교할 때 목록 순번(`page_index`)만으로 기존 항목을 덮어쓰지 않고 보존하도록 수정했습니다.
+  - 동일 `entry_id` 재저장 시 갱신, 이미지/텍스트 책갈피 분리, 레거시 `bookmarks.toml` 호환은 그대로 유지합니다.
+- **연속 스크롤 모드 실시간 창 너비·글자 크기 변경 시 읽던 문장 유지** ([crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `ScrollLayoutSignature`를 도입해 연속 스크롤 모드에서 창 너비(`780px ↔ 510px`)나 글자 크기(`18pt ↔ 24pt`)가 바뀌면 렌더링 전 기준 문자(`anchor_char_offset`)가 포함된 줄로 `scroll_px`를 재정렬합니다.
+  - 반복 리사이즈 시에도 기준 문자가 앞줄로 밀리지 않으며(zero drift), 이후 사용자가 직접 스크롤하면 새 위치로 즉시 갱신되고 자동 저장·책갈피 복원도 정상 동작합니다.
+
+### 2. ZIP 엔트리 안정 식별자 · 축소 직후 재페이지네이션 · 실시간 리사이즈 · 원자적 교체 감지 · 압축 TXT 제로 카피 (`3429009`)
+- **ZIP 파일명 인코딩 변경 시 같은 회차·이미지 유지** ([crates/hv-vfs/src/container.rs](crates/hv-vfs/src/container.rs), [crates/hv-vfs/src/archive.rs](crates/hv-vfs/src/archive.rs), [crates/hv-core/src/bookmarks.rs](crates/hv-core/src/bookmarks.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - ZIP 엔트리별 안정 식별자(`zip:<원본인덱스>:<원본파일명CRC>:<본문CRC>:<크기>`)와 `BookmarkEntry.entry_id`를 도입해 `Auto → CP949 → CP437 → Auto` 순환으로 정렬 순서가 뒤집혀도(`가.txt`/`똠.txt`, `가.png`/`똠.png`) 같은 본문·이미지와 읽기 위치를 유지합니다.
+- **열린 TXT 축소 직후 남은 본문 건너뛰기 방지** ([crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `NextPageState::{NeedsLayout, Cursor, AtEof}` 3상태와 `recompute_next_page_state`를 도입해, 파일이 축소된 직후 화면이 다시 그려지기 전에 페이지 이동을 눌러도 남은 본문을 건너뛰어 다음 화로 넘어가지 않고 현재 회차 내에서 정상 이동합니다.
+- **페이지 모드 실시간 창 너비·글자 크기 변경 시 문장 위치 유지** ([crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `PagedLayoutSignature`와 `anchor_char_offset`을 도입해 열려 있는 상태에서 창 너비나 글자 크기를 바꿔도 읽던 기준 문자가 포함된 줄이 상단에 유지되며, 이전 레이아웃 기준 `page_history` 정리 및 앞/뒤 이동·책갈피 복원이 새 레이아웃에 맞게 이어집니다.
+- **외부 편집기 임시 파일 쓰기 + 이름 변경(atomic replace) 감지** ([crates/hv-text/src/lazy_doc.rs](crates/hv-text/src/lazy_doc.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `TextSource::File`에서 Unix `(dev, ino)` 변경을 감지해 새 파일 핸들로 자동 재열기하고 캐시 청크 초기화·인코딩/BOM 재감지·토스트 알림을 수행합니다. 교체 순간 일시적으로 파일을 열 수 없어도 앱이 중단되지 않고 다음 갱신 시 재시도합니다.
+- **압축 TXT 열기 전체 버퍼 복사 제거** ([crates/hv-vfs/src/container.rs](crates/hv-vfs/src/container.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `ImageBytes::into_vec(self)`로 `Vec<u8>` 소유권을 복사 없이 `TextSource`에 직접 이전했습니다.
+  - 48 MiB Deflated ZIP TXT 독립 열기 실측(`/usr/bin/time -l`) 기준 최대 RSS가 `102.77 MiB` → `54.67 MiB`로 약 `48.1 MiB`(46.8%) 감소했습니다.
+
+---
+
+## 2026-12-08
+
+### 1. 텍스트 뷰어 재검수 수정 및 README 가이드 확장 (`96a9378`)
+- **줄바꿈 없는 긴 문단 중간 읽기 위치 저장/복원** ([crates/hv-core/src/bookmarks.rs](crates/hv-core/src/bookmarks.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - `BookmarkEntry`에 `text_row_offset`, `text_char_offset`을 추가해 긴 단일 문단의 2페이지 이상 중간 위치까지 자동 저장·수동 책갈피·혼합 압축파일 `V` 왕복·앱 재실행 시 정확히 복원합니다.
+- **레거시 ZIP 파일명 인코딩 수동 선택 (`Auto` / `CP949` / `CP437`)** ([crates/hv-core/src/config.rs](crates/hv-core/src/config.rs), [crates/hv-vfs/src/archive.rs](crates/hv-vfs/src/archive.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs), [crates/hv-app/src/ui.rs](crates/hv-app/src/ui.rs))
+  - TXT 본문 인코딩과 독립된 `ArchiveFilenameEncoding` 설정 및 UI(텍스트 뷰어 `T` 설정 패널 + 이미지 뷰어 상단 `ZIP:` 토글 버튼)를 추가해 모호한 짧은 레거시 파일명(`똠.txt`, `créé.txt`)을 수동 복구할 수 있게 했습니다.
+- **열린 로컬 TXT 축소 시 실제 EOF 실시간 추적** ([crates/hv-text/src/lazy_doc.rs](crates/hv-text/src/lazy_doc.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - `TextSource::File`의 `total_bytes`를 `AtomicU64`로 전환해 청크 경계/청크 중간/0바이트 축소 시 stale 캐시를 정리하고 빈 페이지 반복 없이 실제 EOF에서 멈추거나 다음 회차로 넘어가도록 수정했습니다.
+- **README 다국어 텍스트 뷰어 가이드 보강** ([README.md](README.md), [README.ko.md](README.ko.md), [README.ja.md](README.ja.md))
+  - 텍스트 뷰어 사용 가이드 섹션과 본문/ZIP 파일명 인코딩 독립 제어, 혼합 압축파일 전환(`V`), 타이포그래피, 지연 로딩, 정밀 북마크 안내를 추가했습니다.
+
+### 2. 텍스트 뷰어 1차 검수 수정 및 `main` 병합 (`23f090c`)
+- **혼합 압축파일 지원 및 `V` 전환**: 표지 이미지 + 소설 본문이 함께 있는 ZIP/폴더에서 기본 뷰어 선택(1표지+1소설은 텍스트 우선) 및 `V` 키·상단 버튼 양방향 전환 추가.
+- **한국 Windows 레거시 CP949 ZIP 파일명 해석**: `0x7075` Unicode Path Extra → UTF-8 → 검증된 CP949 → CP437 우선순위 디코딩 적용.
+- **UTF-16 LE/BE 이모지 서로게이트 페어 경계 및 짧은/빈 읽기 크래시 수정**: 64 KiB / 256 KiB 청크 경계에서 4바이트 UTF-16 서로게이트 쌍이 깨지지 않도록 보정.
+- **이미지/텍스트 책갈피 및 최근 위치 분리**: `(container_path, is_text)` 키 분리로 동일 폴더·혼합 압축파일의 이미지 위치와 텍스트 위치를 독립 저장.
+- **macOS NFD 한글 파일명 카드 표시 개선**: NFD → NFC 조합 및 `unicode-segmentation` 그래핌 단위 말줄임 + 전체 파일명 툴팁 추가.
+- `origin/main` (`v0.1.4`, `3f07440`) 최신 변경 병합.
+
+### 3. `v0.2.0` 한국 웹소설 최적화 텍스트 뷰어 최초 구현 (`32dedd0`)
+- 새 워크스페이스 크레이트 [`crates/hv-text`](crates/hv-text) 신설:
+  - macOS 네이티브 `libiconv` 기반 **UTF-8(BOM 포함/미포함) · CP949 · EUC-KR · UTF-16 LE/BE** 자동 감지 및 수동 전환.
+  - 앞부분 64 KiB 샘플링 + 줄 단위 64 KiB 청크 지연 로딩 및 최대 ~1.5 MiB LRU 캐시 엔진(`LazyTextDocument`).
+- [`crates/hv-vfs`](crates/hv-vfs) 확장: 로컬 폴더 및 ZIP/RAR/7Z/TAR 압축파일 내 `.txt`/`.text`/`.md`/`.log`/`.nfo` 직접 열람 및 회차명 자연 정렬(`1화.txt` → `2화.txt` → `10화.txt`).
+- [`crates/hv-app/src/text_viewer.rs`](crates/hv-app/src/text_viewer.rs) 구현:
+  - **페이지 넘김 모드** / **연속 스크롤 모드**(`M` 전환)
+  - macOS 한글 글꼴(**Apple SD Gothic Neo**, **AppleMyungjo**, **SF Mono**), 글자 크기·자간·행간·상하/좌우 여백·최대 폭·4종 테마(Dark/Sepia/Light/OLED) 실시간 조절(`T`) 및 영구 저장
+  - 하단 진행률 스크러버, 회차 목록(`L`), 마지막 읽은 위치 자동 저장 및 수동 책갈피(`B` / `F3`)
+- 버전 `0.2.0` 갱신 (`Cargo.toml`, `bundle/Info.plist`, `bundle/build-dmg.sh`).

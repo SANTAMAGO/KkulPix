@@ -79,6 +79,27 @@ impl PagedLayoutSignature {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollLayoutSignature {
+    width_tenths: i32,
+    font_family: TextFontFamily,
+    font_size_tenths: i32,
+    letter_spacing_tenths: i32,
+    line_height_hundredths: i32,
+}
+
+impl ScrollLayoutSignature {
+    fn from_width_and_cfg(width: f32, cfg: &TextViewerConfig) -> Self {
+        Self {
+            width_tenths: (width * 10.0).round() as i32,
+            font_family: cfg.font_family,
+            font_size_tenths: (cfg.font_size * 10.0).round() as i32,
+            letter_spacing_tenths: (cfg.letter_spacing * 10.0).round() as i32,
+            line_height_hundredths: (cfg.line_height_multiplier * 100.0).round() as i32,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedLayoutEnv {
     ctx: egui::Context,
@@ -179,6 +200,8 @@ pub struct TextViewerState {
     next_page_state: NextPageState,
     /// Layout signature of the most recently rendered Paged frame (detects live width/font changes).
     last_layout_sig: Option<PagedLayoutSignature>,
+    /// Layout signature of the most recently rendered Continuous Scroll frame (detects live width/font changes).
+    last_scroll_layout_sig: Option<ScrollLayoutSignature>,
     /// Cached egui context and content column dimensions for on-demand repagination before next draw.
     cached_layout_env: Option<CachedLayoutEnv>,
     /// History stack of previous page cursors for exact backward page turns.
@@ -215,6 +238,7 @@ impl Default for TextViewerState {
             last_paged_rows: 1,
             next_page_state: NextPageState::NeedsLayout,
             last_layout_sig: None,
+            last_scroll_layout_sig: None,
             cached_layout_env: None,
             page_history: Vec::new(),
             window_chunks: Vec::new(),
@@ -1538,9 +1562,11 @@ impl TextViewerState {
         }
 
         // Apply pending keyboard/wheel scroll delta
+        let mut user_scrolled = false;
         if self.pending_scroll_delta.abs() > 0.01 {
             self.scroll_px += self.pending_scroll_delta;
             self.pending_scroll_delta = 0.0;
+            user_scrolled = true;
         }
 
         // Support click-drag scrolling inside the text canvas
@@ -1549,8 +1575,9 @@ impl TextViewerState {
             egui::Id::unique("hv_text_scroll_canvas"),
             Sense::click_and_drag(),
         );
-        if resp.dragged() {
+        if resp.dragged() && resp.drag_delta().y.abs() > 0.01 {
             self.scroll_px -= resp.drag_delta().y;
+            user_scrolled = true;
         }
 
         let line_px = (cfg.font_size * cfg.line_height_multiplier).max(cfg.font_size + 2.0);
@@ -1558,12 +1585,82 @@ impl TextViewerState {
         let font_id = FontId::new(cfg.font_size, egui_font_family_for(cfg.font_family));
         let col_w = content_rect.width();
 
+        let scroll_sig = ScrollLayoutSignature::from_width_and_cfg(col_w, cfg);
+        let layout_changed = self
+            .last_scroll_layout_sig
+            .is_some_and(|prev| prev != scroll_sig);
+        self.last_scroll_layout_sig = Some(scroll_sig);
+
         let content_start_min = self
             .doc
             .as_ref()
             .map(|d| d.content_start_byte())
             .unwrap_or(0);
         let total_bytes = self.doc.as_ref().map(|d| d.total_bytes()).unwrap_or(0);
+
+        // Pre-pass: if restoring a mid-paragraph position OR if live width/font changed without
+        // explicit user scrolling, re-align `scroll_px` to the exact wrapped row containing
+        // `anchor_char_offset` BEFORE stitching/painting so zero visual jump or char drift occurs.
+        let should_align_to_anchor = self.pending_scroll_restore || (layout_changed && !user_scrolled);
+        if should_align_to_anchor {
+            let mut probe_y = 0.0f32;
+            'align: for chunk in &self.window_chunks {
+                for line in &chunk.lines {
+                    let (item_h, galley_opt) = if line.text.trim().is_empty() {
+                        (blank_line_px, None)
+                    } else {
+                        let g = layout_line(
+                            ui,
+                            &line.text,
+                            &font_id,
+                            pal.text,
+                            cfg.letter_spacing,
+                            line_px,
+                            col_w,
+                        );
+                        let h = g.size().y.max(line_px);
+                        (h, Some(g))
+                    };
+                    if line.start_byte == self.current_byte_offset {
+                        if let Some(ref galley) = galley_opt
+                            && !galley.rows.is_empty()
+                        {
+                            let total_line_chars: usize =
+                                galley.rows.iter().map(|r| r.glyphs.len()).sum();
+                            let pending_target = self.pending_restore_char_offset.take();
+                            let target_char = pending_target.unwrap_or(self.anchor_char_offset);
+                            let target_row = if target_char > 0 {
+                                row_for_char_offset(galley, target_char)
+                            } else {
+                                self.current_row_offset
+                                    .min(galley.rows.len().saturating_sub(1))
+                            };
+                            self.scroll_px =
+                                (probe_y + galley.rows[target_row].rect().min.y).max(0.0);
+                            self.current_row_offset = target_row;
+                            if target_char > 0 {
+                                let clamped = target_char.min(total_line_chars.saturating_sub(1));
+                                self.anchor_char_offset = clamped;
+                                self.current_char_offset = clamped;
+                            } else {
+                                let row_start = char_offset_for_row(galley, target_row);
+                                self.anchor_char_offset = row_start;
+                                self.current_char_offset = row_start;
+                            }
+                        } else {
+                            self.scroll_px = probe_y.max(0.0);
+                            self.current_row_offset = 0;
+                            self.current_char_offset = 0;
+                            self.anchor_char_offset = 0;
+                        }
+                        self.pending_scroll_restore = false;
+                        break 'align;
+                    }
+                    probe_y += item_h;
+                }
+            }
+            self.pending_scroll_restore = false;
+        }
 
         // Stitch previous lazy chunk if scrolling near the top of the current sliding window
         if self.scroll_px < content_rect.height() * 0.6
@@ -1595,7 +1692,8 @@ impl TextViewerState {
         let view_h = content_rect.height();
 
         let mut first_chunk_h = 0.0f32;
-        let mut top_visible_pos: Option<TextPosition> = None;
+        // (pos, row_start_char, row_end_char)
+        let mut top_visible: Option<(TextPosition, usize, usize)> = None;
 
         let scroll_clamped_min = 0.0f32;
         if self.scroll_px < scroll_clamped_min {
@@ -1625,27 +1723,8 @@ impl TextViewerState {
                 let line_top = y_in_window;
                 let line_bot = y_in_window + item_h;
 
-                // Resolve deferred mid-paragraph scroll restoration on the first layout pass
-                if self.pending_scroll_restore && line.start_byte == self.current_byte_offset {
-                    if let Some(ref galley) = galley_opt
-                        && !galley.rows.is_empty()
-                    {
-                        let target_row = if let Some(target_char) =
-                            self.pending_restore_char_offset.take()
-                        {
-                            row_for_char_offset(galley, target_char)
-                        } else {
-                            self.current_row_offset.min(galley.rows.len().saturating_sub(1))
-                        };
-                        self.scroll_px = (line_top + galley.rows[target_row].rect().min.y).max(0.0);
-                        self.current_row_offset = target_row;
-                        self.current_char_offset = char_offset_for_row(galley, target_row);
-                    }
-                    self.pending_scroll_restore = false;
-                }
-
-                if top_visible_pos.is_none() && line_bot > self.scroll_px {
-                    let (row_off, char_off) = if let Some(ref galley) = galley_opt
+                if top_visible.is_none() && line_bot > self.scroll_px {
+                    let (row_off, row_start, row_end) = if let Some(ref galley) = galley_opt
                         && !galley.rows.is_empty()
                     {
                         let rel_y = (self.scroll_px - line_top).max(0.0);
@@ -1654,15 +1733,21 @@ impl TextViewerState {
                             .iter()
                             .position(|row| row.rect().max.y > rel_y)
                             .unwrap_or_else(|| galley.rows.len().saturating_sub(1));
-                        (r, char_offset_for_row(galley, r))
+                        let start = char_offset_for_row(galley, r);
+                        let end = start + galley.rows[r].glyphs.len();
+                        (r, start, end)
                     } else {
-                        (0, 0)
+                        (0, 0, 0)
                     };
-                    top_visible_pos = Some(TextPosition {
-                        byte_offset: line.start_byte,
-                        row_offset: row_off,
-                        char_offset: char_off,
-                    });
+                    top_visible = Some((
+                        TextPosition {
+                            byte_offset: line.start_byte,
+                            row_offset: row_off,
+                            char_offset: row_start,
+                        },
+                        row_start,
+                        row_end,
+                    ));
                 }
 
                 if line_bot >= self.scroll_px && line_top <= self.scroll_px + view_h
@@ -1707,17 +1792,29 @@ impl TextViewerState {
             ui.ctx().request_repaint();
         }
 
-        // Update pinpoint byte + mid-paragraph row/char offset for progress bar & auto-save
-        if let Some(pos) = top_visible_pos
-            && (pos.byte_offset != self.current_byte_offset
+        // Update pinpoint byte + mid-paragraph row/char offset for progress bar & auto-save.
+        // Keep `anchor_char_offset` steady when it already lies within the top visible row and
+        // the user did not explicitly scroll (prevents backward drift across repeated resizes!).
+        if let Some((pos, row_start, row_end)) = top_visible {
+            let anchor_within_top_row = !user_scrolled
+                && pos.byte_offset == self.current_byte_offset
+                && self.anchor_char_offset >= row_start
+                && self.anchor_char_offset < row_end.max(row_start + 1);
+            if anchor_within_top_row {
+                if pos.row_offset != self.current_row_offset {
+                    self.current_row_offset = pos.row_offset;
+                    actions.push(TextViewerAction::PositionChanged);
+                }
+            } else if pos.byte_offset != self.current_byte_offset
                 || pos.row_offset != self.current_row_offset
-                || pos.char_offset != self.current_char_offset)
-        {
-            self.current_byte_offset = pos.byte_offset;
-            self.current_row_offset = pos.row_offset;
-            self.current_char_offset = pos.char_offset;
-            self.anchor_char_offset = pos.char_offset;
-            actions.push(TextViewerAction::PositionChanged);
+                || pos.char_offset != self.current_char_offset
+            {
+                self.current_byte_offset = pos.byte_offset;
+                self.current_row_offset = pos.row_offset;
+                self.current_char_offset = pos.char_offset;
+                self.anchor_char_offset = pos.char_offset;
+                actions.push(TextViewerAction::PositionChanged);
+            }
         }
 
         // End-of-chapter "Next Chapter" button when scrolled to EOF
@@ -2801,5 +2898,126 @@ mod tests {
         assert!(viewer.window_chunks[0].lines[0].text.contains("압축파일 내부 뷁 한글 웹소설"));
 
         let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn continuous_scroll_live_resize_and_font_changes_keep_top_sentence_anchored_without_drift() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kkulpix_scroll_resize_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("1화.txt");
+
+        let mut long_para = String::new();
+        for i in 0..320 {
+            long_para.push_str(&format!(
+                "Scroll segment {i:03}: verifying zero-drift continuous scroll anchor on live resize. "
+            ));
+        }
+        std::fs::write(&txt_path, &long_para).unwrap();
+
+        let (folder, idx) = FolderContainer::open_texts_from_path(&txt_path).unwrap();
+        let container: Arc<dyn ImageContainer> = Arc::new(folder);
+        let ctx = make_headless_ctx();
+        let mut cfg = TextViewerConfig {
+            reading_mode: TextReadingMode::ContinuousScroll,
+            font_size: 18.0,
+            margin_horizontal: 30.0,
+            margin_vertical: 20.0,
+            max_column_width: 820.0,
+            ..TextViewerConfig::default()
+        };
+
+        let mut viewer = TextViewerState::default();
+        viewer.set_container(
+            Arc::clone(&container),
+            idx,
+            TextPosition::default(),
+            cfg.encoding,
+        );
+
+        // 1. Scroll down deep into the long newline-less paragraph at 780px
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        viewer.scroll_by_pixels(620.0, &cfg);
+        run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+        let orig_row_780 = viewer.current_row_offset;
+        let orig_char = viewer.current_char_offset;
+        assert!(orig_row_780 > 5);
+        assert!(orig_char > 400);
+
+        let assert_top_row_contains = |v: &TextViewerState, c: &TextViewerConfig, w: f32, target: usize| {
+            let line_px = (c.font_size * c.line_height_multiplier).max(c.font_size + 2.0);
+            let font_id = FontId::new(c.font_size, egui_font_family_for(c.font_family));
+            let col_w = (w - c.margin_horizontal * 2.0).max(200.0).min(c.max_column_width);
+            let galley = layout_line_with_ctx(
+                &ctx,
+                &long_para,
+                &font_id,
+                Color32::WHITE,
+                c.letter_spacing,
+                line_px,
+                col_w,
+            );
+            let row_start = char_offset_for_row(&galley, v.current_row_offset);
+            let row_end = row_start + galley.rows[v.current_row_offset].glyphs.len();
+            assert!(
+                target >= row_start && target < row_end,
+                "expected scroll top row {} ([{}..{})) at width={} font={} to contain anchor char {}",
+                v.current_row_offset,
+                row_start,
+                row_end,
+                w,
+                c.font_size,
+                target
+            );
+        };
+
+        // 2. Repeatedly resize 780 -> 510 -> 780 -> 510 -> 780: zero backward drift!
+        for _ in 0..3 {
+            run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+            assert!(viewer.current_row_offset > orig_row_780);
+            assert_eq!(viewer.current_char_offset, orig_char);
+            assert_top_row_contains(&viewer, &cfg, 510.0, orig_char);
+
+            run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+            assert_eq!(viewer.current_row_offset, orig_row_780);
+            assert_eq!(viewer.current_char_offset, orig_char);
+        }
+
+        // 3. Repeatedly change font size 18pt -> 24pt -> 18pt: zero drift!
+        for _ in 0..2 {
+            cfg.font_size = 24.0;
+            run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+            assert_eq!(viewer.current_char_offset, orig_char);
+            assert_top_row_contains(&viewer, &cfg, 780.0, orig_char);
+
+            cfg.font_size = 18.0;
+            run_frame(&ctx, &mut viewer, &mut cfg, 780.0, 420.0);
+            assert_eq!(viewer.current_row_offset, orig_row_780);
+            assert_eq!(viewer.current_char_offset, orig_char);
+        }
+
+        // 4. Subsequent user scroll down & up updates reading position cleanly
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        viewer.scroll_by_pixels(300.0, &cfg);
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        let after_down = viewer.current_position();
+        assert!(after_down.char_offset > orig_char);
+
+        viewer.scroll_by_pixels(-180.0, &cfg);
+        run_frame(&ctx, &mut viewer, &mut cfg, 510.0, 420.0);
+        let after_up = viewer.current_position();
+        assert!(after_up.char_offset < after_down.char_offset);
+
+        // 5. Reopening from saved position restores exact Continuous Scroll location cleanly
+        let mut restored = TextViewerState::default();
+        restored.set_container(Arc::clone(&container), idx, after_up, cfg.encoding);
+        run_frame(&ctx, &mut restored, &mut cfg, 510.0, 420.0);
+        assert_eq!(restored.current_row_offset, after_up.row_offset);
+        assert_eq!(restored.current_char_offset, after_up.char_offset);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

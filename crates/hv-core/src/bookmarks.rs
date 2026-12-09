@@ -129,8 +129,15 @@ impl BookmarkStore {
         self.find_last_position_for(container_path, false)
     }
 
-    /// Adds or updates a manual bookmark (deduplicated by `container_path + is_text` and either
-    /// stable `entry_id` when present or `page_index` otherwise).
+    /// Adds or updates a manual bookmark.
+    ///
+    /// Deduplication rules within the same `(container_path, is_text)`:
+    /// - Both entries carry a stable `entry_id` -> deduplicate strictly by `entry_id`.
+    /// - Only one entry carries a stable `entry_id` (legacy bookmark vs new ZIP bookmark) ->
+    ///   NEVER overwrite solely by `page_index` because sort order can flip across ZIP filename
+    ///   encodings; preserve the legacy bookmark when identity is ambiguous.
+    /// - Neither carries a stable `entry_id` (folders / legacy / non-ZIP archives) ->
+    ///   deduplicate by `page_index`.
     pub fn add_manual_bookmark(&mut self, entry: BookmarkEntry) {
         self.bookmarks.retain(|e| {
             if e.container_path != entry.container_path || e.is_text != entry.is_text {
@@ -138,7 +145,8 @@ impl BookmarkStore {
             }
             match (&e.entry_id, &entry.entry_id) {
                 (Some(a), Some(b)) => a != b,
-                _ => e.page_index != entry.page_index,
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => e.page_index != entry.page_index,
             }
         });
         self.bookmarks.insert(0, entry);
@@ -349,6 +357,109 @@ saved_at_unix = 1000
         assert_eq!(legacy.last_positions[0].text_row_offset, 0);
         assert_eq!(legacy.last_positions[0].text_char_offset, 0);
         assert_eq!(legacy.last_positions[0].entry_id, None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_zip_manual_bookmark_without_entry_id_is_preserved_when_new_bookmark_shares_page_index()
+    {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hv_legacy_bm_preserve_{nanos}.toml"));
+
+        // Legacy `bookmarks.toml` containing CP949-sorted `가.txt` at page_index 0 WITHOUT `entry_id`
+        let legacy_toml = r#"
+[[bookmarks]]
+container_path = "/tmp/mixed_novel.zip"
+container_kind = "Archive"
+display_name = "mixed_novel.zip"
+entry_name = "가.txt"
+page_index = 0
+total_pages = 2
+layout_mode = "Single"
+saved_at_unix = 1000
+is_text = true
+text_byte_offset = 0
+text_row_offset = 4
+text_char_offset = 160
+"#;
+        std::fs::write(&path, legacy_toml).unwrap();
+        let mut store = BookmarkStore::load_from(&path);
+        assert_eq!(store.bookmarks.len(), 1);
+        assert_eq!(store.bookmarks[0].entry_id, None);
+
+        // User switches ZIP filename encoding to CP437: another chapter (`똠.txt` -> `îc.txt`)
+        // moves into page_index 0 and gets bookmarked with a stable `entry_id`.
+        let cp437_other = BookmarkEntry {
+            container_path: PathBuf::from("/tmp/mixed_novel.zip"),
+            container_kind: ContainerKind::Archive,
+            display_name: "mixed_novel.zip".to_string(),
+            entry_name: "îc.txt".to_string(),
+            page_index: 0,
+            total_pages: 2,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 2000,
+            is_text: true,
+            text_byte_offset: 0,
+            text_row_offset: 2,
+            text_char_offset: 88,
+            entry_id: Some("zip:1:deadbeef:cafebabe:4096".to_string()),
+        };
+        store.add_manual_bookmark(cp437_other.clone());
+        store.save_to(&path).unwrap();
+
+        // Reloading TOML MUST keep BOTH bookmarks (legacy `가.txt` was NOT overwritten!)
+        let mut reloaded = BookmarkStore::load_from(&path);
+        assert_eq!(reloaded.bookmarks.len(), 2);
+        assert!(
+            reloaded
+                .bookmarks
+                .iter()
+                .any(|b| b.entry_id.is_none() && b.entry_name == "가.txt")
+        );
+        assert!(
+            reloaded
+                .bookmarks
+                .iter()
+                .any(|b| b.entry_id.as_deref() == Some("zip:1:deadbeef:cafebabe:4096"))
+        );
+
+        // Re-bookmarking the SAME `entry_id` updates its position in place instead of duplicating
+        let mut updated_same = cp437_other;
+        updated_same.text_row_offset = 8;
+        updated_same.text_char_offset = 320;
+        updated_same.saved_at_unix = 3000;
+        reloaded.add_manual_bookmark(updated_same);
+        assert_eq!(reloaded.bookmarks.len(), 2);
+        let updated = reloaded
+            .bookmarks
+            .iter()
+            .find(|b| b.entry_id.as_deref() == Some("zip:1:deadbeef:cafebabe:4096"))
+            .unwrap();
+        assert_eq!(updated.text_row_offset, 8);
+        assert_eq!(updated.text_char_offset, 320);
+
+        // Adding an image bookmark for the same ZIP (same entry_id / page_index, is_text=false)
+        // stays completely separate from text bookmarks
+        reloaded.add_manual_bookmark(BookmarkEntry {
+            container_path: PathBuf::from("/tmp/mixed_novel.zip"),
+            container_kind: ContainerKind::Archive,
+            display_name: "mixed_novel.zip".to_string(),
+            entry_name: "가.png".to_string(),
+            page_index: 0,
+            total_pages: 2,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 3001,
+            is_text: false,
+            text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
+            entry_id: Some("zip:2:11112222:33334444:1024".to_string()),
+        });
+        assert_eq!(reloaded.bookmarks.len(), 3);
 
         let _ = std::fs::remove_file(&path);
     }
