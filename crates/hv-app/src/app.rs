@@ -1205,22 +1205,34 @@ impl KkulPixApp {
             && self.pdf_viewer.has_document()
             && canvas_rect.is_some();
 
+        let mut scale_sync_redraw = false;
         if let Some(ref mut pdf) = self.native_pdf {
             if should_show
                 && let Some(rect) = canvas_rect
                 && rect.width() >= 4.0
                 && rect.height() >= 4.0
             {
-                pdf.set_frame_logical(
+                let frame_or_scale_changed = pdf.set_frame_logical(
                     rect.min.x as f64,
                     rect.min.y as f64,
                     rect.width() as f64,
                     rect.height() as f64,
                 );
                 pdf.set_visible(true);
+                let actual_scale = pdf.scale_factor();
+                if frame_or_scale_changed || (self.pdf_viewer.current_scale - actual_scale).abs() > 0.002 {
+                    self.pdf_viewer.current_scale = actual_scale;
+                    self.pdf_viewer.sync_page(pdf.current_page_index());
+                    if frame_or_scale_changed {
+                        scale_sync_redraw = true;
+                    }
+                }
             } else {
                 pdf.set_visible(false);
             }
+        }
+        if scale_sync_redraw {
+            self.request_redraw();
         }
     }
 
@@ -2892,6 +2904,7 @@ impl KkulPixApp {
                     pdf.prev_page();
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark_throttled();
                 self.update_window_title();
@@ -2902,6 +2915,7 @@ impl KkulPixApp {
                     pdf.next_page();
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark_throttled();
                 self.update_window_title();
@@ -2912,6 +2926,7 @@ impl KkulPixApp {
                     pdf.first_page();
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark_throttled();
                 self.update_window_title();
@@ -2922,6 +2937,7 @@ impl KkulPixApp {
                     pdf.last_page();
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark_throttled();
                 self.update_window_title();
@@ -2932,6 +2948,7 @@ impl KkulPixApp {
                     pdf.go_to_page(idx);
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark();
                 self.update_window_title();
@@ -2942,6 +2959,7 @@ impl KkulPixApp {
                     pdf.go_to_destination(dest);
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 self.record_current_auto_bookmark();
                 self.update_window_title();
@@ -2954,6 +2972,7 @@ impl KkulPixApp {
                 };
                 if let Some(ref mut pdf) = self.native_pdf {
                     pdf.set_display_mode(self.config.pdf_viewer.display_mode);
+                    self.pdf_viewer.sync_page(pdf.current_page_index());
                     self.pdf_viewer.current_scale = pdf.scale_factor();
                 }
                 let _ = self.config.save();
@@ -2961,6 +2980,7 @@ impl KkulPixApp {
                     "PDF 표시 방식: {}",
                     self.config.pdf_viewer.display_mode.label_ko()
                 ));
+                self.request_redraw();
             }
             PdfViewerAction::SetFitMode(mode) => {
                 self.config.pdf_viewer.fit_mode = mode;
@@ -3046,6 +3066,7 @@ impl KkulPixApp {
                     self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
                     let p = pdf.current_page_index();
                     self.pdf_viewer.sync_page(p);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
                     self.update_window_title();
                 }
                 self.request_redraw();
@@ -4852,14 +4873,19 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                         self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
                         let p = pdf.current_page_index();
                         self.pdf_viewer.sync_page(p);
+                        self.pdf_viewer.current_scale = pdf.scale_factor();
                         title_dirty = true;
                     }
                     if pdf.take_page_changed_flag() {
+                        pdf.sync_fit_for_current_page();
                         let p = pdf.current_page_index();
                         self.pdf_viewer.sync_page(p);
                         self.pdf_viewer.current_scale = pdf.scale_factor();
                         page_changed = true;
                         title_dirty = true;
+                    }
+                    if pdf.take_scale_changed_flag() {
+                        self.pdf_viewer.current_scale = pdf.scale_factor();
                     }
                 }
                 if page_changed {

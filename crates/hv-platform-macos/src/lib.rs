@@ -7,8 +7,9 @@ pub use fonts::{
     resolve_ttc_index_in_bytes, resolve_ttc_index_in_file,
 };
 pub use pdf::{
-    NativePdfController, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome, PdfSearchMatch,
-    PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem,
+    NativePdfController, PDF_FIT_EXTRA_MARGIN_H, PDF_FIT_EXTRA_MARGIN_V, PDF_MAX_SCALE,
+    PDF_MIN_SCALE, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome, PdfSearchMatch,
+    PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem, compute_pdf_fit_scale, oriented_page_size,
 };
 
 use std::path::{Path, PathBuf};

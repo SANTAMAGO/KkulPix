@@ -11,10 +11,91 @@
 //! - Only opens external PDF links when the user explicitly clicks them (`PDFViewWillClickOnLink:withURL:`).
 
 #[cfg(not(target_os = "macos"))]
-use hv_core::{PdfDisplayMode, PdfFitMode};
+use hv_core::PdfDisplayMode;
+use hv_core::PdfFitMode;
 #[cfg(not(target_os = "macos"))]
 use std::path::Path;
 use std::path::PathBuf;
+
+/// Minimum and maximum allowed PDF zoom scale factors (25% .. 600%).
+pub const PDF_MIN_SCALE: f32 = 0.25;
+pub const PDF_MAX_SCALE: f32 = 6.0;
+/// Extra horizontal viewport padding (in logical points) beyond `PDFView.pageBreakMargins`
+/// so scrollers and page shadows never clip a fitted page.
+pub const PDF_FIT_EXTRA_MARGIN_H: f64 = 20.0;
+/// Extra vertical viewport padding (in logical points) beyond `PDFView.pageBreakMargins`
+/// so the full top-to-bottom height of a page (including vertical CJK last lines) fits cleanly.
+pub const PDF_FIT_EXTRA_MARGIN_V: f64 = 16.0;
+
+/// Returns the visually oriented `(width, height)` of a PDF page box after applying `/Rotate`.
+///
+/// Apple PDFKit's `-[PDFPage boundsForBox:kPDFDisplayBoxCropBox]` always returns the unrotated
+/// box in PDF page space, whereas `PDFView` renders the page rotated by `page.rotation`.
+/// Swapping width and height exactly once when `rotation_deg % 180 != 0` avoids double rotation.
+pub fn oriented_page_size(box_w: f64, box_h: f64, rotation_deg: isize) -> (f64, f64) {
+    let norm = rotation_deg.rem_euclid(360);
+    if norm == 90 || norm == 270 {
+        (box_h.abs(), box_w.abs())
+    } else {
+        (box_w.abs(), box_h.abs())
+    }
+}
+
+/// Computes the exact PDF zoom scale factor for the given viewport size `(view_w, view_h)`,
+/// unrotated `CropBox` size `(page_box_w, page_box_h)`, page `/Rotate` angle, fit mode,
+/// custom zoom scale, and total horizontal/vertical margins `(margin_h, margin_v)`.
+///
+/// - `FitPage`: `min(avail_w / page_w, avail_h / page_h)` so both Paged and Continuous Scroll
+///   fit the entire page (width and height) inside the visible viewport.
+/// - `FitWidth`: `avail_w / page_w`.
+/// - `CustomZoom`: preserves `custom_scale` clamped to `[PDF_MIN_SCALE, PDF_MAX_SCALE]`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pdf_fit_scale(
+    view_w: f64,
+    view_h: f64,
+    page_box_w: f64,
+    page_box_h: f64,
+    rotation_deg: isize,
+    fit_mode: PdfFitMode,
+    custom_scale: f32,
+    margin_h: f64,
+    margin_v: f64,
+) -> Option<f32> {
+    match fit_mode {
+        PdfFitMode::CustomZoom => Some(custom_scale.clamp(PDF_MIN_SCALE, PDF_MAX_SCALE)),
+        PdfFitMode::FitPage => {
+            if !view_w.is_finite() || !view_h.is_finite() || view_w <= 20.0 || view_h <= 20.0 {
+                return None;
+            }
+            let (page_w, page_h) = oriented_page_size(page_box_w, page_box_h, rotation_deg);
+            if !page_w.is_finite() || !page_h.is_finite() || page_w <= 1.0 || page_h <= 1.0 {
+                return None;
+            }
+            let avail_w = (view_w - margin_h.max(0.0)).max(40.0);
+            let avail_h = (view_h - margin_v.max(0.0)).max(40.0);
+            let scale = (avail_w / page_w).min(avail_h / page_h);
+            if !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            Some((scale as f32).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE))
+        }
+        PdfFitMode::FitWidth => {
+            if !view_w.is_finite() || view_w <= 20.0 {
+                return None;
+            }
+            let (page_w, _) = oriented_page_size(page_box_w, page_box_h, rotation_deg);
+            if !page_w.is_finite() || page_w <= 1.0 {
+                return None;
+            }
+            let avail_w = (view_w - margin_h.max(0.0)).max(40.0);
+            let scale = avail_w / page_w;
+            if !scale.is_finite() || scale <= 0.0 {
+                return None;
+            }
+            Some((scale as f32).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE))
+        }
+    }
+}
 
 /// Maximum number of TOC outline entries traversed to guard against pathological PDF outlines.
 const MAX_TOC_ITEMS: usize = 4000;
@@ -106,19 +187,67 @@ pub enum PdfOpenOutcome {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{
-        MAX_SEARCH_MATCHES, MAX_TOC_DEPTH, MAX_TOC_ITEMS, PdfDestinationPos, PdfDocumentInfo,
+        MAX_SEARCH_MATCHES, MAX_TOC_DEPTH, MAX_TOC_ITEMS, PDF_FIT_EXTRA_MARGIN_H,
+        PDF_FIT_EXTRA_MARGIN_V, PDF_MAX_SCALE, PDF_MIN_SCALE, PdfDestinationPos, PdfDocumentInfo,
         PdfOpenOutcome, PdfSearchMatch, PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem,
+        compute_pdf_fit_scale, oriented_page_size,
     };
     use hv_core::{PdfDisplayMode, PdfFitMode};
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+    use objc2::{AnyThread, DefinedClass, Encode, Encoding, define_class, msg_send};
     use objc2_app_kit::{NSView, NSWorkspace};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSArray, NSObject, NSString, NSURL};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// ABI-compatible macOS `NSEdgeInsets` for querying `-[PDFView pageBreakMargins]`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct PdfEdgeInsets {
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    }
+
+    unsafe impl Encode for PdfEdgeInsets {
+        const ENCODING: Encoding = Encoding::Struct(
+            "NSEdgeInsets",
+            &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+        );
+    }
+
+    /// Signature of the viewport, fit/display mode, and current page's oriented box dimensions
+    /// used to skip redundant `setScaleFactor:` calls during smooth scrolling across same-size pages.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FitAppliedSignature {
+        display_mode: PdfDisplayMode,
+        fit_mode: PdfFitMode,
+        view_w_pt: i32,
+        view_h_pt: i32,
+        page_w_tenth: i32,
+        page_h_tenth: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FitTrigger {
+        /// Viewport resized, sidebar toggled, display mode toggled, fit mode changed, or initial frame arrived.
+        LayoutOrModeChange,
+        /// Explicit page navigation (`go_to_page`, `next_page`, `prev_page`, `first_page`, `last_page`, `go_to_destination`, `go_to_search_match`).
+        ExplicitNavigation,
+        /// Passive `PDFViewPageChangedNotification` while scrolling in continuous mode.
+        ScrollPageChanged,
+    }
+
+    struct ReadingAnchor {
+        page: Retained<AnyObject>,
+        page_index: usize,
+        dest: Option<PdfDestinationPos>,
+    }
 
     const PDF_DISPLAY_MODE_SINGLE_PAGE: isize = 0;
     const PDF_DISPLAY_MODE_SINGLE_PAGE_CONTINUOUS: isize = 1;
@@ -164,6 +293,8 @@ mod mac {
         selections: Vec<RawSelection>,
         current_match: Option<usize>,
         page_changed_flag: bool,
+        scale_changed_flag: bool,
+        suppress_depth: usize,
     }
 
     struct PdfDelegateIvars {
@@ -247,10 +378,37 @@ mod mac {
             #[unsafe(method(onPdfPageChanged:))]
             fn on_pdf_page_changed(&self, _notification: &AnyObject) {
                 let ivars = self.ivars();
-                if let Ok(mut guard) = ivars.state.lock() {
-                    guard.page_changed_flag = true;
+                let should_wake = if let Ok(mut guard) = ivars.state.lock() {
+                    if guard.suppress_depth > 0 {
+                        false
+                    } else {
+                        guard.page_changed_flag = true;
+                        true
+                    }
+                } else {
+                    false
+                };
+                if should_wake {
+                    (ivars.wake_cb)();
                 }
-                (ivars.wake_cb)();
+            }
+
+            #[unsafe(method(onPdfScaleChanged:))]
+            fn on_pdf_scale_changed(&self, _notification: &AnyObject) {
+                let ivars = self.ivars();
+                let should_wake = if let Ok(mut guard) = ivars.state.lock() {
+                    if guard.suppress_depth > 0 {
+                        false
+                    } else {
+                        guard.scale_changed_flag = true;
+                        true
+                    }
+                } else {
+                    false
+                };
+                if should_wake {
+                    (ivars.wake_cb)();
+                }
             }
 
             #[unsafe(method(PDFViewWillClickOnLink:withURL:))]
@@ -474,10 +632,16 @@ mod mac {
         current_path: Option<PathBuf>,
         page_count: usize,
         allows_copying: bool,
+        display_mode: PdfDisplayMode,
         fit_mode: PdfFitMode,
         custom_scale: f32,
         visible: bool,
+        has_real_frame: bool,
         last_frame: CGRect,
+        last_fit_sig: Option<FitAppliedSignature>,
+        last_applied_page_index: Option<usize>,
+        pending_initial_dest: Option<(PdfDestinationPos, bool)>,
+        last_scroll_fit_transition: Option<(usize, usize, Instant)>,
     }
 
     impl NativePdfController {
@@ -495,7 +659,28 @@ mod mac {
                 }
                 _ => return None,
             };
+            Self::from_host_view(host_view, wake_cb)
+        }
 
+        #[cfg(test)]
+        pub(crate) fn new_detached_for_test(
+            host_w: f64,
+            host_h: f64,
+            wake_cb: Arc<dyn Fn() + Send + Sync>,
+        ) -> Option<Self> {
+            ensure_pdfkit_loaded();
+            let ns_view_cls = AnyClass::get(c"NSView")?;
+            let host_rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(host_w, host_h));
+            let alloc: Allocated<NSView> = unsafe { msg_send![ns_view_cls, alloc] };
+            let host_view: Option<Retained<NSView>> =
+                unsafe { msg_send![alloc, initWithFrame: host_rect] };
+            Self::from_host_view(host_view?, wake_cb)
+        }
+
+        fn from_host_view(
+            host_view: Retained<NSView>,
+            wake_cb: Arc<dyn Fn() + Send + Sync>,
+        ) -> Option<Self> {
             let pdf_view_cls = AnyClass::get(c"PDFView")?;
             let zero_rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(100.0, 100.0));
             let alloc: Allocated<AnyObject> = unsafe { msg_send![pdf_view_cls, alloc] };
@@ -513,30 +698,34 @@ mod mac {
 
             unsafe {
                 let _: () = msg_send![&*pdf_view, setHidden: Bool::YES];
-                let _: () = msg_send![&*pdf_view, setAutoScales: Bool::YES];
+                // FitPage and FitWidth are computed explicitly from the real viewport size and
+                // current page's oriented CropBox so Paged and Continuous Scroll stay consistent.
+                let _: () = msg_send![&*pdf_view, setAutoScales: Bool::NO];
                 let _: () = msg_send![&*pdf_view, setDisplaysPageBreaks: Bool::YES];
-                let _: () = msg_send![&*pdf_view, setMinScaleFactor: 0.25f64];
-                let _: () = msg_send![&*pdf_view, setMaxScaleFactor: 6.0f64];
+                let _: () = msg_send![&*pdf_view, setMinScaleFactor: PDF_MIN_SCALE as f64];
+                let _: () = msg_send![&*pdf_view, setMaxScaleFactor: PDF_MAX_SCALE as f64];
                 let _: () = msg_send![&*pdf_view, setDelegate: &*delegate];
                 let _: () = msg_send![&*host_view, addSubview: &*pdf_view];
 
                 // Subscribe to PDFViewPageChangedNotification & PDFViewScaleChangedNotification
-                // so smooth scrolling and trackpad pinch-to-zoom update KkulPix's HUD immediately.
+                // separately so scrolling and trackpad pinch-to-zoom update KkulPix's HUD cleanly
+                // without programmatic scale changes feeding back into an oscillation loop.
                 let nc_cls = AnyClass::get(c"NSNotificationCenter");
                 if let Some(nc_cls) = nc_cls {
                     let center: Retained<AnyObject> = msg_send![nc_cls, defaultCenter];
-                    let sel = objc2::sel!(onPdfPageChanged:);
+                    let page_sel = objc2::sel!(onPdfPageChanged:);
+                    let scale_sel = objc2::sel!(onPdfScaleChanged:);
                     let _: () = msg_send![
                         &*center,
                         addObserver: &*delegate,
-                        selector: sel,
+                        selector: page_sel,
                         name: PDFViewPageChangedNotification,
                         object: &*pdf_view
                     ];
                     let _: () = msg_send![
                         &*center,
                         addObserver: &*delegate,
-                        selector: sel,
+                        selector: scale_sel,
                         name: PDFViewScaleChangedNotification,
                         object: &*pdf_view
                     ];
@@ -553,11 +742,321 @@ mod mac {
                 current_path: None,
                 page_count: 0,
                 allows_copying: true,
+                display_mode: PdfDisplayMode::ContinuousScroll,
                 fit_mode: PdfFitMode::FitPage,
                 custom_scale: 1.0,
                 visible: false,
+                has_real_frame: false,
                 last_frame: zero_rect,
+                last_fit_sig: None,
+                last_applied_page_index: None,
+                pending_initial_dest: None,
+                last_scroll_fit_transition: None,
             })
+        }
+
+        fn with_suppressed_notifications<R>(&self, f: impl FnOnce() -> R) -> R {
+            if let Ok(mut guard) = self.search_state.lock() {
+                guard.suppress_depth = guard.suppress_depth.saturating_add(1);
+            }
+            let result = f();
+            if let Ok(mut guard) = self.search_state.lock() {
+                guard.suppress_depth = guard.suppress_depth.saturating_sub(1);
+            }
+            result
+        }
+
+        fn effective_fit_margins(&self) -> (f64, f64) {
+            let displays_breaks: Bool = unsafe { msg_send![&*self.pdf_view, displaysPageBreaks] };
+            if displays_breaks.as_bool() {
+                let m: PdfEdgeInsets = unsafe { msg_send![&*self.pdf_view, pageBreakMargins] };
+                let mh = (m.left + m.right).max(0.0) + PDF_FIT_EXTRA_MARGIN_H;
+                let mv = (m.top + m.bottom).max(0.0) + PDF_FIT_EXTRA_MARGIN_V;
+                (mh, mv)
+            } else {
+                (PDF_FIT_EXTRA_MARGIN_H, PDF_FIT_EXTRA_MARGIN_V)
+            }
+        }
+
+        fn page_at_index(&self, page_index: usize) -> Option<Retained<AnyObject>> {
+            if self.page_count == 0 {
+                return None;
+            }
+            let clamped = page_index.min(self.page_count - 1);
+            let doc = self
+                .active_doc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.0.clone()))?;
+            unsafe { msg_send![&*doc, pageAtIndex: clamped] }
+        }
+
+        fn page_index_for(&self, page: &AnyObject) -> Option<usize> {
+            let doc = self
+                .active_doc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.0.clone()))?;
+            let idx: usize = unsafe { msg_send![&*doc, indexForPage: page] };
+            if idx == usize::MAX { None } else { Some(idx) }
+        }
+
+        fn capture_reading_anchor(&self) -> Option<ReadingAnchor> {
+            let doc = self
+                .active_doc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|r| r.0.clone()))?;
+            let page: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*self.pdf_view, currentPage] };
+            let page = page.or_else(|| self.page_at_index(0))?;
+            let idx: usize = unsafe { msg_send![&*doc, indexForPage: &*page] };
+            let page_index = if idx == usize::MAX { 0 } else { idx };
+            let raw_dest: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*self.pdf_view, currentDestination] };
+            // Only keep `currentDestination` when it actually lies on `currentPage`.
+            // Near the top margin of the final page in Continuous Scroll, PDFKit can report
+            // a destination on the previous page, which would otherwise jump backwards on toggle.
+            let dest = raw_dest
+                .and_then(|d| extract_destination_coords(&doc, &d))
+                .filter(|coords| coords.page_index == page_index);
+            Some(ReadingAnchor {
+                page,
+                page_index,
+                dest,
+            })
+        }
+
+        fn navigate_to_destination_raw(&self, dest: PdfDestinationPos) {
+            let Some(page) = self.page_at_index(dest.page_index) else {
+                return;
+            };
+            let Some(dest_cls) = AnyClass::get(c"PDFDestination") else {
+                unsafe {
+                    let _: () = msg_send![&*self.pdf_view, goToPage: &*page];
+                }
+                return;
+            };
+            let bounds: CGRect =
+                unsafe { msg_send![&*page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            let clamped_x = dest
+                .x
+                .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width);
+            let clamped_y = dest
+                .y
+                .clamp(bounds.origin.y, bounds.origin.y + bounds.size.height);
+            let pt = CGPoint::new(clamped_x, clamped_y);
+            let alloc: Allocated<AnyObject> = unsafe { msg_send![dest_cls, alloc] };
+            let pdf_dest: Option<Retained<AnyObject>> =
+                unsafe { msg_send![alloc, initWithPage: &*page, atPoint: pt] };
+            if let Some(pdf_dest) = pdf_dest {
+                unsafe {
+                    let _: () = msg_send![&*self.pdf_view, goToDestination: &*pdf_dest];
+                }
+            }
+        }
+
+        fn frame_page_crop_box(&self, page: &AnyObject) {
+            let crop_box: CGRect =
+                unsafe { msg_send![page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            unsafe {
+                let _: () = msg_send![&*self.pdf_view, goToRect: crop_box, onPage: page];
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            }
+        }
+
+        fn page_is_horizontally_clipped(&self, page: &AnyObject) -> bool {
+            let view_bounds: CGRect = unsafe { msg_send![&*self.pdf_view, bounds] };
+            if view_bounds.size.width <= 1.0 {
+                return false;
+            }
+            let crop_box: CGRect =
+                unsafe { msg_send![page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            let rect_in_view: CGRect =
+                unsafe { msg_send![&*self.pdf_view, convertRect: crop_box, fromPage: page] };
+            rect_in_view.origin.x < -1.5
+                || (rect_in_view.origin.x + rect_in_view.size.width) > (view_bounds.size.width + 1.5)
+        }
+
+        fn page_is_clipped_in_view(&self, page: &AnyObject) -> bool {
+            let view_bounds: CGRect = unsafe { msg_send![&*self.pdf_view, bounds] };
+            if view_bounds.size.width <= 1.0 || view_bounds.size.height <= 1.0 {
+                return false;
+            }
+            let crop_box: CGRect =
+                unsafe { msg_send![page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            let rect_in_view: CGRect =
+                unsafe { msg_send![&*self.pdf_view, convertRect: crop_box, fromPage: page] };
+            rect_in_view.origin.x < -1.5
+                || (rect_in_view.origin.x + rect_in_view.size.width) > (view_bounds.size.width + 1.5)
+                || rect_in_view.origin.y < -1.5
+                || (rect_in_view.origin.y + rect_in_view.size.height)
+                    > (view_bounds.size.height + 1.5)
+        }
+
+        fn restore_anchor(&self, anchor: &ReadingAnchor, frame_full_page: bool) {
+            if frame_full_page {
+                self.frame_page_crop_box(&anchor.page);
+            } else if let Some(dest) = anchor.dest {
+                self.navigate_to_destination_raw(dest);
+            } else {
+                unsafe {
+                    let _: () = msg_send![&*self.pdf_view, goToPage: &*anchor.page];
+                }
+            }
+        }
+
+        /// Applies the active fit mode (`FitPage` / `FitWidth`) to `target_anchor` (or the current
+        /// page). Returns `true` if `scaleFactor` or framing was updated.
+        fn apply_fit_scale(
+            &mut self,
+            trigger: FitTrigger,
+            explicit_anchor: Option<ReadingAnchor>,
+        ) -> bool {
+            if self.page_count == 0 {
+                return false;
+            }
+            if self.fit_mode == PdfFitMode::CustomZoom {
+                return false;
+            }
+            if !self.has_real_frame {
+                return false;
+            }
+            let view_w = self.last_frame.size.width;
+            let view_h = self.last_frame.size.height;
+            if view_w <= 20.0 || (self.fit_mode == PdfFitMode::FitPage && view_h <= 20.0) {
+                return false;
+            }
+
+            let Some(anchor) = explicit_anchor.or_else(|| self.capture_reading_anchor()) else {
+                return false;
+            };
+            let crop_box: CGRect =
+                unsafe { msg_send![&*anchor.page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            let rotation: isize = unsafe { msg_send![&*anchor.page, rotation] };
+            let (page_w, page_h) =
+                oriented_page_size(crop_box.size.width, crop_box.size.height, rotation);
+            let (margin_h, margin_v) = self.effective_fit_margins();
+
+            let Some(target_scale) = compute_pdf_fit_scale(
+                view_w,
+                view_h,
+                crop_box.size.width,
+                crop_box.size.height,
+                rotation,
+                self.fit_mode,
+                self.custom_scale,
+                margin_h,
+                margin_v,
+            ) else {
+                return false;
+            };
+
+            let sig = FitAppliedSignature {
+                display_mode: self.display_mode,
+                fit_mode: self.fit_mode,
+                view_w_pt: view_w.round() as i32,
+                view_h_pt: view_h.round() as i32,
+                page_w_tenth: (page_w * 10.0).round() as i32,
+                page_h_tenth: (page_h * 10.0).round() as i32,
+            };
+
+            let cur_scale = self.scale_factor();
+            let scale_delta = (target_scale - cur_scale).abs();
+
+            if trigger == FitTrigger::ScrollPageChanged {
+                if self.last_fit_sig == Some(sig) && scale_delta <= 0.005 {
+                    return false;
+                }
+                // Break rapid A -> B -> A scroll-boundary oscillation on mixed-size documents.
+                if let Some((prev_from, prev_to, when)) = self.last_scroll_fit_transition
+                    && when.elapsed() < Duration::from_millis(200)
+                    && anchor.page_index == prev_from
+                    && prev_from != prev_to
+                {
+                    return false;
+                }
+            } else if self.last_fit_sig == Some(sig)
+                && scale_delta <= 0.005
+                && trigger == FitTrigger::ExplicitNavigation
+            {
+                if self.fit_mode == PdfFitMode::FitPage
+                    && self.page_is_clipped_in_view(&anchor.page)
+                {
+                    self.with_suppressed_notifications(|| {
+                        self.frame_page_crop_box(&anchor.page);
+                    });
+                }
+                return false;
+            }
+
+            let prev_page_for_bounce = self.last_applied_page_index.unwrap_or(anchor.page_index);
+            let scale_changed = scale_delta > 0.002;
+
+            self.with_suppressed_notifications(|| {
+                unsafe {
+                    let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                    if scale_changed {
+                        let _: () = msg_send![&*self.pdf_view, setScaleFactor: target_scale as f64];
+                    }
+                    let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+                }
+
+                match trigger {
+                    FitTrigger::LayoutOrModeChange => {
+                        self.restore_anchor(&anchor, self.fit_mode == PdfFitMode::FitPage);
+                    }
+                    FitTrigger::ExplicitNavigation => {
+                        let landed_page = self.current_page_index();
+                        if self.fit_mode == PdfFitMode::FitPage {
+                            if scale_changed
+                                || landed_page != anchor.page_index
+                                || self.page_is_clipped_in_view(&anchor.page)
+                            {
+                                self.frame_page_crop_box(&anchor.page);
+                            }
+                        } else if landed_page != anchor.page_index {
+                            self.restore_anchor(&anchor, false);
+                        }
+                    }
+                    FitTrigger::ScrollPageChanged => {
+                        let landed_page = self.current_page_index();
+                        if landed_page != anchor.page_index {
+                            self.restore_anchor(&anchor, self.fit_mode == PdfFitMode::FitPage);
+                        } else if self.fit_mode == PdfFitMode::FitPage
+                            && self.page_is_horizontally_clipped(&anchor.page)
+                        {
+                            self.frame_page_crop_box(&anchor.page);
+                        }
+                    }
+                }
+            });
+
+            self.last_fit_sig = Some(sig);
+            self.last_applied_page_index = Some(anchor.page_index);
+            if trigger == FitTrigger::ScrollPageChanged
+                && scale_changed
+                && prev_page_for_bounce != anchor.page_index
+            {
+                self.last_scroll_fit_transition =
+                    Some((prev_page_for_bounce, anchor.page_index, Instant::now()));
+            }
+            if scale_changed {
+                tracing::info!(
+                    "PDF fit applied: mode={:?} fit={:?} page={}/{} box={:.1}x{:.1} rot={} view={:.0}x{:.0} scale={:.1}%",
+                    self.display_mode,
+                    self.fit_mode,
+                    anchor.page_index + 1,
+                    self.page_count,
+                    crop_box.size.width,
+                    crop_box.size.height,
+                    rotation,
+                    view_w,
+                    view_h,
+                    self.scale_factor() * 100.0
+                );
+            }
+            scale_changed || trigger == FitTrigger::LayoutOrModeChange
         }
 
         /// Opens a local PDF lazily by file URL (`PDFDocument::initWithURL:`).
@@ -634,16 +1133,20 @@ mod mac {
                 return PdfOpenOutcome::Error("페이지가 없는 빈 PDF 문서입니다".to_string());
             }
 
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () = msg_send![&*doc, setDelegate: &*self.delegate];
                 let _: () = msg_send![&*self.pdf_view, setDocument: &*doc];
-            }
+            });
             if let Ok(mut guard) = self.active_doc.lock() {
                 *guard = Some(RawSelection(doc));
             }
             self.current_path = Some(path.to_path_buf());
             self.page_count = info.page_count;
             self.allows_copying = info.allows_copying;
+            self.last_fit_sig = None;
+            self.last_applied_page_index = None;
+            self.pending_initial_dest = None;
+            self.last_scroll_fit_transition = None;
             PdfOpenOutcome::Opened(info)
         }
 
@@ -658,15 +1161,19 @@ mod mac {
                     let _: () = msg_send![&*doc.0, setDelegate: std::ptr::null::<AnyObject>()];
                 }
             }
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () =
                     msg_send![&*self.pdf_view, setHighlightedSelections: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![&*self.pdf_view, clearSelection];
                 let _: () = msg_send![&*self.pdf_view, setDocument: std::ptr::null::<AnyObject>()];
-            }
+            });
             self.current_path = None;
             self.page_count = 0;
             self.allows_copying = true;
+            self.last_fit_sig = None;
+            self.last_applied_page_index = None;
+            self.pending_initial_dest = None;
+            self.last_scroll_fit_transition = None;
             self.set_visible(false);
         }
 
@@ -680,7 +1187,8 @@ mod mac {
         }
 
         /// Positions the embedded `PDFView` inside `host_view` using egui top-left logical points.
-        pub fn set_frame_logical(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        /// Returns `true` if the frame or applied fit scale changed.
+        pub fn set_frame_logical(&mut self, x: f64, y: f64, w: f64, h: f64) -> bool {
             let w = w.max(1.0);
             let h = h.max(1.0);
             let host_bounds: CGRect = unsafe { msg_send![&*self.host_view, bounds] };
@@ -695,15 +1203,65 @@ mod mac {
                 || (rect.origin.y - self.last_frame.origin.y).abs() > 0.5
                 || (rect.size.width - self.last_frame.size.width).abs() > 0.5
                 || (rect.size.height - self.last_frame.size.height).abs() > 0.5;
-            if changed {
-                self.last_frame = rect;
-                unsafe {
-                    let _: () = msg_send![&*self.pdf_view, setFrame: rect];
-                }
-                if self.fit_mode == PdfFitMode::FitWidth {
-                    self.apply_fit_width();
-                }
+            let becoming_real = !self.has_real_frame && w > 20.0 && h > 20.0;
+            let needs_fit_apply = self.has_real_frame
+                && self.page_count > 0
+                && self.fit_mode != PdfFitMode::CustomZoom
+                && self.last_fit_sig.is_none();
+
+            if !changed && !becoming_real && !needs_fit_apply {
+                return false;
             }
+
+            let pending_dest = if becoming_real {
+                self.pending_initial_dest.take()
+            } else {
+                None
+            };
+            let anchor_before = if pending_dest.is_none() {
+                self.capture_reading_anchor()
+            } else {
+                None
+            };
+
+            self.last_frame = rect;
+            self.has_real_frame = w > 20.0 && h > 20.0;
+            self.with_suppressed_notifications(|| unsafe {
+                let _: () = msg_send![&*self.pdf_view, setFrame: rect];
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+
+            if let Some((dest, has_exact_xy)) = pending_dest {
+                if let Some(page) = self.page_at_index(dest.page_index) {
+                    let target_anchor = ReadingAnchor {
+                        page,
+                        page_index: dest.page_index.min(self.page_count.saturating_sub(1)),
+                        dest: if has_exact_xy { Some(dest) } else { None },
+                    };
+                    if self.fit_mode == PdfFitMode::CustomZoom {
+                        self.with_suppressed_notifications(|| {
+                            unsafe {
+                                let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                                let _: () = msg_send![
+                                    &*self.pdf_view,
+                                    setScaleFactor: self.custom_scale as f64
+                                ];
+                            }
+                            self.restore_anchor(&target_anchor, false);
+                        });
+                    } else {
+                        self.last_fit_sig = None;
+                        self.apply_fit_scale(FitTrigger::LayoutOrModeChange, Some(target_anchor));
+                    }
+                }
+                return true;
+            }
+
+            if self.fit_mode != PdfFitMode::CustomZoom {
+                self.last_fit_sig = None;
+                self.apply_fit_scale(FitTrigger::LayoutOrModeChange, anchor_before);
+            }
+            true
         }
 
         /// Moves keyboard focus back to winit's `NSView` so egui inputs (Cmd+F search, password,
@@ -726,60 +1284,67 @@ mod mac {
         }
 
         pub fn set_display_mode(&mut self, mode: PdfDisplayMode) {
+            let anchor = self.capture_reading_anchor();
+            self.display_mode = mode;
+            self.last_fit_sig = None;
             let raw = match mode {
                 PdfDisplayMode::Paged => PDF_DISPLAY_MODE_SINGLE_PAGE,
                 PdfDisplayMode::ContinuousScroll => PDF_DISPLAY_MODE_SINGLE_PAGE_CONTINUOUS,
             };
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () = msg_send![&*self.pdf_view, setDisplayMode: raw];
-            }
-            if self.fit_mode == PdfFitMode::FitWidth {
-                self.apply_fit_width();
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+
+            if self.fit_mode == PdfFitMode::CustomZoom {
+                self.with_suppressed_notifications(|| {
+                    unsafe {
+                        let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                        let _: () =
+                            msg_send![&*self.pdf_view, setScaleFactor: self.custom_scale as f64];
+                    }
+                    if let Some(ref a) = anchor {
+                        self.restore_anchor(a, false);
+                    }
+                });
+            } else if self.has_real_frame {
+                self.apply_fit_scale(FitTrigger::LayoutOrModeChange, anchor);
+            } else if let Some(ref a) = anchor {
+                self.with_suppressed_notifications(|| {
+                    self.restore_anchor(a, false);
+                });
             }
         }
 
         pub fn set_fit_mode(&mut self, mode: PdfFitMode, custom_scale: f32) {
+            let anchor = self.capture_reading_anchor();
             self.fit_mode = mode;
-            self.custom_scale = custom_scale.clamp(0.25, 6.0);
+            self.custom_scale = custom_scale.clamp(PDF_MIN_SCALE, PDF_MAX_SCALE);
+            self.last_fit_sig = None;
             match mode {
-                PdfFitMode::FitPage => unsafe {
-                    let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::YES];
-                },
-                PdfFitMode::FitWidth => {
-                    self.apply_fit_width();
+                PdfFitMode::FitPage | PdfFitMode::FitWidth => {
+                    if self.has_real_frame {
+                        self.apply_fit_scale(FitTrigger::LayoutOrModeChange, anchor);
+                    } else {
+                        self.with_suppressed_notifications(|| unsafe {
+                            let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                        });
+                    }
                 }
-                PdfFitMode::CustomZoom => unsafe {
-                    let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
-                    let _: () = msg_send![&*self.pdf_view, setScaleFactor: self.custom_scale as f64];
-                },
+                PdfFitMode::CustomZoom => {
+                    self.with_suppressed_notifications(|| unsafe {
+                        let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
+                        let _: () =
+                            msg_send![&*self.pdf_view, setScaleFactor: self.custom_scale as f64];
+                    });
+                }
             }
         }
 
-        fn apply_fit_width(&self) {
-            let view_w = self.last_frame.size.width;
-            if view_w <= 20.0 {
-                return;
-            }
-            let page: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*self.pdf_view, currentPage] };
-            let Some(page) = page else {
-                return;
-            };
-            let bounds: CGRect =
-                unsafe { msg_send![&*page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
-            let rotation: isize = unsafe { msg_send![&*page, rotation] };
-            let page_w = if rotation % 180 != 0 {
-                bounds.size.height
-            } else {
-                bounds.size.width
-            };
-            if page_w > 1.0 {
-                let scale = ((view_w - 28.0).max(60.0) / page_w).clamp(0.25, 6.0);
-                unsafe {
-                    let _: () = msg_send![&*self.pdf_view, setAutoScales: Bool::NO];
-                    let _: () = msg_send![&*self.pdf_view, setScaleFactor: scale];
-                }
-            }
+        /// Re-evaluates the fit scale when the active page changes (e.g. scrolling across mixed
+        /// portrait/landscape/rotated pages in Continuous Scroll). Returns `true` if scale changed.
+        pub fn sync_fit_for_current_page(&mut self) -> bool {
+            self.apply_fit_scale(FitTrigger::ScrollPageChanged, None)
         }
 
         pub fn scale_factor(&self) -> f32 {
@@ -788,7 +1353,7 @@ mod mac {
         }
 
         pub fn zoom_by(&mut self, factor: f32) -> f32 {
-            let next = (self.scale_factor() * factor).clamp(0.25, 6.0);
+            let next = (self.scale_factor() * factor).clamp(PDF_MIN_SCALE, PDF_MAX_SCALE);
             self.set_fit_mode(PdfFitMode::CustomZoom, next);
             next
         }
@@ -798,46 +1363,63 @@ mod mac {
                 return;
             }
             let clamped = page_index.min(self.page_count - 1);
-            let doc_opt = self
-                .active_doc
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|r| r.0.clone()));
-            if let Some(doc) = doc_opt {
-                let page: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&*doc, pageAtIndex: clamped] };
-                if let Some(page) = page {
-                    unsafe {
-                        let _: () = msg_send![&*self.pdf_view, goToPage: &*page];
-                    }
-                }
+            if !self.has_real_frame {
+                self.pending_initial_dest = Some((
+                    PdfDestinationPos {
+                        page_index: clamped,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    false,
+                ));
             }
+            let Some(page) = self.page_at_index(clamped) else {
+                return;
+            };
+            self.with_suppressed_notifications(|| unsafe {
+                let _: () = msg_send![&*self.pdf_view, goToPage: &*page];
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+            let anchor = ReadingAnchor {
+                page,
+                page_index: clamped,
+                dest: None,
+            };
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, Some(anchor));
         }
 
         pub fn next_page(&mut self) {
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () = msg_send![&*self.pdf_view, goToNextPage: std::ptr::null::<AnyObject>()];
-            }
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, None);
         }
 
         pub fn prev_page(&mut self) {
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () =
                     msg_send![&*self.pdf_view, goToPreviousPage: std::ptr::null::<AnyObject>()];
-            }
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, None);
         }
 
         pub fn first_page(&mut self) {
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () =
                     msg_send![&*self.pdf_view, goToFirstPage: std::ptr::null::<AnyObject>()];
-            }
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, None);
         }
 
         pub fn last_page(&mut self) {
-            unsafe {
+            self.with_suppressed_notifications(|| unsafe {
                 let _: () = msg_send![&*self.pdf_view, goToLastPage: std::ptr::null::<AnyObject>()];
-            }
+                let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+            });
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, None);
         }
 
         /// Navigates to a saved `PDFDestination` (clamping page index and point safely if the
@@ -847,60 +1429,42 @@ mod mac {
                 return;
             }
             let clamped_page = dest.page_index.min(self.page_count - 1);
-            let doc_opt = self
-                .active_doc
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|r| r.0.clone()));
-            let Some(doc) = doc_opt else {
-                return;
+            let clamped_dest = PdfDestinationPos {
+                page_index: clamped_page,
+                x: dest.x,
+                y: dest.y,
             };
-            let page: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*doc, pageAtIndex: clamped_page] };
-            let Some(page) = page else {
-                return;
-            };
-            let Some(dest_cls) = AnyClass::get(c"PDFDestination") else {
-                unsafe {
-                    let _: () = msg_send![&*self.pdf_view, goToPage: &*page];
-                }
-                return;
-            };
-            let bounds: CGRect =
-                unsafe { msg_send![&*page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
-            let clamped_x = dest
-                .x
-                .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width);
-            let clamped_y = dest
-                .y
-                .clamp(bounds.origin.y, bounds.origin.y + bounds.size.height);
-            let pt = CGPoint::new(clamped_x, clamped_y);
-            let alloc: Allocated<AnyObject> = unsafe { msg_send![dest_cls, alloc] };
-            let pdf_dest: Option<Retained<AnyObject>> =
-                unsafe { msg_send![alloc, initWithPage: &*page, atPoint: pt] };
-            if let Some(pdf_dest) = pdf_dest {
-                unsafe {
-                    let _: () = msg_send![&*self.pdf_view, goToDestination: &*pdf_dest];
-                }
+            if !self.has_real_frame {
+                self.pending_initial_dest = Some((clamped_dest, true));
             }
+            let Some(page) = self.page_at_index(clamped_page) else {
+                return;
+            };
+            self.with_suppressed_notifications(|| {
+                if self.fit_mode == PdfFitMode::FitPage && self.has_real_frame {
+                    self.frame_page_crop_box(&page);
+                } else {
+                    self.navigate_to_destination_raw(clamped_dest);
+                    unsafe {
+                        let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+                    }
+                }
+            });
+            let anchor = ReadingAnchor {
+                page,
+                page_index: clamped_page,
+                dest: Some(clamped_dest),
+            };
+            self.apply_fit_scale(FitTrigger::ExplicitNavigation, Some(anchor));
         }
 
         pub fn current_page_index(&self) -> usize {
-            let doc_opt = self
-                .active_doc
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|r| r.0.clone()));
-            let Some(doc) = doc_opt else {
-                return 0;
-            };
             let page: Option<Retained<AnyObject>> =
                 unsafe { msg_send![&*self.pdf_view, currentPage] };
             let Some(page) = page else {
                 return 0;
             };
-            let idx: usize = unsafe { msg_send![&*doc, indexForPage: &*page] };
-            if idx == usize::MAX { 0 } else { idx }
+            self.page_index_for(&page).unwrap_or(0)
         }
 
         pub fn current_destination(&self) -> Option<PdfDestinationPos> {
@@ -909,15 +1473,26 @@ mod mac {
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(|r| r.0.clone()))?;
+            let current_idx = self.current_page_index();
             let dest: Option<Retained<AnyObject>> =
                 unsafe { msg_send![&*self.pdf_view, currentDestination] };
             if let Some(dest) = dest
                 && let Some(coords) = extract_destination_coords(&doc, &dest)
+                && coords.page_index == current_idx
             {
                 return Some(coords);
             }
+            if let Some(page) = self.page_at_index(current_idx) {
+                let bounds: CGRect =
+                    unsafe { msg_send![&*page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+                return Some(PdfDestinationPos {
+                    page_index: current_idx,
+                    x: bounds.origin.x,
+                    y: bounds.origin.y + bounds.size.height,
+                });
+            }
             Some(PdfDestinationPos {
-                page_index: self.current_page_index(),
+                page_index: current_idx,
                 x: 0.0,
                 y: 0.0,
             })
@@ -1038,10 +1613,19 @@ mod mac {
             };
 
             if let Some(sel) = sel_opt {
-                unsafe {
+                self.with_suppressed_notifications(|| unsafe {
                     let _: () =
                         msg_send![&*self.pdf_view, setCurrentSelection: &*sel, animate: Bool::YES];
                     let _: () = msg_send![&*self.pdf_view, goToSelection: &*sel];
+                    let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+                });
+                let scale_updated = self.apply_fit_scale(FitTrigger::ExplicitNavigation, None);
+                if scale_updated {
+                    // Re-center the highlighted match after a scale change on a mixed-size page.
+                    self.with_suppressed_notifications(|| unsafe {
+                        let _: () = msg_send![&*self.pdf_view, goToSelection: &*sel];
+                        let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+                    });
                 }
                 true
             } else {
@@ -1057,6 +1641,45 @@ mod mac {
             } else {
                 false
             }
+        }
+
+        pub fn take_scale_changed_flag(&mut self) -> bool {
+            if let Ok(mut guard) = self.search_state.lock() {
+                let changed = guard.scale_changed_flag;
+                guard.scale_changed_flag = false;
+                changed
+            } else {
+                false
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn current_page_rect_in_view(&self) -> Option<(CGRect, CGRect)> {
+            let page: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*self.pdf_view, currentPage] };
+            let page = page?;
+            let crop_box: CGRect =
+                unsafe { msg_send![&*page, boundsForBox: PDF_DISPLAY_BOX_CROP_BOX] };
+            let rect_in_view: CGRect =
+                unsafe { msg_send![&*self.pdf_view, convertRect: crop_box, fromPage: &*page] };
+            let view_bounds: CGRect = unsafe { msg_send![&*self.pdf_view, bounds] };
+            Some((rect_in_view, view_bounds))
+        }
+
+        #[cfg(test)]
+        pub(crate) fn simulate_raw_scroll_to_page(&self, page_index: usize) {
+            if let Some(page) = self.page_at_index(page_index) {
+                unsafe {
+                    let _: () = msg_send![&*self.pdf_view, goToPage: &*page];
+                    let _: () = msg_send![&*self.pdf_view, layoutSubtreeIfNeeded];
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn auto_scales_enabled(&self) -> bool {
+            let enabled: Bool = unsafe { msg_send![&*self.pdf_view, autoScales] };
+            enabled.as_bool()
         }
     }
 
@@ -1185,11 +1808,16 @@ impl NativePdfController {
     pub fn cancel_locked_prompt(&mut self) {}
     pub fn close_document(&mut self) {}
     pub fn set_visible(&mut self, _visible: bool) {}
-    pub fn set_frame_logical(&mut self, _x: f64, _y: f64, _w: f64, _h: f64) {}
+    pub fn set_frame_logical(&mut self, _x: f64, _y: f64, _w: f64, _h: f64) -> bool {
+        false
+    }
     pub fn focus_host_view(&self) {}
     pub fn focus_pdf_view(&self) {}
     pub fn set_display_mode(&mut self, _mode: PdfDisplayMode) {}
     pub fn set_fit_mode(&mut self, _mode: PdfFitMode, _custom_scale: f32) {}
+    pub fn sync_fit_for_current_page(&mut self) -> bool {
+        false
+    }
     pub fn scale_factor(&self) -> f32 {
         1.0
     }
@@ -1220,6 +1848,9 @@ impl NativePdfController {
         false
     }
     pub fn take_page_changed_flag(&mut self) -> bool {
+        false
+    }
+    pub fn take_scale_changed_flag(&mut self) -> bool {
         false
     }
 }
@@ -1484,5 +2115,601 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         let _ = std::fs::remove_file(&scanned_path);
         let _ = std::fs::remove_file(&toc_path);
         let _ = std::fs::remove_file(&enc_path);
+    }
+
+    struct TestPdfPageSpec {
+        media_w: f64,
+        media_h: f64,
+        crop_box: Option<[f64; 4]>,
+        rotate: isize,
+    }
+
+    fn build_custom_pages_pdf(pages: &[TestPdfPageSpec]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offs = Vec::new();
+        let total = pages.len();
+        let kids: String = (0..total)
+            .map(|i| format!("{} 0 R", 4 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {total} >>\nendobj\n"),
+            "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+        for (i, spec) in pages.iter().enumerate() {
+            let page_obj = 4 + i;
+            let content_obj = 4 + total + i;
+            let crop_str = match spec.crop_box {
+                Some([x0, y0, x1, y1]) => format!(" /CropBox [{x0} {y0} {x1} {y1}]"),
+                None => String::new(),
+            };
+            let rot_str = if spec.rotate != 0 {
+                format!(" /Rotate {}", spec.rotate)
+            } else {
+                String::new()
+            };
+            objects.push(format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}]{crop_str}{rot_str} /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj} 0 R >>\nendobj\n",
+                spec.media_w, spec.media_h
+            ));
+        }
+        for i in 0..total {
+            let content_obj = 4 + total + i;
+            let stream = format!("BT /F1 14 Tf 36 36 Td (Page {}) Tj ET", i + 1);
+            objects.push(format!(
+                "{content_obj} 0 obj\n<< /Length {} >>\nstream\n{stream}\nendstream\nendobj\n",
+                stream.len()
+            ));
+        }
+        for o in &objects {
+            offs.push(buf.len());
+            buf.extend_from_slice(o.as_bytes());
+        }
+        let xref = buf.len();
+        buf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes(),
+        );
+        for off in &offs {
+            buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offs.len() + 1
+            )
+            .as_bytes(),
+        );
+        buf
+    }
+
+    #[test]
+    fn fit_scale_math_covers_portrait_landscape_rotation_sidebars_and_clamps() {
+        // Unrotated portrait 440 x 540 inside 1280 x 748 (typical window minus top/bottom bars)
+        let mh = 28.0;
+        let mv = 25.5;
+        let s_fit_page = compute_pdf_fit_scale(
+            1280.0,
+            748.0,
+            440.0,
+            540.0,
+            0,
+            hv_core::PdfFitMode::FitPage,
+            1.0,
+            mh,
+            mv,
+        )
+        .unwrap();
+        // Height-limited: (748 - 25.5) / 540 = 1.33796...
+        assert!(
+            (s_fit_page - 1.338).abs() < 0.01,
+            "expected ~1.338 FitPage for 440x540 in 1280x748, got {s_fit_page}"
+        );
+
+        let s_fit_width = compute_pdf_fit_scale(
+            1280.0,
+            748.0,
+            440.0,
+            540.0,
+            0,
+            hv_core::PdfFitMode::FitWidth,
+            1.0,
+            mh,
+            mv,
+        )
+        .unwrap();
+        // Width-limited: (1280 - 28) / 440 = 2.84545...
+        assert!(
+            (s_fit_width - 2.845).abs() < 0.01,
+            "expected ~2.845 FitWidth for 440x540 in 1280x748, got {s_fit_width}"
+        );
+
+        // Rotation 90 / 270 / -90 swaps 440x540 -> visual 540x440 ONCE (no double rotation)
+        assert_eq!(oriented_page_size(440.0, 540.0, 0), (440.0, 540.0));
+        assert_eq!(oriented_page_size(440.0, 540.0, 90), (540.0, 440.0));
+        assert_eq!(oriented_page_size(440.0, 540.0, 180), (440.0, 540.0));
+        assert_eq!(oriented_page_size(440.0, 540.0, 270), (540.0, 440.0));
+        assert_eq!(oriented_page_size(440.0, 540.0, -90), (540.0, 440.0));
+
+        let s_rot90 = compute_pdf_fit_scale(
+            1280.0,
+            748.0,
+            440.0,
+            540.0,
+            90,
+            hv_core::PdfFitMode::FitPage,
+            1.0,
+            mh,
+            mv,
+        )
+        .unwrap();
+        // Height-limited on visual 540x440: (748 - 25.5) / 440 = 1.6420...
+        assert!(
+            (s_rot90 - 1.642).abs() < 0.01,
+            "expected ~1.642 FitPage for 440x540 rot 90 in 1280x748, got {s_rot90}"
+        );
+
+        // Landscape 842 x 595 when both TOC + Search sidebars narrow canvas to 740 x 748
+        let s_land_narrow = compute_pdf_fit_scale(
+            740.0,
+            748.0,
+            842.0,
+            595.0,
+            0,
+            hv_core::PdfFitMode::FitPage,
+            1.0,
+            mh,
+            mv,
+        )
+        .unwrap();
+        // Width-limited: (740 - 28) / 842 = 0.8456...
+        assert!(
+            (s_land_narrow - 0.846).abs() < 0.01,
+            "expected ~0.846 FitPage for 842x595 in 740x748, got {s_land_narrow}"
+        );
+
+        // CustomZoom preserves user scale clamped to [0.25, 6.0]
+        assert_eq!(
+            compute_pdf_fit_scale(
+                1280.0,
+                748.0,
+                440.0,
+                540.0,
+                0,
+                hv_core::PdfFitMode::CustomZoom,
+                1.75,
+                mh,
+                mv
+            ),
+            Some(1.75)
+        );
+        assert_eq!(
+            compute_pdf_fit_scale(
+                1280.0,
+                748.0,
+                440.0,
+                540.0,
+                0,
+                hv_core::PdfFitMode::CustomZoom,
+                9.5,
+                mh,
+                mv
+            ),
+            Some(PDF_MAX_SCALE)
+        );
+        assert_eq!(
+            compute_pdf_fit_scale(
+                1280.0,
+                748.0,
+                440.0,
+                540.0,
+                0,
+                hv_core::PdfFitMode::CustomZoom,
+                0.05,
+                mh,
+                mv
+            ),
+            Some(PDF_MIN_SCALE)
+        );
+        // Invalid viewport returns None
+        assert_eq!(
+            compute_pdf_fit_scale(
+                0.0,
+                748.0,
+                440.0,
+                540.0,
+                0,
+                hv_core::PdfFitMode::FitPage,
+                1.0,
+                mh,
+                mv
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn native_pdf_controller_fit_page_matches_between_paged_and_continuous_scroll() {
+        use hv_core::{PdfDisplayMode, PdfFitMode};
+        use std::sync::Arc;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pdf_path = std::env::temp_dir().join(format!("kkulpix_fit_portrait_{nanos}.pdf"));
+        // Single-page portrait 440 x 540 pt (same dimensions as the Japanese vertical writing sample)
+        std::fs::write(
+            &pdf_path,
+            build_custom_pages_pdf(&[TestPdfPageSpec {
+                media_w: 440.0,
+                media_h: 540.0,
+                crop_box: None,
+                rotate: 0,
+            }]),
+        )
+        .unwrap();
+
+        let mut ctrl = NativePdfController::new_detached_for_test(1280.0, 820.0, Arc::new(|| {}))
+            .expect("detached NativePdfController");
+        match ctrl.open_url(&pdf_path) {
+            PdfOpenOutcome::Opened(info) => assert_eq!(info.page_count, 1),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        ctrl.set_display_mode(PdfDisplayMode::Paged);
+        ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
+        assert!(ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0));
+        assert!(
+            !ctrl.auto_scales_enabled(),
+            "FitPage must manage scale explicitly rather than relying on PDFKit autoScales"
+        );
+
+        let paged_scale = ctrl.scale_factor();
+        let (paged_rect, paged_view) = ctrl.current_page_rect_in_view().unwrap();
+        assert!(
+            (1.28..=1.40).contains(&paged_scale),
+            "Paged + FitPage on 440x540 in 1280x748 should be ~134%, got {:.1}%",
+            paged_scale * 100.0
+        );
+        assert!(
+            paged_rect.origin.x >= -1.5
+                && (paged_rect.origin.x + paged_rect.size.width) <= paged_view.size.width + 1.5
+                && paged_rect.origin.y >= -1.5
+                && (paged_rect.origin.y + paged_rect.size.height) <= paged_view.size.height + 1.5,
+            "Paged + FitPage clipped page: rect={paged_rect:?} view={paged_view:?}"
+        );
+
+        // Switch to ContinuousScroll with FitPage still selected:
+        // Previously jumped to ~286% (fit-width), clipping the bottom of the page.
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        let cont_scale = ctrl.scale_factor();
+        let (cont_rect, cont_view) = ctrl.current_page_rect_in_view().unwrap();
+        assert!(
+            (paged_scale - cont_scale).abs() < 0.02,
+            "ContinuousScroll + FitPage scale ({:.1}%) must match Paged + FitPage ({:.1}%)",
+            cont_scale * 100.0,
+            paged_scale * 100.0
+        );
+        assert!(
+            cont_rect.origin.x >= -1.5
+                && (cont_rect.origin.x + cont_rect.size.width) <= cont_view.size.width + 1.5
+                && cont_rect.origin.y >= -1.5
+                && (cont_rect.origin.y + cont_rect.size.height) <= cont_view.size.height + 1.5,
+            "ContinuousScroll + FitPage clipped page: rect={cont_rect:?} view={cont_view:?}"
+        );
+
+        // FitWidth must still fit by width (~285% for 440pt wide in 1280pt viewport)
+        ctrl.set_fit_mode(PdfFitMode::FitWidth, 1.0);
+        let width_scale = ctrl.scale_factor();
+        assert!(
+            (2.75..=2.95).contains(&width_scale),
+            "FitWidth on 440x540 in 1280x748 should be ~285%, got {:.1}%",
+            width_scale * 100.0
+        );
+
+        // CustomZoom must preserve exact user scale across display-mode toggle and window resize
+        ctrl.set_fit_mode(PdfFitMode::CustomZoom, 1.75);
+        assert!((ctrl.scale_factor() - 1.75).abs() < 0.01);
+        ctrl.set_display_mode(PdfDisplayMode::Paged);
+        assert!((ctrl.scale_factor() - 1.75).abs() < 0.01);
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        assert!((ctrl.scale_factor() - 1.75).abs() < 0.01);
+        ctrl.set_frame_logical(260.0, 42.0, 900.0, 620.0);
+        assert!(
+            (ctrl.scale_factor() - 1.75).abs() < 0.01,
+            "CustomZoom must remain untouched after resize, got {:.3}",
+            ctrl.scale_factor()
+        );
+
+        let _ = std::fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn native_pdf_controller_mixed_orientation_rotated_cropbox_resize_and_bookmark_restore() {
+        use hv_core::{PdfDisplayMode, PdfFitMode};
+        use std::sync::Arc;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pdf_path = std::env::temp_dir().join(format!("kkulpix_fit_mixed_{nanos}.pdf"));
+        // 4 mixed pages:
+        //   0: 440 x 540 portrait (rot 0)
+        //   1: MediaBox 612x792, CropBox [50 60 490 600] (= 440x540), /Rotate 90 -> visual 540x440
+        //   2: 842 x 595 landscape (rot 0)
+        //   3: 440 x 540 portrait (rot 0)
+        let bytes = build_custom_pages_pdf(&[
+            TestPdfPageSpec {
+                media_w: 440.0,
+                media_h: 540.0,
+                crop_box: None,
+                rotate: 0,
+            },
+            TestPdfPageSpec {
+                media_w: 612.0,
+                media_h: 792.0,
+                crop_box: Some([50.0, 60.0, 490.0, 600.0]),
+                rotate: 90,
+            },
+            TestPdfPageSpec {
+                media_w: 842.0,
+                media_h: 595.0,
+                crop_box: None,
+                rotate: 0,
+            },
+            TestPdfPageSpec {
+                media_w: 440.0,
+                media_h: 540.0,
+                crop_box: None,
+                rotate: 0,
+            },
+        ]);
+        std::fs::write(&pdf_path, bytes).unwrap();
+
+        let assert_full_page_visible = |ctrl: &NativePdfController, ctx: &str| {
+            let (r, v) = ctrl
+                .current_page_rect_in_view()
+                .expect("current_page_rect_in_view");
+            assert!(
+                r.origin.x >= -2.0
+                    && (r.origin.x + r.size.width) <= v.size.width + 2.0
+                    && r.size.width <= v.size.width + 1.0
+                    && r.origin.y >= -2.0
+                    && (r.origin.y + r.size.height) <= v.size.height + 2.0
+                    && r.size.height <= v.size.height + 1.0,
+                "{ctx}: page clipped! rect={r:?} view={v:?} scale={:.3}",
+                ctrl.scale_factor()
+            );
+        };
+
+        let mut ctrl = NativePdfController::new_detached_for_test(1280.0, 820.0, Arc::new(|| {}))
+            .expect("detached NativePdfController");
+        match ctrl.open_url(&pdf_path) {
+            PdfOpenOutcome::Opened(info) => assert_eq!(info.page_count, 4),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        // 1. Cold open + bookmark restore BEFORE first real frame arrives
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
+        ctrl.go_to_destination(PdfDestinationPos {
+            page_index: 2,
+            x: 40.0,
+            y: 500.0,
+        });
+        assert!(ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0));
+        assert_eq!(ctrl.current_page_index(), 2, "bookmark page 2 must be restored");
+        assert!(
+            (1.18..=1.25).contains(&ctrl.scale_factor()),
+            "page 2 (842x595) in 1280x748 should be ~121%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert_full_page_visible(&ctrl, "bookmark restore p2");
+
+        // 2. Continuous scroll page-by-page navigation across mixed portrait/rotated/landscape
+        ctrl.first_page();
+        assert_eq!(ctrl.current_page_index(), 0);
+        assert!(
+            (1.30..=1.38).contains(&ctrl.scale_factor()),
+            "p0 (440x540) expected ~134%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert_full_page_visible(&ctrl, "continuous p0");
+
+        ctrl.next_page();
+        assert_eq!(ctrl.current_page_index(), 1);
+        assert!(
+            (1.60..=1.68).contains(&ctrl.scale_factor()),
+            "p1 (CropBox 440x540 + /Rotate 90 -> visual 540x440) expected ~164%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert_full_page_visible(&ctrl, "continuous p1 rotated 90");
+
+        ctrl.next_page();
+        assert_eq!(ctrl.current_page_index(), 2);
+        assert!(
+            (1.18..=1.25).contains(&ctrl.scale_factor()),
+            "p2 (842x595 landscape) expected ~121%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert_full_page_visible(&ctrl, "continuous p2 landscape");
+
+        ctrl.next_page();
+        assert_eq!(ctrl.current_page_index(), 3);
+        assert!(
+            (1.30..=1.38).contains(&ctrl.scale_factor()),
+            "p3 (440x540 last page) expected ~134%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert_full_page_visible(&ctrl, "continuous p3 last page");
+
+        // 3. Toggle ContinuousScroll -> Paged -> ContinuousScroll on LAST page (page 3)
+        // Must stay on page 3 without jumping back to page 2!
+        ctrl.set_display_mode(PdfDisplayMode::Paged);
+        assert_eq!(ctrl.current_page_index(), 3);
+        assert_full_page_visible(&ctrl, "paged p3 after toggle");
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        assert_eq!(ctrl.current_page_index(), 3);
+        assert_full_page_visible(&ctrl, "continuous p3 after toggle back");
+
+        // 4. Anti-oscillation: repeated sync_fit_for_current_page() must be a no-op
+        ctrl.prev_page();
+        assert_eq!(ctrl.current_page_index(), 2);
+        let stable_scale = ctrl.scale_factor();
+        assert!(
+            !ctrl.sync_fit_for_current_page(),
+            "sync_fit_for_current_page must be a no-op when already fitted"
+        );
+        assert_eq!(ctrl.current_page_index(), 2);
+        assert!((ctrl.scale_factor() - stable_scale).abs() < 0.001);
+        assert!(
+            !ctrl.take_page_changed_flag() && !ctrl.take_scale_changed_flag(),
+            "programmatic fit updates must not echo notification flags"
+        );
+
+        // 5. Window resize & TOC/Search sidebar width changes across rotated p1 and landscape p2
+        for page_idx in [1usize, 2usize] {
+            ctrl.go_to_page(page_idx);
+            assert_eq!(ctrl.current_page_index(), page_idx);
+            for (x, w, h, label) in [
+                (260.0, 1020.0, 748.0, "TOC open"),
+                (260.0, 740.0, 748.0, "TOC+Search open"),
+                (0.0, 500.0, 748.0, "narrow window"),
+                (0.0, 1280.0, 460.0, "short window"),
+                (0.0, 1280.0, 748.0, "restored full"),
+            ] {
+                assert!(ctrl.set_frame_logical(x, 42.0, w, h));
+                assert_eq!(
+                    ctrl.current_page_index(),
+                    page_idx,
+                    "page drifted during resize ({label})"
+                );
+                assert_full_page_visible(&ctrl, &format!("p{page_idx} {label}"));
+                // Calling set_frame_logical again with the exact same frame must be a no-op (no loop!)
+                assert!(
+                    !ctrl.set_frame_logical(x, 42.0, w, h),
+                    "repeated set_frame_logical must not loop ({label})"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn native_pdf_controller_scroll_page_change_fit_width_and_search_match_on_mixed_pages() {
+        use hv_core::{PdfDisplayMode, PdfFitMode};
+        use std::sync::Arc;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pdf_path = std::env::temp_dir().join(format!("kkulpix_fit_scroll_fw_{nanos}.pdf"));
+        let bytes = build_custom_pages_pdf(&[
+            TestPdfPageSpec {
+                media_w: 440.0,
+                media_h: 540.0,
+                crop_box: None,
+                rotate: 0,
+            },
+            TestPdfPageSpec {
+                media_w: 612.0,
+                media_h: 792.0,
+                crop_box: Some([50.0, 60.0, 490.0, 600.0]),
+                rotate: 90,
+            },
+            TestPdfPageSpec {
+                media_w: 842.0,
+                media_h: 595.0,
+                crop_box: None,
+                rotate: 0,
+            },
+        ]);
+        std::fs::write(&pdf_path, bytes).unwrap();
+
+        let mut ctrl = NativePdfController::new_detached_for_test(1280.0, 820.0, Arc::new(|| {}))
+            .expect("detached NativePdfController");
+        match ctrl.open_url(&pdf_path) {
+            PdfOpenOutcome::Opened(info) => assert_eq!(info.page_count, 3),
+            other => panic!("expected Opened, got {other:?}"),
+        }
+
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
+        assert!(ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0));
+        assert_eq!(ctrl.current_page_index(), 0);
+        assert!((1.30..=1.38).contains(&ctrl.scale_factor()));
+
+        // Simulate user scrolling in ContinuousScroll directly onto rotated Page 1 (540x440)
+        // followed by UserEvent::PdfUpdate calling sync_fit_for_current_page().
+        ctrl.simulate_raw_scroll_to_page(1);
+        assert_eq!(ctrl.current_page_index(), 1);
+        assert!(
+            ctrl.sync_fit_for_current_page(),
+            "scrolling onto a differently sized page must update FitPage scale"
+        );
+        assert_eq!(
+            ctrl.current_page_index(),
+            1,
+            "scale update on scroll must not bounce back to page 0"
+        );
+        assert!(
+            (1.60..=1.68).contains(&ctrl.scale_factor()),
+            "expected ~164% on rotated p1, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert!(
+            !ctrl.sync_fit_for_current_page(),
+            "second sync_fit_for_current_page must be a no-op (zero oscillation)"
+        );
+
+        // Simulate scrolling onto landscape Page 2 (842x595)
+        ctrl.simulate_raw_scroll_to_page(2);
+        assert!(ctrl.sync_fit_for_current_page());
+        assert_eq!(ctrl.current_page_index(), 2);
+        assert!(
+            (1.18..=1.25).contains(&ctrl.scale_factor()),
+            "expected ~121% on landscape p2, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        assert!(!ctrl.sync_fit_for_current_page());
+
+        // FitWidth across all 3 mixed pages in ContinuousScroll:
+        //   p0 (440 wide) -> (1280-28)/440 ~= 2.845
+        //   p1 (540 visual wide) -> (1280-28)/540 ~= 2.319
+        //   p2 (842 wide) -> (1280-28)/842 ~= 1.487
+        ctrl.set_fit_mode(PdfFitMode::FitWidth, 1.0);
+        assert!(
+            (1.44..=1.54).contains(&ctrl.scale_factor()),
+            "FitWidth on p2 (842pt) expected ~149%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        ctrl.go_to_page(1);
+        assert!(
+            (2.26..=2.38).contains(&ctrl.scale_factor()),
+            "FitWidth on rotated p1 (540pt) expected ~232%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+        ctrl.go_to_page(0);
+        assert!(
+            (2.78..=2.92).contains(&ctrl.scale_factor()),
+            "FitWidth on p0 (440pt) expected ~285%, got {:.1}%",
+            ctrl.scale_factor() * 100.0
+        );
+
+        // Switching back from FitWidth -> FitPage must cleanly frame p0 top-to-bottom
+        ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
+        assert!((1.30..=1.38).contains(&ctrl.scale_factor()));
+        let (r, v) = ctrl.current_page_rect_in_view().unwrap();
+        assert!(
+            r.origin.y >= -2.0 && (r.origin.y + r.size.height) <= v.size.height + 2.0,
+            "FitWidth -> FitPage clipped vertically: rect={r:?} view={v:?}"
+        );
+
+        let _ = std::fs::remove_file(&pdf_path);
     }
 }

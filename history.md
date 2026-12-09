@@ -6,7 +6,19 @@
 
 ## 2026-12-09
 
-### 1. `v0.2.1` CJK TTC 글꼴 인덱스 패닉 · `PingFangUI.ttc` 빈 글자 차단 · PDF 텍스트 표본 판별 개선 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` PDF 연속 스크롤 페이지 맞춤(`FitPage`) 배율 통일 및 자동 갱신 안정화 (`feat/text-viewer` 최신)
+- **[P3] 연속 스크롤 + 페이지 맞춤이 페이지 높이를 무시하던 문제 수정** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/src/lib.rs](crates/hv-platform-macos/src/lib.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - Apple PDFKit의 `autoScales = YES`가 `SinglePageContinuous` 모드에서 너비 맞춤으로 동작해 세로형 PDF(`440 × 540 pt`)가 약 `286%`로 확대되며 하단이 잘리던 문제를 해결했습니다.
+  - `oriented_page_size` 및 `compute_pdf_fit_scale`을 도입해 `PDFView.pageBreakMargins`와 여유 패딩을 반영한 `min(표시 영역 너비 / 페이지 너비, 표시 영역 높이 / 페이지 높이)`를 명시적으로 계산·적용하여 **페이지 보기**와 **연속 스크롤** 모두에서 `FitPage`가 동일한 의미(페이지 상단~하단 전체가 한 화면에 들어옴, `1280×760` 뷰 기준 `136.0%`)로 동작하도록 통일했습니다.
+  - `-[PDFPage boundsForBox:kPDFDisplayBoxCropBox]`가 미회전 페이지 좌표를 반환함을 검증해 `rotation % 180 != 0`일 때 가로·세로를 단 한 번만 교환(회전 중복 적용 방지)하도록 보장했습니다.
+- **표시 영역/페이지 변경 시 배율 재계산 및 스크롤-배율 진동 차단** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - 최초 PDF 열기(첫 프레임 도착 전 책갈피 목적지 대기 복원 포함), 책갈피 복원, 창 리사이즈, 목차/검색 사이드바 열기·닫기, 페이지 보기↔연속 스크롤 전환, 혼합 방향/회전 문서의 페이지 이동(`go_to_page`/`next_page`/`prev_page`/`first_page`/`last_page`/`go_to_destination`/`go_to_search_match`/`PDFViewPageChangedNotification`) 전 경로에서 배율을 재계산하고 상단 HUD에 PDFKit 실제 `scaleFactor`를 즉시 반영합니다.
+  - `PDFViewPageChangedNotification`과 `PDFViewScaleChangedNotification` 핸들러를 분리하고, 프로그래밍적 배율/프레임 갱신 중 알림 억제(`suppress_depth`), 페이지 크기 기반 시그니처(`FitAppliedSignature`), 200ms 경계 진동 가드(`last_scroll_fit_transition`)를 적용해 스크롤↔배율 무한 피드백 루프를 차단했습니다.
+  - 연속 스크롤 마지막 페이지에서 `currentDestination`이 이전 페이지를 가리키며 모드 전환/책갈피 저장 시 한 쪽 뒤로 밀리던 엣지 케이스도 `currentPage` 일치 검증으로 함께 보완했습니다.
+  - `FitWidth`(너비 기준 배율 유지)와 `CustomZoom`(사용자 배율 유지)의 기존 동작을 그대로 보존했습니다.
+- **검증**: `cargo test --workspace --locked --offline` **92/92 통과**(순수 배율 수학 테스트 + 실제 macOS `PDFView` 컨트롤러 테스트 3종 추가), `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 통과, `git diff --check` 통과, 서명된 `KkulPix.app` 및 `dist/KkulPix-0.2.1-arm64.dmg`(`codesign`/`hdiutil verify` 통과) 실앱 6케이스 검증(패닉 0건, `.ips` 크래시 증가 0건).
+
+### 2. `v0.2.1` CJK TTC 글꼴 인덱스 패닉 · `PingFangUI.ttc` 빈 글자 차단 · PDF 텍스트 표본 판별 개선 (`dca140f`)
 - **[P1] 파일 기준 TTC 인덱스 조회 및 렌더러 사전 검증으로 글꼴 패닉 차단** ([crates/hv-platform-macos/src/fonts.rs](crates/hv-platform-macos/src/fonts.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - 제한된 환경에서 Core Text가 가변 폰트 컬렉션(`PingFangUI.ttc`, 실제 32페이스)의 가변 인스턴스까지 펼친 설명자 순번(`180`, `186`)을 TTC 인덱스로 오인해 `egui`/`harfrust`가 패닉하던 문제를 수정했습니다.
   - `skrifa::raw::FileRef`로 실제 `.ttc`/`.ttf`/`.otf` 파일을 직접 열어 `nameID=6` 및 `fvar` named instance PostScript 이름으로 정확한 파일 페이스 인덱스(`PingFang.ttc`: SC `3`/TC `2`, `PingFangUI.ttc`: SC `20`/TC `21`)를 조회하며, 이름을 안정적으로 찾을 수 없으면 임의 인덱스로 대체하지 않고 해당 후보를 건너뜁니다.
