@@ -1,5 +1,7 @@
 use crate::container::VfsError;
-use crate::supported::{is_supported_archive, is_supported_image, is_supported_text};
+use crate::supported::{
+    is_supported_archive, is_supported_image, is_supported_pdf, is_supported_text,
+};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -9,6 +11,7 @@ pub enum BrowserEntryKind {
     Archive,
     Image,
     Text,
+    Pdf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,6 +58,7 @@ pub fn list_directory(
     let mut archives = Vec::new();
     let mut images = Vec::new();
     let mut texts = Vec::new();
+    let mut pdfs = Vec::new();
 
     for item in std::fs::read_dir(dir)? {
         let Ok(dir_entry) = item else { continue };
@@ -99,6 +103,14 @@ pub fn list_directory(
                 file_size: meta.len(),
                 modified: meta.modified().ok(),
             });
+        } else if meta.is_file() && is_supported_pdf(&path) {
+            pdfs.push(BrowserEntry {
+                name,
+                path,
+                kind: BrowserEntryKind::Pdf,
+                file_size: meta.len(),
+                modified: meta.modified().ok(),
+            });
         }
     }
 
@@ -106,10 +118,12 @@ pub fn list_directory(
     sort_entries(&mut archives, sort);
     sort_entries(&mut images, sort);
     sort_entries(&mut texts, sort);
+    sort_entries(&mut pdfs, sort);
 
     dirs.extend(archives);
     dirs.extend(images);
     dirs.extend(texts);
+    dirs.extend(pdfs);
     Ok(dirs)
 }
 
@@ -157,6 +171,7 @@ mod tests {
         std::fs::write(dir.join("10화.txt"), b"chapter 10").unwrap();
         std::fs::write(dir.join("2화.txt"), b"chapter 2").unwrap();
         std::fs::write(dir.join("1화.txt"), b"chapter 1").unwrap();
+        std::fs::write(dir.join("guide.PDF"), b"%PDF-1.4").unwrap();
         std::fs::write(dir.join("unknown.bin"), b"ignored").unwrap();
 
         let entries = list_directory(&dir, false, BrowserSort::NameAsc).unwrap();
@@ -175,6 +190,7 @@ mod tests {
                 ("1화.txt", BrowserEntryKind::Text),
                 ("2화.txt", BrowserEntryKind::Text),
                 ("10화.txt", BrowserEntryKind::Text),
+                ("guide.PDF", BrowserEntryKind::Pdf),
             ]
         );
 

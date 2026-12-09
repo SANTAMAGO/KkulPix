@@ -1,16 +1,28 @@
+pub mod fonts;
+pub mod pdf;
+
+pub use fonts::{
+    CjkFontSet, ResolvedSystemFont, resolve_cjk_cascade_for_language, resolve_cjk_font_set,
+    resolve_font_by_postscript_name,
+};
+pub use pdf::{
+    NativePdfController, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome, PdfSearchMatch,
+    PdfSearchSnapshot, PdfTocItem,
+};
+
 use std::path::{Path, PathBuf};
 
-/// Opens a native macOS file picker (`NSOpenPanel`) filtered to supported images, texts, and archives.
+/// Opens a native macOS file picker (`NSOpenPanel`) filtered to supported images, PDFs, texts, and archives.
 pub fn open_image_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Open Image, Text, or Archive")
+        .set_title("Open Image, PDF, Text, or Archive")
         .add_filter(
-            "Images, Texts & Archives",
+            "Images, PDFs, Texts & Archives",
             &[
                 "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga",
                 "ico", "pnm", "qoi", "dds", "heic", "heif", "hif", "avif", "avis", "jxl", "exr",
                 "hdr", "svg", "svgz", "psd", "clip", "dng", "cr2", "cr3", "crw", "nef", "nrw",
-                "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "iiq", "3fr", "rwl", "txt",
+                "arw", "srf", "sr2", "orf", "rw2", "raf", "pef", "iiq", "3fr", "rwl", "pdf", "txt",
                 "text", "md", "markdown", "log", "nfo", "zip", "cbz", "rar", "cbr", "7z", "cb7",
                 "tar", "cbt",
             ],
@@ -175,6 +187,115 @@ pub fn rename_without_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
         ));
     }
     std::fs::rename(from, to)
+}
+
+/// Guard keeping the macOS Finder "Open With" (`application:openURLs:`) callback registered.
+#[cfg(target_os = "macos")]
+pub struct OpenUrlsHandlerGuard;
+
+#[cfg(not(target_os = "macos"))]
+pub struct OpenUrlsHandlerGuard;
+
+#[cfg(target_os = "macos")]
+mod open_urls_mac {
+    use objc2::MainThreadMarker;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSArray, NSURL};
+    use std::ffi::c_char;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    static OPEN_PATH_CALLBACK: OnceLock<Arc<dyn Fn(PathBuf) + Send + Sync>> = OnceLock::new();
+
+    unsafe extern "C" {
+        fn object_getClass(obj: *const AnyObject) -> *mut AnyClass;
+        fn class_addMethod(
+            cls: *mut AnyClass,
+            name: Sel,
+            imp: Imp,
+            types: *const c_char,
+        ) -> Bool;
+    }
+
+    unsafe extern "C-unwind" fn application_open_urls_imp(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _app: *mut AnyObject,
+        urls: *const NSArray<NSURL>,
+    ) {
+        if urls.is_null() {
+            return;
+        }
+        let urls = unsafe { &*urls };
+        if let Some(cb) = OPEN_PATH_CALLBACK.get() {
+            for i in 0..urls.len() {
+                let url = urls.objectAtIndex(i);
+                if url.isFileURL()
+                    && let Some(path_str) = url.path()
+                {
+                    cb(PathBuf::from(path_str.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Registers `application:openURLs:` on `winit`'s existing `NSApplicationDelegate` class
+    /// without replacing the delegate instance (preserving `winit 0.30`'s delegate identity check).
+    pub fn install(on_open_path: Arc<dyn Fn(PathBuf) + Send + Sync>) -> bool {
+        let _ = OPEN_PATH_CALLBACK.set(on_open_path);
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(delegate) = app.delegate() else {
+            return false;
+        };
+        let del_ptr: *const AnyObject = (&*delegate as *const _) as *const AnyObject;
+        let cls = unsafe { object_getClass(del_ptr) };
+        if cls.is_null() {
+            return false;
+        }
+        let sel = objc2::sel!(application:openURLs:);
+        let imp: Imp = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *const NSArray<NSURL>,
+                ),
+                Imp,
+            >(application_open_urls_imp)
+        };
+        let _ = unsafe { class_addMethod(cls, sel, imp, c"v@:@@".as_ptr()) };
+        // Re-set the exact same delegate instance so AppKit refreshes its cached
+        // `respondsToSelector:@selector(application:openURLs:)` bitmask!
+        app.setDelegate(None);
+        app.setDelegate(Some(&*delegate));
+        true
+    }
+}
+
+/// Registers `application:openURLs:` on `winit`'s `NSApplicationDelegate` after `EventLoop::build()`
+/// so macOS Finder "Open With" (`open -a KkulPix.app file.pdf`) opens PDFs, images, texts, and
+/// archives directly in KkulPix on both cold launch and already-running instances.
+#[cfg(target_os = "macos")]
+pub fn install_open_urls_handler(
+    on_open_path: std::sync::Arc<dyn Fn(PathBuf) + Send + Sync>,
+) -> Option<OpenUrlsHandlerGuard> {
+    if open_urls_mac::install(on_open_path) {
+        Some(OpenUrlsHandlerGuard)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_open_urls_handler(
+    _on_open_path: std::sync::Arc<dyn Fn(PathBuf) + Send + Sync>,
+) -> Option<OpenUrlsHandlerGuard> {
+    Some(OpenUrlsHandlerGuard)
 }
 
 #[cfg(test)]

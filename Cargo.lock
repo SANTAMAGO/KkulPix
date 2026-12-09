@@ -1465,8 +1465,10 @@ dependencies = [
 name = "hv-platform-macos"
 version = "0.2.0"
 dependencies = [
+ "hv-core",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "rfd",

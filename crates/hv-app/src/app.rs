@@ -3,21 +3,27 @@ use crate::keymap::map_key_event;
 use crate::overlays::{
     BookmarkPanelAction, BookmarksPanelState, ImageListAction, ImageListState,
 };
+use crate::pdf_viewer::{PdfViewerAction, PdfViewerState};
 use crate::text_viewer::{TextPosition, TextViewerAction, TextViewerState};
 use crate::ui::{OverlayContext, ToastMessage, build_overlay_ui};
 use hv_cache::{CacheKey, CacheLookup, ImageCacheManager};
 use hv_core::{
-    AppAction, AppConfig, ArchiveFilenameEncoding, BookmarkEntry, BookmarkStore, ContainerKind,
-    DecodedImage, FitMode, PageLayoutMode, TextReadingMode, ViewState, WheelBehavior,
+    AppAction, AppConfig, ArchiveFilenameEncoding, BookmarkEntry, BookmarkStore,
+    CjkFontPreference, ContainerKind, DecodedImage, FitMode, PageLayoutMode, PdfDisplayMode,
+    PdfFitMode, TextReadingMode, ViewState, WheelBehavior,
 };
-use hv_platform_macos::MonitorColorProfile;
+use hv_platform_macos::{
+    MonitorColorProfile, NativePdfController, PdfDestinationPos, PdfOpenOutcome,
+};
 use hv_renderer::{
     FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot, TextureKey,
 };
 use hv_vfs::{
     ArchiveContainer, ContainerDirection, FolderContainer, ImageContainer,
-    find_adjacent_container_with_encoding, is_supported_archive, is_supported_text,
+    find_adjacent_container_with_encoding, is_supported_archive, is_supported_pdf,
+    is_supported_text,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +39,14 @@ enum AppMode {
     Browser,
     Viewer,
     TextViewer,
+    PdfViewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastViewerKind {
+    Image,
+    Text,
+    Pdf,
 }
 
 #[derive(Debug, Clone)]
@@ -45,70 +59,136 @@ pub enum UserEvent {
         height: u32,
         rgba: Option<Vec<u8>>,
     },
+    /// Delivered from Apple PDFKit callbacks (async search matches, page/scale changes).
+    PdfUpdate,
+    /// Delivered from macOS Finder "Open With" (`application:openURLs:` / `application:openFile:`).
+    OpenFile(PathBuf),
 }
 
-/// Loads native macOS system fonts (San Francisco, Apple SD Gothic Neo, AppleMyungjo, AppleGothic,
-/// Apple Symbols, SF Mono / Monaco) into egui so UI labels, filenames, and Korean web novels render
-/// crisply in Sans-serif, Serif (명조), and Monospace with zero missing Hangul glyphs.
-fn configure_system_fonts(ctx: &egui::Context) {
+/// Loads native macOS system fonts dynamically via Core Text (`CTFontCopyDefaultCascadeListForLanguages`)
+/// with exact `.ttc` face indices — NEVER bundling proprietary Apple fonts inside the app!
+///
+/// Covers Latin (SF Pro / SF Mono), Korean (`ko`), Japanese (`ja`), Simplified Chinese (`zh-Hans`),
+/// Traditional Chinese (`zh-Hant`), and CJK punctuation/symbols (`CJKSymbolsFallback.ttc`) across
+/// UI Proportional, UI Monospace, and Text Viewer Sans/Serif/Mono families according to `cjk_pref`.
+fn configure_system_fonts(ctx: &egui::Context, cjk_pref: CjkFontPreference) {
     let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_by_key: HashMap<(PathBuf, u32), String> = HashMap::new();
 
-    let mut load_font = |name: &str, path: &str, ttc_index: u32| -> bool {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = egui::FontData::from_owned(bytes);
-            data.index = ttc_index;
-            fonts.font_data.insert(name.to_owned(), Arc::new(data));
-            true
-        } else {
-            false
+    let mut load_font = |preferred_name: &str, path: &std::path::Path, ttc_index: u32| -> Option<String> {
+        let key = (path.to_path_buf(), ttc_index);
+        if let Some(existing) = loaded_by_key.get(&key) {
+            return Some(existing.clone());
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = ttc_index;
+        let name = preferred_name.to_owned();
+        fonts.font_data.insert(name.clone(), Arc::new(data));
+        loaded_by_key.insert(key, name.clone());
+        Some(name)
+    };
+
+    let sf_pro = load_font("sf_pro", std::path::Path::new("/System/Library/Fonts/SFNS.ttf"), 0);
+    let apple_symbols = load_font(
+        "apple_symbols",
+        std::path::Path::new("/System/Library/Fonts/Apple Symbols.ttf"),
+        0,
+    );
+    let mono_primary = load_font(
+        "sf_mono",
+        std::path::Path::new("/System/Library/Fonts/SFNSMono.ttf"),
+        0,
+    )
+    .or_else(|| load_font("monaco", std::path::Path::new("/System/Library/Fonts/Monaco.ttf"), 0));
+
+    // Dynamically resolve macOS CJK Sans, Serif, and CJK Symbols faces via Core Text cascade
+    let cjk_set = hv_platform_macos::resolve_cjk_font_set(cjk_pref.bcp47());
+    let mut cjk_sans_names: Vec<String> = Vec::new();
+    for (idx, font) in cjk_set.sans.iter().enumerate() {
+        let key_name = format!("cjk_sans_{idx}_{}", font.postscript_name);
+        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+            && !cjk_sans_names.contains(&name)
+        {
+            cjk_sans_names.push(name);
+        }
+    }
+
+    // Fallback safety if Core Text returned no Korean sans face
+    if cjk_sans_names.is_empty() {
+        if let Some(name) = load_font(
+            "apple_sd_gothic",
+            std::path::Path::new("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+            0,
+        ) {
+            cjk_sans_names.push(name);
+        } else if let Some(name) = load_font(
+            "apple_gothic",
+            std::path::Path::new("/System/Library/Fonts/Supplemental/AppleGothic.ttf"),
+            0,
+        ) {
+            cjk_sans_names.push(name);
+        }
+    }
+
+    let mut cjk_serif_names: Vec<String> = Vec::new();
+    for (idx, font) in cjk_set.serif.iter().enumerate() {
+        let key_name = format!("cjk_serif_{idx}_{}", font.postscript_name);
+        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+            && !cjk_serif_names.contains(&name)
+        {
+            cjk_serif_names.push(name);
+        }
+    }
+    if cjk_serif_names.is_empty()
+        && let Some(name) = load_font(
+            "apple_myungjo",
+            std::path::Path::new("/System/Library/Fonts/Supplemental/AppleMyungjo.ttf"),
+            0,
+        )
+    {
+        cjk_serif_names.push(name);
+    }
+
+    let mut cjk_symbol_names: Vec<String> = Vec::new();
+    for (idx, font) in cjk_set.symbols.iter().enumerate() {
+        let key_name = format!("cjk_sym_{idx}_{}", font.postscript_name);
+        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+            && !cjk_symbol_names.contains(&name)
+        {
+            cjk_symbol_names.push(name);
+        }
+    }
+
+    // Helper to push unique font names
+    let push_unique = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_owned());
         }
     };
 
-    let has_sf_pro = load_font("sf_pro", "/System/Library/Fonts/SFNS.ttf", 0);
-    let has_sd_gothic = load_font("apple_sd_gothic", "/System/Library/Fonts/AppleSDGothicNeo.ttc", 0);
-    let has_apple_gothic = if !has_sd_gothic {
-        load_font("apple_gothic", "/System/Library/Fonts/Supplemental/AppleGothic.ttf", 0)
-    } else {
-        false
-    };
-    let has_myungjo = load_font("apple_myungjo", "/System/Library/Fonts/Supplemental/AppleMyungjo.ttf", 0);
-    let has_symbols = load_font("apple_symbols", "/System/Library/Fonts/Apple Symbols.ttf", 0);
-
-    let mono_primary = if load_font("sf_mono", "/System/Library/Fonts/SFNSMono.ttf", 0) {
-        Some("sf_mono")
-    } else if load_font("monaco", "/System/Library/Fonts/Monaco.ttf", 0) {
-        Some("monaco")
-    } else {
-        None
-    };
-
-    let korean_sans = if has_sd_gothic {
-        Some("apple_sd_gothic")
-    } else if has_apple_gothic {
-        Some("apple_gothic")
-    } else {
-        None
-    };
-
-    // Default UI Proportional family
+    // 1. Default UI Proportional family (PDF titles, TOC, search snippets, bookmarks, filenames)
     let mut prop_list = Vec::new();
-    if has_sf_pro {
-        prop_list.push("sf_pro".to_owned());
+    if let Some(ref sf) = sf_pro {
+        push_unique(&mut prop_list, sf);
     }
-    if let Some(ko) = korean_sans {
-        prop_list.push(ko.to_owned());
+    for f in &cjk_sans_names {
+        push_unique(&mut prop_list, f);
     }
-    if has_symbols {
-        prop_list.push("apple_symbols".to_owned());
+    for f in &cjk_symbol_names {
+        push_unique(&mut prop_list, f);
+    }
+    if let Some(ref sym) = apple_symbols {
+        push_unique(&mut prop_list, sym);
     }
 
-    // Default UI Monospace family
+    // 2. Default UI Monospace family
     let mut mono_list = Vec::new();
-    if let Some(m) = mono_primary {
-        mono_list.push(m.to_owned());
+    if let Some(ref m) = mono_primary {
+        push_unique(&mut mono_list, m);
     }
-    for fallback in &prop_list {
-        mono_list.push(fallback.clone());
+    for f in &prop_list {
+        push_unique(&mut mono_list, f);
     }
 
     if !prop_list.is_empty() {
@@ -126,43 +206,40 @@ fn configure_system_fonts(ctx: &egui::Context) {
             .splice(0..0, mono_list.clone());
     }
 
-    // Dedicated Text Viewer Font Families: Gothic (`text_sans`), Myungjo Serif (`text_serif`), Mono (`text_mono`)
+    // 3. Dedicated Text Viewer Font Families: Gothic (`text_sans`), Serif (`text_serif`), Mono (`text_mono`)
     let mut text_sans = Vec::new();
-    if let Some(ko) = korean_sans {
-        text_sans.push(ko.to_owned());
+    for f in &cjk_sans_names {
+        push_unique(&mut text_sans, f);
     }
-    if has_sf_pro {
-        text_sans.push("sf_pro".to_owned());
+    if let Some(ref sf) = sf_pro {
+        push_unique(&mut text_sans, sf);
     }
-    if has_symbols {
-        text_sans.push("apple_symbols".to_owned());
+    for f in &cjk_symbol_names {
+        push_unique(&mut text_sans, f);
+    }
+    if let Some(ref sym) = apple_symbols {
+        push_unique(&mut text_sans, sym);
     }
     if let Some(default_prop) = fonts.families.get(&egui::FontFamily::Proportional) {
         for f in default_prop {
-            if !text_sans.contains(f) {
-                text_sans.push(f.clone());
-            }
+            push_unique(&mut text_sans, f);
         }
     }
 
     let mut text_serif = Vec::new();
-    if has_myungjo {
-        text_serif.push("apple_myungjo".to_owned());
+    for f in &cjk_serif_names {
+        push_unique(&mut text_serif, f);
     }
     for f in &text_sans {
-        if !text_serif.contains(f) {
-            text_serif.push(f.clone());
-        }
+        push_unique(&mut text_serif, f);
     }
 
     let mut text_mono = Vec::new();
-    if let Some(m) = mono_primary {
-        text_mono.push(m.to_owned());
+    if let Some(ref m) = mono_primary {
+        push_unique(&mut text_mono, m);
     }
     for f in &text_sans {
-        if !text_mono.contains(f) {
-            text_mono.push(f.clone());
-        }
+        push_unique(&mut text_mono, f);
     }
 
     fonts
@@ -257,15 +334,44 @@ fn configure_studio_theme(ctx: &egui::Context) {
     }
 }
 
+struct PendingArchivePicker {
+    container: Arc<dyn ImageContainer>,
+    is_text: bool,
+    counterpart_count: usize,
+    title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BookmarkResolveOutcome {
+    /// Unambiguous entry match; `upgraded_entry_id` is `Some` when a legacy ZIP bookmark
+    /// (lacking `entry_id`) was resolved to a single unique ZIP entry and can now be upgraded.
+    Matched {
+        index: usize,
+        pos: TextPosition,
+        upgraded_entry_id: Option<String>,
+    },
+    /// Saved `entry_id` was not found in the ZIP (archive replaced on disk, even if same filename):
+    /// open index 0 with `TextPosition::default()` without transferring old offsets.
+    ArchiveReplaced,
+    /// Legacy bookmark (`entry_id == None`) had 0 or 2+ matching entries: cannot safely identify
+    /// the original chapter/image, so preserve the existing bookmark and let the user pick.
+    AmbiguousOrMissing { candidate_count: usize },
+}
+
 pub struct KkulPixApp {
     config: AppConfig,
     bookmarks: BookmarkStore,
     initial_path: Option<PathBuf>,
+    proxy: EventLoopProxy<UserEvent>,
     mode: AppMode,
     browser: FileBrowserState,
     text_viewer: TextViewerState,
-    last_viewer_was_text: bool,
+    pdf_viewer: PdfViewerState,
+    native_pdf: Option<NativePdfController>,
+    pending_pdf_restore_dest: Option<PdfDestinationPos>,
+    last_viewer_kind: LastViewerKind,
     image_list: ImageListState,
+    pending_archive_picker: Option<PendingArchivePicker>,
     bookmarks_panel: BookmarksPanelState,
 
     window: Option<Arc<Window>>,
@@ -309,18 +415,21 @@ fn choose_mixed_archive_prefers_text(image_count: usize, text_count: usize) -> b
 
 /// Resolves which entry index and text reading position to restore from a saved bookmark.
 ///
-/// - When the bookmark carries a stable ZIP `entry_id` and `container` provides stable IDs,
-///   matches by `entry_id` first so changing ZIP filename encoding (`Auto`/`CP949`/`CP437`)
-///   keeps opening the exact same chapter/image even if decoded names and sort order flip.
-/// - If the saved `entry_id` is absent from a stable-ID container (e.g. the archive on disk was
-///   replaced by a different ZIP), returns `(0, TextPosition::default(), false)` so stale paragraph
-///   offsets are NEVER applied to an unrelated chapter.
-/// - For legacy bookmarks (`entry_id == None`) or folders/non-ZIP archives, matches by `entry_name`
-///   and only restores `TextPosition` when the entry name actually matches.
+/// - When the bookmark carries a stable ZIP `entry_id` and `container` provides stable IDs:
+///   - Matches strictly by `entry_id`; if absent (archive replaced on disk, even with the same
+///     inner filename), returns `ArchiveReplaced` so stale offsets are NEVER transferred.
+/// - When the bookmark is a legacy ZIP bookmark (`entry_id == None`):
+///   - Checks the current display name AND all supported legacy ZIP filename encodings (`Auto`,
+///     `CP949`, `CP437`), deduplicating candidates by stable ZIP entry ID.
+///   - Exactly 1 unique candidate -> `Matched` with `upgraded_entry_id = Some(stable_id)` so the
+///     bookmark can be upgraded cleanly.
+///   - 0 or 2+ unique candidates -> `AmbiguousOrMissing` so the caller preserves the legacy
+///     bookmark, avoids applying stale offsets to another chapter, and lets the user pick.
+/// - For non-ZIP containers (folders, RAR/7Z/TAR), matches by `entry_name`.
 fn resolve_bookmark_target(
     container: &dyn ImageContainer,
     bm: &BookmarkEntry,
-) -> (usize, TextPosition, bool) {
+) -> BookmarkResolveOutcome {
     let saved_pos = TextPosition {
         byte_offset: bm.text_byte_offset,
         row_offset: bm.text_row_offset,
@@ -331,22 +440,40 @@ fn resolve_bookmark_target(
     if let Some(ref stable_id) = bm.entry_id
         && supports_stable_ids
     {
-        if let Some(idx) = container.index_of_stable_entry_id(stable_id) {
-            return (idx, saved_pos, true);
+        return match container.index_of_stable_entry_id(stable_id) {
+            Some(index) => BookmarkResolveOutcome::Matched {
+                index,
+                pos: saved_pos,
+                upgraded_entry_id: None,
+            },
+            None => BookmarkResolveOutcome::ArchiveReplaced,
+        };
+    }
+
+    if supports_stable_ids {
+        let candidates = container.find_legacy_entry_candidates(&bm.entry_name);
+        if candidates.len() == 1 {
+            let (index, stable_id) = candidates.into_iter().next().unwrap();
+            return BookmarkResolveOutcome::Matched {
+                index,
+                pos: saved_pos,
+                upgraded_entry_id: Some(stable_id),
+            };
         }
-        return (0, TextPosition::default(), false);
+        return BookmarkResolveOutcome::AmbiguousOrMissing {
+            candidate_count: candidates.len(),
+        };
     }
 
-    if let Some(idx) = container.entries().iter().position(|e| e.name == bm.entry_name) {
-        return (idx, saved_pos, true);
+    if let Some(index) = container.entries().iter().position(|e| e.name == bm.entry_name) {
+        return BookmarkResolveOutcome::Matched {
+            index,
+            pos: saved_pos,
+            upgraded_entry_id: None,
+        };
     }
 
-    let fallback_idx = if bm.is_text {
-        0
-    } else {
-        bm.page_index.min(container.len().saturating_sub(1))
-    };
-    (fallback_idx, TextPosition::default(), false)
+    BookmarkResolveOutcome::AmbiguousOrMissing { candidate_count: 0 }
 }
 
 /// Finds the matching entry index after reopening an archive with a different ZIP filename encoding.
@@ -401,6 +528,10 @@ fn build_text_bookmark_entry(
         entry_id: container
             .stable_entry_id(text_viewer.current_index)
             .map(str::to_owned),
+        is_pdf: false,
+        has_pdf_dest: false,
+        pdf_dest_x_tenth: 0,
+        pdf_dest_y_tenth: 0,
     })
 }
 
@@ -489,7 +620,7 @@ impl KkulPixApp {
         };
 
         let egui_ctx = egui::Context::default();
-        configure_system_fonts(&egui_ctx);
+        configure_system_fonts(&egui_ctx, config.cjk_font_preference);
         configure_studio_theme(&egui_ctx);
 
         let start_dir = initial_path
@@ -503,18 +634,23 @@ impl KkulPixApp {
             })
             .unwrap_or_else(default_browser_dir);
 
-        let browser = FileBrowserState::new(start_dir, proxy);
+        let browser = FileBrowserState::new(start_dir, proxy.clone());
         let bookmarks = BookmarkStore::load();
 
         Self {
             config,
             bookmarks,
             initial_path,
+            proxy,
             mode: AppMode::Browser,
             browser,
             text_viewer: TextViewerState::default(),
-            last_viewer_was_text: false,
+            pdf_viewer: PdfViewerState::default(),
+            native_pdf: None,
+            pending_pdf_restore_dest: None,
+            last_viewer_kind: LastViewerKind::Image,
             image_list: ImageListState::default(),
+            pending_archive_picker: None,
             bookmarks_panel: BookmarksPanelState::default(),
             window: None,
             renderer: None,
@@ -608,12 +744,56 @@ impl KkulPixApp {
         }
     }
 
+    fn sync_native_pdf_visibility(&mut self, canvas_rect: Option<egui::Rect>) {
+        let should_show = self.mode == AppMode::PdfViewer
+            && !self.bookmarks_panel.open
+            && !self.image_list.open
+            && !self.pdf_viewer.has_modal_overlay()
+            && self.pdf_viewer.has_document()
+            && canvas_rect.is_some();
+
+        if let Some(ref mut pdf) = self.native_pdf {
+            if should_show
+                && let Some(rect) = canvas_rect
+                && rect.width() >= 4.0
+                && rect.height() >= 4.0
+            {
+                pdf.set_frame_logical(
+                    rect.min.x as f64,
+                    rect.min.y as f64,
+                    rect.width() as f64,
+                    rect.height() as f64,
+                );
+                pdf.set_visible(true);
+            } else {
+                pdf.set_visible(false);
+            }
+        }
+    }
+
+    fn apply_cjk_font_preference(&mut self, pref: CjkFontPreference) {
+        if self.config.cjk_font_preference == pref {
+            return;
+        }
+        self.config.cjk_font_preference = pref;
+        configure_system_fonts(&self.egui_ctx, pref);
+        if let Err(err) = self.config.save() {
+            tracing::warn!("Failed to save CJK font preference: {err}");
+        }
+        self.show_toast(format!("CJK 글꼴 우선순위: {}", pref.label()));
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         if path.is_dir() {
+            self.sync_native_pdf_visibility(None);
             self.browser.navigate_to(path, None);
             self.mode = AppMode::Browser;
             self.update_window_title();
             self.request_redraw();
+            return;
+        }
+        if is_supported_pdf(&path) {
+            self.open_pdf_file(path, None);
             return;
         }
         if is_supported_archive(&path) {
@@ -627,14 +807,170 @@ impl KkulPixApp {
         self.open_image_file(path);
     }
 
+    fn open_pdf_file(&mut self, path: PathBuf, explicit_dest: Option<PdfDestinationPos>) {
+        self.record_current_auto_bookmark();
+        self.image_list.close();
+        self.pending_archive_picker = None;
+        self.bookmarks_panel.open = false;
+
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let saved_dest = explicit_dest.or_else(|| {
+            self.bookmarks
+                .find_last_pdf_position(&canonical)
+                .map(|bm| PdfDestinationPos {
+                    page_index: bm.page_index,
+                    x: if bm.has_pdf_dest {
+                        (bm.pdf_dest_x_tenth as f64) / 10.0
+                    } else {
+                        0.0
+                    },
+                    y: if bm.has_pdf_dest {
+                        (bm.pdf_dest_y_tenth as f64) / 10.0
+                    } else {
+                        0.0
+                    },
+                })
+        });
+        let has_exact_xy = explicit_dest.is_some()
+            || self
+                .bookmarks
+                .find_last_pdf_position(&canonical)
+                .is_some_and(|bm| bm.has_pdf_dest);
+
+        let outcome = match self.native_pdf.as_mut() {
+            Some(pdf) => pdf.open_url(&canonical),
+            None => PdfOpenOutcome::Error("PDF 뷰어 초기화에 실패했습니다".to_string()),
+        };
+
+        self.mode = AppMode::PdfViewer;
+        self.last_viewer_kind = LastViewerKind::Pdf;
+        self.pending_pdf_restore_dest = None;
+
+        match outcome {
+            PdfOpenOutcome::Opened(info) => {
+                self.finish_opening_pdf(info, saved_dest, has_exact_xy);
+            }
+            PdfOpenOutcome::Locked { path, display_name } => {
+                self.pending_pdf_restore_dest = saved_dest;
+                self.pdf_viewer.set_locked(path, display_name);
+                self.sync_native_pdf_visibility(None);
+                if let Some(ref pdf) = self.native_pdf {
+                    pdf.focus_host_view();
+                }
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfOpenOutcome::Error(err) => {
+                self.pdf_viewer.set_error(err.clone());
+                self.sync_native_pdf_visibility(None);
+                if let Some(ref pdf) = self.native_pdf {
+                    pdf.focus_host_view();
+                }
+                self.update_window_title();
+                self.show_toast(format!("PDF 열기 실패: {err}"));
+            }
+        }
+    }
+
+    fn finish_opening_pdf(
+        &mut self,
+        info: hv_platform_macos::PdfDocumentInfo,
+        restore_dest: Option<PdfDestinationPos>,
+        has_exact_xy: bool,
+    ) {
+        let display_mode = self.config.pdf_viewer.display_mode;
+        let fit_mode = self.config.pdf_viewer.fit_mode;
+        let zoom_scale = self.config.pdf_viewer.zoom_scale;
+
+        let mut initial_page = 0usize;
+        let mut resumed = false;
+        let mut scale = zoom_scale;
+
+        if let Some(ref mut pdf) = self.native_pdf {
+            pdf.set_display_mode(display_mode);
+            pdf.set_fit_mode(fit_mode, zoom_scale);
+            if let Some(dest) = restore_dest {
+                let clamped_page = dest.page_index.min(info.page_count.saturating_sub(1));
+                if has_exact_xy {
+                    pdf.go_to_destination(PdfDestinationPos {
+                        page_index: clamped_page,
+                        x: dest.x,
+                        y: dest.y,
+                    });
+                } else {
+                    pdf.go_to_page(clamped_page);
+                }
+                initial_page = clamped_page;
+                resumed = clamped_page > 0 || (has_exact_xy && (dest.x.abs() > 0.5 || dest.y.abs() > 0.5));
+            }
+            scale = pdf.scale_factor();
+        }
+
+        let title = info.title.clone();
+        let pages = info.page_count;
+        let allows_copying = info.allows_copying;
+        self.pdf_viewer.set_opened(info, initial_page, scale);
+        self.update_window_title();
+        self.record_current_auto_bookmark();
+
+        if resumed {
+            self.show_toast(format!("이어서 읽기: {title} [p. {}/{pages}]", initial_page + 1));
+        } else if !allows_copying {
+            self.show_toast(format!("PDF: {title} ({pages}쪽 · 복사 제한)"));
+        } else {
+            self.show_toast(format!("PDF: {title} ({pages}쪽)"));
+        }
+        self.request_redraw();
+    }
+
+    fn build_pdf_bookmark_entry(&self) -> Option<BookmarkEntry> {
+        let info = self.pdf_viewer.doc_info.as_ref()?;
+        let dest = self
+            .native_pdf
+            .as_ref()
+            .and_then(|pdf| pdf.current_destination());
+        let page_index = dest
+            .map(|d| d.page_index)
+            .unwrap_or(self.pdf_viewer.current_page)
+            .min(info.page_count.saturating_sub(1));
+        let (has_pdf_dest, pdf_dest_x_tenth, pdf_dest_y_tenth) = match dest {
+            Some(d) => (
+                true,
+                (d.x * 10.0).round() as i32,
+                (d.y * 10.0).round() as i32,
+            ),
+            None => (false, 0, 0),
+        };
+        Some(BookmarkEntry {
+            container_path: info.path.clone(),
+            container_kind: ContainerKind::Folder,
+            display_name: info.title.clone(),
+            entry_name: format!("p. {}", page_index + 1),
+            page_index,
+            total_pages: info.page_count,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: BookmarkEntry::now_unix(),
+            is_text: false,
+            text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
+            entry_id: None,
+            is_pdf: true,
+            has_pdf_dest,
+            pdf_dest_x_tenth,
+            pdf_dest_y_tenth,
+        })
+    }
+
     fn open_image_file(&mut self, path: PathBuf) {
+        self.sync_native_pdf_visibility(None);
         match FolderContainer::open_from_path(&path) {
             Ok((folder, start_index)) => {
                 let counterpart_texts = FolderContainer::open_texts_from_path(folder.root_path())
                     .map(|(t, _)| t.len())
                     .unwrap_or(0);
                 self.mode = AppMode::Viewer;
-                self.last_viewer_was_text = false;
+                self.last_viewer_kind = LastViewerKind::Image;
                 self.image_counterpart_text_count = counterpart_texts;
                 self.set_container(Arc::new(folder), start_index, false);
             }
@@ -646,6 +982,7 @@ impl KkulPixApp {
     }
 
     fn open_text_file(&mut self, path: PathBuf) {
+        self.sync_native_pdf_visibility(None);
         match FolderContainer::open_texts_from_path(&path) {
             Ok((folder, start_index)) => {
                 self.record_current_auto_bookmark();
@@ -676,7 +1013,7 @@ impl KkulPixApp {
                 self.text_viewer
                     .set_container(Arc::new(folder), start_index, restore_pos, enc_pref);
                 self.mode = AppMode::TextViewer;
-                self.last_viewer_was_text = true;
+                self.last_viewer_kind = LastViewerKind::Text;
                 self.update_window_title();
                 if restore_pos.is_nonzero() {
                     self.show_toast(format!(
@@ -711,21 +1048,41 @@ impl KkulPixApp {
             .find_last_position_for(archive.root_path(), true)
             .cloned();
         let (start_index, restore_pos, resumed) = match saved {
-            Some(ref bm) => {
-                let (idx, pos, matched) = resolve_bookmark_target(&archive, bm);
-                let is_resumed = matched && (idx > 0 || pos.is_nonzero());
-                (idx, pos, is_resumed)
-            }
+            Some(ref bm) => match resolve_bookmark_target(&archive, bm) {
+                BookmarkResolveOutcome::Matched {
+                    index,
+                    pos,
+                    upgraded_entry_id,
+                } => {
+                    if let Some(ref new_id) = upgraded_entry_id
+                        && self.bookmarks.upgrade_legacy_entry_id(
+                            archive.root_path(),
+                            true,
+                            &bm.entry_name,
+                            new_id,
+                        )
+                    {
+                        let _ = self.bookmarks.save();
+                    }
+                    let is_resumed = index > 0 || pos.is_nonzero();
+                    (index, pos, is_resumed)
+                }
+                BookmarkResolveOutcome::ArchiveReplaced
+                | BookmarkResolveOutcome::AmbiguousOrMissing { .. } => {
+                    (0, TextPosition::default(), false)
+                }
+            },
             None => (0, TextPosition::default(), false),
         };
         let name = archive.display_name();
         let count = archive.len();
         let enc_pref = self.config.text_viewer.encoding;
+        self.sync_native_pdf_visibility(None);
         self.text_viewer.counterpart_image_count = counterpart_image_count;
         self.text_viewer
             .set_container(Arc::new(archive), start_index, restore_pos, enc_pref);
         self.mode = AppMode::TextViewer;
-        self.last_viewer_was_text = true;
+        self.last_viewer_kind = LastViewerKind::Text;
         self.update_window_title();
         if resumed {
             self.show_toast(format!(
@@ -761,16 +1118,34 @@ impl KkulPixApp {
             .find_last_position_for(archive.root_path(), false)
             .cloned();
         let (start_index, resumed) = match saved {
-            Some(ref bm) => {
-                let (idx, _, matched) = resolve_bookmark_target(&archive, bm);
-                (idx, matched && idx > 0)
-            }
+            Some(ref bm) => match resolve_bookmark_target(&archive, bm) {
+                BookmarkResolveOutcome::Matched {
+                    index,
+                    upgraded_entry_id,
+                    ..
+                } => {
+                    if let Some(ref new_id) = upgraded_entry_id
+                        && self.bookmarks.upgrade_legacy_entry_id(
+                            archive.root_path(),
+                            false,
+                            &bm.entry_name,
+                            new_id,
+                        )
+                    {
+                        let _ = self.bookmarks.save();
+                    }
+                    (index, index > 0)
+                }
+                BookmarkResolveOutcome::ArchiveReplaced
+                | BookmarkResolveOutcome::AmbiguousOrMissing { .. } => (0, false),
+            },
             None => (0, false),
         };
+        self.sync_native_pdf_visibility(None);
         let name = archive.display_name();
         let count = archive.len();
         self.mode = AppMode::Viewer;
-        self.last_viewer_was_text = false;
+        self.last_viewer_kind = LastViewerKind::Image;
         self.image_counterpart_text_count = counterpart_text_count;
         self.set_container(Arc::new(archive), start_index, false);
         if resumed {
@@ -813,10 +1188,15 @@ impl KkulPixApp {
                                 .find_last_position_for(txt_folder.root_path(), true)
                                 .cloned();
                             let (idx, pos) = match saved {
-                                Some(ref bm) => {
-                                    let (i, p, _) = resolve_bookmark_target(&txt_folder, bm);
-                                    (i, p)
-                                }
+                                Some(ref bm) => match resolve_bookmark_target(&txt_folder, bm) {
+                                    BookmarkResolveOutcome::Matched { index, pos, .. } => {
+                                        (index, pos)
+                                    }
+                                    BookmarkResolveOutcome::ArchiveReplaced
+                                    | BookmarkResolveOutcome::AmbiguousOrMissing { .. } => {
+                                        (0, TextPosition::default())
+                                    }
+                                },
                                 None => (0, TextPosition::default()),
                             };
                             self.record_current_auto_bookmark();
@@ -825,7 +1205,7 @@ impl KkulPixApp {
                             self.text_viewer.counterpart_image_count = img_count;
                             self.text_viewer.set_container(Arc::new(txt_folder), idx, pos, enc);
                             self.mode = AppMode::TextViewer;
-                            self.last_viewer_was_text = true;
+                            self.last_viewer_kind = LastViewerKind::Text;
                             self.update_window_title();
                             self.request_redraw();
                         }
@@ -870,7 +1250,7 @@ impl KkulPixApp {
                             self.record_current_auto_bookmark();
                             self.image_list.close();
                             self.mode = AppMode::Viewer;
-                            self.last_viewer_was_text = false;
+                            self.last_viewer_kind = LastViewerKind::Image;
                             self.image_counterpart_text_count = txt_count;
                             self.set_container(Arc::new(img_folder), idx, false);
                             self.request_redraw();
@@ -879,7 +1259,7 @@ impl KkulPixApp {
                     },
                 }
             }
-            AppMode::Browser => {}
+            AppMode::Browser | AppMode::PdfViewer => {}
         }
     }
 
@@ -949,14 +1329,21 @@ impl KkulPixApp {
                     }
                 }
             }
-            AppMode::Browser => {}
+            AppMode::Browser | AppMode::PdfViewer => {}
         }
     }
 
     fn current_bookmark_entry(&self) -> Option<BookmarkEntry> {
+        if self.mode == AppMode::PdfViewer
+            || (self.mode == AppMode::Browser
+                && self.last_viewer_kind == LastViewerKind::Pdf
+                && self.pdf_viewer.has_document())
+        {
+            return self.build_pdf_bookmark_entry();
+        }
         if self.mode == AppMode::TextViewer
             || (self.mode == AppMode::Browser
-                && self.last_viewer_was_text
+                && self.last_viewer_kind == LastViewerKind::Text
                 && self.text_viewer.has_document())
         {
             return build_text_bookmark_entry(&self.text_viewer, self.view_state.layout_mode);
@@ -979,6 +1366,10 @@ impl KkulPixApp {
             entry_id: container
                 .stable_entry_id(self.current_index)
                 .map(str::to_owned),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         })
     }
 
@@ -1052,10 +1443,29 @@ impl KkulPixApp {
     fn open_bookmark_entry(&mut self, bm: BookmarkEntry) {
         self.bookmarks_panel.open = false;
         self.image_list.close();
+        self.pending_archive_picker = None;
         let zip_enc = self.config.archive_filename_encoding;
 
+        if bm.is_pdf {
+            let dest = Some(PdfDestinationPos {
+                page_index: bm.page_index,
+                x: if bm.has_pdf_dest {
+                    (bm.pdf_dest_x_tenth as f64) / 10.0
+                } else {
+                    0.0
+                },
+                y: if bm.has_pdf_dest {
+                    (bm.pdf_dest_y_tenth as f64) / 10.0
+                } else {
+                    0.0
+                },
+            });
+            self.open_pdf_file(bm.container_path, dest);
+            return;
+        }
+
+        self.sync_native_pdf_visibility(None);
         if bm.is_text {
-            self.record_current_auto_bookmark();
             let enc_pref = self.config.text_viewer.encoding;
             match bm.container_kind {
                 ContainerKind::Archive => {
@@ -1070,25 +1480,81 @@ impl KkulPixApp {
                             )
                             .map(|i| i.len())
                             .unwrap_or(0);
-                            let (target, restore_pos, _) = resolve_bookmark_target(&archive, &bm);
                             let name = archive.display_name();
                             let total = archive.len();
-                            self.text_viewer.counterpart_image_count = counterpart_images;
-                            self.text_viewer.set_container(
-                                Arc::new(archive),
-                                target,
-                                restore_pos,
-                                enc_pref,
-                            );
-                            self.mode = AppMode::TextViewer;
-                            self.last_viewer_was_text = true;
-                            self.update_window_title();
-                            self.show_toast(format!(
-                                "Resumed: {name} [{}/{}] ({:.1}%)",
-                                target + 1,
-                                total,
-                                self.text_viewer.progress_percent()
-                            ));
+                            match resolve_bookmark_target(&archive, &bm) {
+                                BookmarkResolveOutcome::Matched {
+                                    index: target,
+                                    pos: restore_pos,
+                                    upgraded_entry_id,
+                                } => {
+                                    self.record_current_auto_bookmark();
+                                    if let Some(ref new_id) = upgraded_entry_id
+                                        && self.bookmarks.upgrade_legacy_entry_id(
+                                            &bm.container_path,
+                                            true,
+                                            &bm.entry_name,
+                                            new_id,
+                                        )
+                                    {
+                                        let _ = self.bookmarks.save();
+                                    }
+                                    self.text_viewer.counterpart_image_count = counterpart_images;
+                                    self.text_viewer.set_container(
+                                        Arc::new(archive),
+                                        target,
+                                        restore_pos,
+                                        enc_pref,
+                                    );
+                                    self.mode = AppMode::TextViewer;
+                                    self.last_viewer_kind = LastViewerKind::Text;
+                                    self.update_window_title();
+                                    self.show_toast(format!(
+                                        "Resumed: {name} [{}/{}] ({:.1}%)",
+                                        target + 1,
+                                        total,
+                                        self.text_viewer.progress_percent()
+                                    ));
+                                }
+                                BookmarkResolveOutcome::ArchiveReplaced => {
+                                    self.record_current_auto_bookmark();
+                                    self.text_viewer.counterpart_image_count = counterpart_images;
+                                    self.text_viewer.set_container(
+                                        Arc::new(archive),
+                                        0,
+                                        TextPosition::default(),
+                                        enc_pref,
+                                    );
+                                    self.mode = AppMode::TextViewer;
+                                    self.last_viewer_kind = LastViewerKind::Text;
+                                    self.update_window_title();
+                                    self.show_toast(format!(
+                                        "{name}: 압축파일이 변경되어 첫 회차부터 엽니다"
+                                    ));
+                                }
+                                BookmarkResolveOutcome::AmbiguousOrMissing { candidate_count } => {
+                                    // Preserve existing bookmark & do NOT apply stale offset to another chapter!
+                                    let msg = if candidate_count > 1 {
+                                        format!(
+                                            "원래 회차 '{}'의 후보가 {}개여서 확정할 수 없습니다 — 목록에서 회차를 선택하세요",
+                                            bm.entry_name, candidate_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "원래 회차 '{}'을(를) 확인할 수 없습니다 — 목록에서 회차를 선택하세요",
+                                            bm.entry_name
+                                        )
+                                    };
+                                    self.pending_archive_picker = Some(PendingArchivePicker {
+                                        container: Arc::new(archive),
+                                        is_text: true,
+                                        counterpart_count: counterpart_images,
+                                        title: format!("{name} — 회차 선택 ({})", bm.entry_name),
+                                    });
+                                    self.image_list.open_at(0);
+                                    self.show_toast(msg);
+                                }
+                            }
                         }
                         Err(err) => self.show_toast(format!("Cannot resume text archive: {err}")),
                     }
@@ -1099,25 +1565,47 @@ impl KkulPixApp {
                             let counterpart_images = FolderContainer::open_from_path(folder.root_path())
                                 .map(|(i, _)| i.len())
                                 .unwrap_or(0);
-                            let (target, restore_pos, _) = resolve_bookmark_target(&folder, &bm);
                             let name = folder.display_name();
                             let total = folder.len();
-                            self.text_viewer.counterpart_image_count = counterpart_images;
-                            self.text_viewer.set_container(
-                                Arc::new(folder),
-                                target,
-                                restore_pos,
-                                enc_pref,
-                            );
-                            self.mode = AppMode::TextViewer;
-                            self.last_viewer_was_text = true;
-                            self.update_window_title();
-                            self.show_toast(format!(
-                                "Resumed: {name} [{}/{}] ({:.1}%)",
-                                target + 1,
-                                total,
-                                self.text_viewer.progress_percent()
-                            ));
+                            match resolve_bookmark_target(&folder, &bm) {
+                                BookmarkResolveOutcome::Matched {
+                                    index: target,
+                                    pos: restore_pos,
+                                    ..
+                                } => {
+                                    self.record_current_auto_bookmark();
+                                    self.text_viewer.counterpart_image_count = counterpart_images;
+                                    self.text_viewer.set_container(
+                                        Arc::new(folder),
+                                        target,
+                                        restore_pos,
+                                        enc_pref,
+                                    );
+                                    self.mode = AppMode::TextViewer;
+                                    self.last_viewer_kind = LastViewerKind::Text;
+                                    self.update_window_title();
+                                    self.show_toast(format!(
+                                        "Resumed: {name} [{}/{}] ({:.1}%)",
+                                        target + 1,
+                                        total,
+                                        self.text_viewer.progress_percent()
+                                    ));
+                                }
+                                BookmarkResolveOutcome::ArchiveReplaced
+                                | BookmarkResolveOutcome::AmbiguousOrMissing { .. } => {
+                                    self.pending_archive_picker = Some(PendingArchivePicker {
+                                        container: Arc::new(folder),
+                                        is_text: true,
+                                        counterpart_count: counterpart_images,
+                                        title: format!("{name} — 회차 선택 ({})", bm.entry_name),
+                                    });
+                                    self.image_list.open_at(0);
+                                    self.show_toast(format!(
+                                        "원래 회차 '{}'을(를) 찾을 수 없습니다 — 목록에서 선택하세요",
+                                        bm.entry_name
+                                    ));
+                                }
+                            }
                         }
                         Err(err) => self.show_toast(format!("Cannot resume text folder: {err}")),
                     }
@@ -1137,14 +1625,61 @@ impl KkulPixApp {
                         )
                         .map(|t| t.len())
                         .unwrap_or(0);
-                        let (target, _, _) = resolve_bookmark_target(&archive, &bm);
                         let name = archive.display_name();
                         let total = archive.len();
-                        self.mode = AppMode::Viewer;
-                        self.last_viewer_was_text = false;
-                        self.image_counterpart_text_count = counterpart_texts;
-                        self.set_container(Arc::new(archive), target, false);
-                        self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
+                        match resolve_bookmark_target(&archive, &bm) {
+                            BookmarkResolveOutcome::Matched {
+                                index: target,
+                                upgraded_entry_id,
+                                ..
+                            } => {
+                                if let Some(ref new_id) = upgraded_entry_id
+                                    && self.bookmarks.upgrade_legacy_entry_id(
+                                        &bm.container_path,
+                                        false,
+                                        &bm.entry_name,
+                                        new_id,
+                                    )
+                                {
+                                    let _ = self.bookmarks.save();
+                                }
+                                self.mode = AppMode::Viewer;
+                                self.last_viewer_kind = LastViewerKind::Image;
+                                self.image_counterpart_text_count = counterpart_texts;
+                                self.set_container(Arc::new(archive), target, false);
+                                self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
+                            }
+                            BookmarkResolveOutcome::ArchiveReplaced => {
+                                self.mode = AppMode::Viewer;
+                                self.last_viewer_kind = LastViewerKind::Image;
+                                self.image_counterpart_text_count = counterpart_texts;
+                                self.set_container(Arc::new(archive), 0, false);
+                                self.show_toast(format!(
+                                    "{name}: 압축파일이 변경되어 첫 이미지부터 엽니다"
+                                ));
+                            }
+                            BookmarkResolveOutcome::AmbiguousOrMissing { candidate_count } => {
+                                let msg = if candidate_count > 1 {
+                                    format!(
+                                        "원래 이미지 '{}'의 후보가 {}개여서 확정할 수 없습니다 — 목록에서 선택하세요",
+                                        bm.entry_name, candidate_count
+                                    )
+                                } else {
+                                    format!(
+                                        "원래 이미지 '{}'을(를) 확인할 수 없습니다 — 목록에서 선택하세요",
+                                        bm.entry_name
+                                    )
+                                };
+                                self.pending_archive_picker = Some(PendingArchivePicker {
+                                    container: Arc::new(archive),
+                                    is_text: false,
+                                    counterpart_count: counterpart_texts,
+                                    title: format!("{name} — 이미지 선택 ({})", bm.entry_name),
+                                });
+                                self.image_list.open_at(0);
+                                self.show_toast(msg);
+                            }
+                        }
                     }
                     Err(err) => {
                         self.show_toast(format!("Cannot resume archive: {err}"));
@@ -1164,7 +1699,7 @@ impl KkulPixApp {
                     let name = folder.display_name();
                     let total = folder.len();
                     self.mode = AppMode::Viewer;
-                    self.last_viewer_was_text = false;
+                    self.last_viewer_kind = LastViewerKind::Image;
                     self.image_counterpart_text_count = counterpart_texts;
                     self.set_container(Arc::new(folder), target, false);
                     self.show_toast(format!("Resumed: {name} [{}/{}]", target + 1, total));
@@ -1257,8 +1792,32 @@ impl KkulPixApp {
                 self.update_window_title();
                 self.request_redraw();
             }
+            AppMode::PdfViewer => {
+                self.record_current_auto_bookmark();
+                self.sync_native_pdf_visibility(None);
+                if let Some(ref info) = self.pdf_viewer.doc_info
+                    && let Some(parent) = info.path.parent()
+                {
+                    self.browser
+                        .navigate_to(parent.to_path_buf(), Some(&info.path));
+                } else if let Some(ref prompt) = self.pdf_viewer.locked_prompt
+                    && let Some(parent) = prompt.path.parent()
+                {
+                    self.browser
+                        .navigate_to(parent.to_path_buf(), Some(&prompt.path));
+                }
+                self.mode = AppMode::Browser;
+                self.update_window_title();
+                self.request_redraw();
+            }
             AppMode::Browser => {
-                if self.last_viewer_was_text && self.text_viewer.has_document() {
+                if self.last_viewer_kind == LastViewerKind::Pdf && self.pdf_viewer.has_document() {
+                    self.mode = AppMode::PdfViewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.last_viewer_kind == LastViewerKind::Text
+                    && self.text_viewer.has_document()
+                {
                     self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
@@ -1270,10 +1829,15 @@ impl KkulPixApp {
                     self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
+                } else if self.pdf_viewer.has_document() {
+                    self.mode = AppMode::PdfViewer;
+                    self.update_window_title();
+                    self.request_redraw();
                 } else if let Some(act) = self.browser.activate_selected() {
                     match act {
                         BrowserAction::OpenImage(img_path) => self.open_image_file(img_path),
                         BrowserAction::OpenText(txt_path) => self.open_text_file(txt_path),
+                        BrowserAction::OpenPdf(pdf_path) => self.open_pdf_file(pdf_path, None),
                         BrowserAction::OpenArchive(arc_path) => self.open_archive_file(arc_path),
                         _ => {}
                     }
@@ -1286,12 +1850,17 @@ impl KkulPixApp {
         if event.state != ElementState::Pressed {
             return;
         }
-        let active_container = match self.mode {
-            AppMode::TextViewer => self.text_viewer.container.as_ref(),
-            _ => self.container.as_ref(),
+        let active_container = if let Some(ref pending) = self.pending_archive_picker {
+            Some(&pending.container)
+        } else {
+            match self.mode {
+                AppMode::TextViewer => self.text_viewer.container.as_ref(),
+                _ => self.container.as_ref(),
+            }
         };
         let Some(container) = active_container else {
             self.image_list.close();
+            self.pending_archive_picker = None;
             return;
         };
         let entries = container.entries();
@@ -1299,12 +1868,33 @@ impl KkulPixApp {
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 self.image_list.close();
+                self.pending_archive_picker = None;
                 self.request_redraw();
             }
             Key::Named(NamedKey::Enter) => {
                 let target = self.image_list.selected_index;
                 self.image_list.close();
-                if self.mode == AppMode::TextViewer {
+                if let Some(pending) = self.pending_archive_picker.take() {
+                    let clamped = target.min(pending.container.len().saturating_sub(1));
+                    if pending.is_text {
+                        let enc = self.config.text_viewer.encoding;
+                        self.text_viewer.counterpart_image_count = pending.counterpart_count;
+                        self.text_viewer.set_container(
+                            pending.container,
+                            clamped,
+                            TextPosition::default(),
+                            enc,
+                        );
+                        self.mode = AppMode::TextViewer;
+                        self.last_viewer_kind = LastViewerKind::Text;
+                        self.update_window_title();
+                    } else {
+                        self.mode = AppMode::Viewer;
+                        self.last_viewer_kind = LastViewerKind::Image;
+                        self.image_counterpart_text_count = pending.counterpart_count;
+                        self.set_container(pending.container, clamped, false);
+                    }
+                } else if self.mode == AppMode::TextViewer {
                     let enc = self.config.text_viewer.encoding;
                     if self.text_viewer.go_to_chapter(target, TextPosition::default(), enc) {
                         self.record_current_auto_bookmark();
@@ -1641,6 +2231,7 @@ impl KkulPixApp {
                 match self.browser.activate_selected() {
                     Some(BrowserAction::OpenImage(img_path)) => self.open_image_file(img_path),
                     Some(BrowserAction::OpenText(txt_path)) => self.open_text_file(txt_path),
+                    Some(BrowserAction::OpenPdf(pdf_path)) => self.open_pdf_file(pdf_path, None),
                     Some(BrowserAction::OpenArchive(arc_path)) => self.open_archive_file(arc_path),
                     _ => {
                         self.update_window_title();
@@ -1654,7 +2245,13 @@ impl KkulPixApp {
                 self.request_redraw();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.last_viewer_was_text && self.text_viewer.has_document() {
+                if self.last_viewer_kind == LastViewerKind::Pdf && self.pdf_viewer.has_document() {
+                    self.mode = AppMode::PdfViewer;
+                    self.update_window_title();
+                    self.request_redraw();
+                } else if self.last_viewer_kind == LastViewerKind::Text
+                    && self.text_viewer.has_document()
+                {
                     self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
@@ -1666,6 +2263,10 @@ impl KkulPixApp {
                     self.mode = AppMode::TextViewer;
                     self.update_window_title();
                     self.request_redraw();
+                } else if self.pdf_viewer.has_document() {
+                    self.mode = AppMode::PdfViewer;
+                    self.update_window_title();
+                    self.request_redraw();
                 } else {
                     self.persist_state_on_exit();
                     event_loop.exit();
@@ -1675,6 +2276,385 @@ impl KkulPixApp {
                 self.toggle_browser();
             }
             _ => {}
+        }
+    }
+
+    fn handle_pdf_viewer_key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let cmd = self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+
+        if let Key::Character(ref s) = event.logical_key {
+            match s.to_ascii_lowercase().as_str() {
+                "q" | "w" if cmd => {
+                    self.persist_state_on_exit();
+                    event_loop.exit();
+                    return;
+                }
+                "o" if cmd => {
+                    if let Some(path) = hv_platform_macos::open_image_dialog() {
+                        self.open_path(path);
+                    }
+                    return;
+                }
+                "f" if cmd => {
+                    self.pdf_viewer.open_search_bar();
+                    if let Some(ref pdf) = self.native_pdf {
+                        pdf.focus_host_view();
+                    }
+                    self.request_redraw();
+                    return;
+                }
+                "g" if cmd && self.pdf_viewer.show_search => {
+                    if shift {
+                        self.handle_pdf_viewer_action(PdfViewerAction::PrevMatch, event_loop);
+                    } else {
+                        self.handle_pdf_viewer_action(PdfViewerAction::NextMatch, event_loop);
+                    }
+                    return;
+                }
+                "=" | "+" if cmd => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::ZoomIn, event_loop);
+                    return;
+                }
+                "-" if cmd => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::ZoomOut, event_loop);
+                    return;
+                }
+                "0" if cmd => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::ResetZoom, event_loop);
+                    return;
+                }
+                "c" if cmd && !self.pdf_viewer.is_text_input_active() => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::CopySelection, event_loop);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Let egui TextEdit consume typing while entering password, search query, or page number
+        if self.pdf_viewer.is_text_input_active() {
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                if self.pdf_viewer.locked_prompt.is_some() {
+                    self.handle_pdf_viewer_action(PdfViewerAction::CancelPassword, event_loop);
+                } else if self.pdf_viewer.show_search {
+                    self.pdf_viewer.show_search = false;
+                    self.handle_pdf_viewer_action(PdfViewerAction::CancelSearch, event_loop);
+                    self.handle_pdf_viewer_action(PdfViewerAction::FocusPdfView, event_loop);
+                }
+                self.request_redraw();
+            }
+            return;
+        }
+
+        if let Key::Character(ref s) = event.logical_key {
+            match s.to_ascii_lowercase().as_str() {
+                "f" if !cmd => {
+                    self.toggle_browser();
+                    return;
+                }
+                "b" if !cmd => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::AddBookmark, event_loop);
+                    return;
+                }
+                "m" if !cmd => {
+                    self.handle_pdf_viewer_action(PdfViewerAction::ToggleDisplayMode, event_loop);
+                    return;
+                }
+                "h" if !cmd => {
+                    self.pdf_viewer.ui_hidden = !self.pdf_viewer.ui_hidden;
+                    self.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::F3) => {
+                self.bookmarks_panel.open = !self.bookmarks_panel.open;
+                if self.bookmarks_panel.open {
+                    self.sync_native_pdf_visibility(None);
+                }
+                self.request_redraw();
+            }
+            Key::Named(NamedKey::Escape) => {
+                if self.pdf_viewer.show_search {
+                    self.pdf_viewer.show_search = false;
+                    self.handle_pdf_viewer_action(PdfViewerAction::CancelSearch, event_loop);
+                    self.handle_pdf_viewer_action(PdfViewerAction::FocusPdfView, event_loop);
+                    self.request_redraw();
+                } else {
+                    self.toggle_browser();
+                }
+            }
+            Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
+                self.handle_pdf_viewer_action(PdfViewerAction::NextPage, event_loop);
+            }
+            Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp | NamedKey::Backspace) => {
+                self.handle_pdf_viewer_action(PdfViewerAction::PrevPage, event_loop);
+            }
+            Key::Named(NamedKey::Home) => {
+                self.handle_pdf_viewer_action(PdfViewerAction::FirstPage, event_loop);
+            }
+            Key::Named(NamedKey::End) => {
+                self.handle_pdf_viewer_action(PdfViewerAction::LastPage, event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pdf_viewer_action(
+        &mut self,
+        action: PdfViewerAction,
+        _event_loop: &ActiveEventLoop,
+    ) {
+        match action {
+            PdfViewerAction::OpenBrowser => self.toggle_browser(),
+            PdfViewerAction::OpenFileDialog => {
+                if let Some(path) = hv_platform_macos::open_image_dialog() {
+                    self.open_path(path);
+                }
+            }
+            PdfViewerAction::PrevPage => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.prev_page();
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark_throttled();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::NextPage => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.next_page();
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark_throttled();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::FirstPage => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.first_page();
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark_throttled();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::LastPage => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.last_page();
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark_throttled();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::GoToPage(idx) => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.go_to_page(idx);
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::GoToDestination(dest) => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.go_to_destination(dest);
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                }
+                self.record_current_auto_bookmark();
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::ToggleDisplayMode => {
+                self.config.pdf_viewer.display_mode = match self.config.pdf_viewer.display_mode {
+                    PdfDisplayMode::ContinuousScroll => PdfDisplayMode::Paged,
+                    PdfDisplayMode::Paged => PdfDisplayMode::ContinuousScroll,
+                };
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.set_display_mode(self.config.pdf_viewer.display_mode);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
+                }
+                let _ = self.config.save();
+                self.show_toast(format!(
+                    "PDF 표시 방식: {}",
+                    self.config.pdf_viewer.display_mode.label_ko()
+                ));
+            }
+            PdfViewerAction::SetFitMode(mode) => {
+                self.config.pdf_viewer.fit_mode = mode;
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.set_fit_mode(mode, self.config.pdf_viewer.zoom_scale);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
+                }
+                let _ = self.config.save();
+                self.show_toast(format!("PDF 확대: {}", mode.label_ko()));
+            }
+            PdfViewerAction::ZoomIn => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    let s = pdf.zoom_by(1.15);
+                    self.config.pdf_viewer.fit_mode = PdfFitMode::CustomZoom;
+                    self.config.pdf_viewer.zoom_scale = s;
+                    self.pdf_viewer.current_scale = s;
+                }
+                let _ = self.config.save();
+                self.request_redraw();
+            }
+            PdfViewerAction::ZoomOut => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    let s = pdf.zoom_by(1.0 / 1.15);
+                    self.config.pdf_viewer.fit_mode = PdfFitMode::CustomZoom;
+                    self.config.pdf_viewer.zoom_scale = s;
+                    self.pdf_viewer.current_scale = s;
+                }
+                let _ = self.config.save();
+                self.request_redraw();
+            }
+            PdfViewerAction::ResetZoom => {
+                self.config.pdf_viewer.fit_mode = PdfFitMode::FitPage;
+                self.config.pdf_viewer.zoom_scale = 1.0;
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.set_fit_mode(PdfFitMode::FitPage, 1.0);
+                    self.pdf_viewer.current_scale = pdf.scale_factor();
+                }
+                let _ = self.config.save();
+                self.show_toast("PDF 확대: 페이지 맞춤");
+            }
+            PdfViewerAction::StartSearch(query) => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.start_async_search(&query);
+                    self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
+                }
+                self.request_redraw();
+            }
+            PdfViewerAction::CancelSearch => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.cancel_search();
+                    self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
+                }
+                self.request_redraw();
+            }
+            PdfViewerAction::NextMatch => {
+                let total = self.pdf_viewer.search_snapshot.matches.len();
+                if total > 0 {
+                    let next = self
+                        .pdf_viewer
+                        .search_snapshot
+                        .current_match
+                        .map(|i| (i + 1) % total)
+                        .unwrap_or(0);
+                    self.handle_pdf_viewer_action(PdfViewerAction::SelectMatch(next), _event_loop);
+                }
+            }
+            PdfViewerAction::PrevMatch => {
+                let total = self.pdf_viewer.search_snapshot.matches.len();
+                if total > 0 {
+                    let prev = self
+                        .pdf_viewer
+                        .search_snapshot
+                        .current_match
+                        .map(|i| (i + total - 1) % total)
+                        .unwrap_or(total - 1);
+                    self.handle_pdf_viewer_action(PdfViewerAction::SelectMatch(prev), _event_loop);
+                }
+            }
+            PdfViewerAction::SelectMatch(idx) => {
+                if let Some(ref mut pdf) = self.native_pdf
+                    && pdf.go_to_search_match(idx)
+                {
+                    self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
+                    let p = pdf.current_page_index();
+                    self.pdf_viewer.sync_page(p);
+                    self.update_window_title();
+                }
+                self.request_redraw();
+            }
+            PdfViewerAction::CopySelection => {
+                let copied = self
+                    .native_pdf
+                    .as_ref()
+                    .is_some_and(|pdf| pdf.copy_selection());
+                if copied {
+                    self.show_toast("선택한 텍스트를 복사했습니다");
+                } else {
+                    self.show_toast("이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다");
+                }
+            }
+            PdfViewerAction::SubmitPassword(password) => {
+                let res = match self.native_pdf.as_mut() {
+                    Some(pdf) => pdf.unlock_with_password(&password),
+                    None => Err("PDF 뷰어 초기화에 실패했습니다".to_string()),
+                };
+                match res {
+                    Ok(info) => {
+                        let dest = self.pending_pdf_restore_dest.take();
+                        let has_xy = dest.is_some();
+                        self.finish_opening_pdf(info, dest, has_xy);
+                    }
+                    Err(err_msg) => {
+                        if let Some(ref mut prompt) = self.pdf_viewer.locked_prompt {
+                            prompt.error_message = Some(err_msg);
+                            prompt.request_focus = true;
+                        }
+                        self.request_redraw();
+                    }
+                }
+            }
+            PdfViewerAction::CancelPassword => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    pdf.cancel_locked_prompt();
+                }
+                self.pending_pdf_restore_dest = None;
+                self.pdf_viewer.locked_prompt = None;
+                self.mode = AppMode::Browser;
+                self.update_window_title();
+                self.request_redraw();
+            }
+            PdfViewerAction::AddBookmark => {
+                if let Some(bm) = self.build_pdf_bookmark_entry() {
+                    let msg = format!(
+                        "PDF 북마크 저장: {} [p. {}/{}]",
+                        bm.display_name,
+                        bm.page_index + 1,
+                        bm.total_pages
+                    );
+                    self.bookmarks.add_manual_bookmark(bm);
+                    let _ = self.bookmarks.save();
+                    self.show_toast(msg);
+                }
+            }
+            PdfViewerAction::OpenBookmarks => {
+                self.bookmarks_panel.open = true;
+                self.sync_native_pdf_visibility(None);
+                self.request_redraw();
+            }
+            PdfViewerAction::CycleCjkFont => {
+                let next = self.config.cjk_font_preference.next();
+                self.apply_cjk_font_preference(next);
+            }
+            PdfViewerAction::FocusHostView => {
+                if let Some(ref pdf) = self.native_pdf {
+                    pdf.focus_host_view();
+                }
+            }
+            PdfViewerAction::FocusPdfView => {
+                if let Some(ref pdf) = self.native_pdf {
+                    pdf.focus_pdf_view();
+                }
+            }
         }
     }
 
@@ -2018,6 +2998,21 @@ impl KkulPixApp {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| self.browser.current_dir.display().to_string());
             window.set_title(&format!("{folder_name} — KkulPix"));
+            return;
+        }
+        if self.mode == AppMode::PdfViewer {
+            if let Some(ref info) = self.pdf_viewer.doc_info {
+                window.set_title(&format!(
+                    "[{}/{}] {} — PDF — KkulPix",
+                    self.pdf_viewer.current_page + 1,
+                    info.page_count,
+                    info.title
+                ));
+            } else if let Some(ref prompt) = self.pdf_viewer.locked_prompt {
+                window.set_title(&format!("🔒 {} — PDF — KkulPix", prompt.display_name));
+            } else {
+                window.set_title("PDF Viewer — KkulPix");
+            }
             return;
         }
         if self.mode == AppMode::TextViewer {
@@ -2817,16 +3812,30 @@ impl KkulPixApp {
         let mut ui_action: Option<AppAction> = None;
         let mut browser_action: Option<BrowserAction> = None;
         let mut text_actions: Vec<TextViewerAction> = Vec::new();
+        let mut pdf_actions: Vec<PdfViewerAction> = Vec::new();
+        let mut pdf_canvas_rect: Option<egui::Rect> = None;
         let mut image_list_action: Option<ImageListAction> = None;
         let mut bookmark_action: Option<BookmarkPanelAction> = None;
 
         let egui_output = match self.mode {
             AppMode::Browser => {
                 let prev_dir = self.browser.current_dir.clone();
-                let has_active_viewer = self.container.is_some() || self.text_viewer.has_document();
+                let has_active_viewer = self.container.is_some()
+                    || self.text_viewer.has_document()
+                    || self.pdf_viewer.has_document();
                 let toast_ref = self.toast.as_ref();
+                let pending_picker = self.pending_archive_picker.as_ref();
                 let out = self.egui_ctx.run_ui(raw_input, |ui| {
                     browser_action = self.browser.show(ui, has_active_viewer);
+                    if let Some(pending) = pending_picker {
+                        image_list_action = self.image_list.show(
+                            ui.ctx(),
+                            &pending.title,
+                            pending.container.kind(),
+                            pending.container.entries(),
+                            0,
+                        );
+                    }
                     bookmark_action = self.bookmarks_panel.show(ui.ctx(), &self.bookmarks);
 
                     // Show toast notifications in File Manager mode too
@@ -2865,14 +3874,24 @@ impl KkulPixApp {
                 let toast_ref = self.toast.as_ref();
                 let text_cfg = &mut self.config.text_viewer;
                 let zip_enc = self.config.archive_filename_encoding;
+                let cjk_pref = self.config.cjk_font_preference;
                 let text_viewer = &mut self.text_viewer;
                 let image_list = &mut self.image_list;
+                let pending_picker = self.pending_archive_picker.as_ref();
                 let bookmarks_panel = &mut self.bookmarks_panel;
                 let bookmarks = &self.bookmarks;
 
                 self.egui_ctx.run_ui(raw_input, |ui| {
-                    text_actions = text_viewer.show(ui, text_cfg, zip_enc);
-                    if let Some(ref tc) = text_viewer.container {
+                    text_actions = text_viewer.show(ui, text_cfg, zip_enc, cjk_pref);
+                    if let Some(pending) = pending_picker {
+                        image_list_action = image_list.show(
+                            ui.ctx(),
+                            &pending.title,
+                            pending.container.kind(),
+                            pending.container.entries(),
+                            0,
+                        );
+                    } else if let Some(ref tc) = text_viewer.container {
                         let cname = tc.display_name();
                         image_list_action = image_list.show(
                             ui.ctx(),
@@ -2894,6 +3913,47 @@ impl KkulPixApp {
                             .show(ui.ctx(), |ui| {
                                 egui::Frame::new()
                                     .fill(egui::Color32::from_rgba_unmultiplied(20, 22, 28, 240))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        egui::Color32::from_rgb(84, 90, 110),
+                                    ))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(14, 7))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&toast.text)
+                                                .color(egui::Color32::WHITE)
+                                                .size(12.5),
+                                        );
+                                    });
+                            });
+                    }
+                })
+            }
+            AppMode::PdfViewer => {
+                let toast_ref = self.toast.as_ref();
+                let pdf_cfg = &mut self.config.pdf_viewer;
+                let cjk_pref = self.config.cjk_font_preference;
+                let pdf_viewer = &mut self.pdf_viewer;
+                let bookmarks_panel = &mut self.bookmarks_panel;
+                let bookmarks = &self.bookmarks;
+
+                self.egui_ctx.run_ui(raw_input, |ui| {
+                    let (canvas_r, acts) = pdf_viewer.show(ui, pdf_cfg, cjk_pref);
+                    pdf_canvas_rect = canvas_r;
+                    pdf_actions = acts;
+                    bookmark_action = bookmarks_panel.show(ui.ctx(), bookmarks);
+
+                    if let Some(toast) = toast_ref
+                        && Instant::now() < toast.expires_at
+                    {
+                        egui::Area::new(egui::Id::unique("pdf_toast_overlay"))
+                            .anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::new(0.0, -52.0))
+                            .order(egui::Order::Tooltip)
+                            .interactable(false)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(20, 22, 28, 244))
                                     .stroke(egui::Stroke::new(
                                         1.0,
                                         egui::Color32::from_rgb(84, 90, 110),
@@ -2966,7 +4026,15 @@ impl KkulPixApp {
 
                 self.egui_ctx.run_ui(raw_input, |ui| {
                     ui_action = build_overlay_ui(ui, &overlay_info);
-                    if let Some(ref name) = container_name {
+                    if let Some(ref pending) = self.pending_archive_picker {
+                        image_list_action = self.image_list.show(
+                            ui.ctx(),
+                            &pending.title,
+                            pending.container.kind(),
+                            pending.container.entries(),
+                            0,
+                        );
+                    } else if let Some(ref name) = container_name {
                         image_list_action = self.image_list.show(
                             ui.ctx(),
                             name,
@@ -2983,6 +4051,9 @@ impl KkulPixApp {
         if let Some(ref mut egui_state) = self.egui_state {
             egui_state.handle_platform_output(&window, egui_output.platform_output.clone());
         }
+
+        // Sync embedded native macOS PDFView visibility & exact logical frame
+        self.sync_native_pdf_visibility(pdf_canvas_rect);
 
         let draw_layout = if self.mode == AppMode::Viewer {
             if self.view_state.layout_mode.is_webtoon() {
@@ -3086,6 +4157,9 @@ impl KkulPixApp {
                 TextViewerAction::ArchiveFilenameEncodingChanged(next_enc) => {
                     self.apply_archive_filename_encoding(next_enc);
                 }
+                TextViewerAction::CjkFontPreferenceChanged(pref) => {
+                    self.apply_cjk_font_preference(pref);
+                }
                 TextViewerAction::PositionChanged => {
                     self.record_current_auto_bookmark_throttled();
                     self.update_window_title();
@@ -3094,10 +4168,14 @@ impl KkulPixApp {
                 TextViewerAction::Toast(msg) => self.show_toast(msg),
             }
         }
+        for p_act in pdf_actions {
+            self.handle_pdf_viewer_action(p_act, event_loop);
+        }
         if let Some(b_act) = browser_action {
             match b_act {
                 BrowserAction::OpenImage(path) => self.open_image_file(path),
                 BrowserAction::OpenText(path) => self.open_text_file(path),
+                BrowserAction::OpenPdf(path) => self.open_pdf_file(path, None),
                 BrowserAction::OpenArchive(path) => self.open_archive_file(path),
                 BrowserAction::CloseToViewer => self.toggle_browser(),
                 BrowserAction::OpenNativeDialog => {
@@ -3114,7 +4192,31 @@ impl KkulPixApp {
             match list_act {
                 ImageListAction::JumpTo(idx) => {
                     self.image_list.close();
-                    if self.mode == AppMode::TextViewer {
+                    if let Some(pending) = self.pending_archive_picker.take() {
+                        // User explicitly picked a chapter/image for an ambiguous/missing legacy bookmark:
+                        // start at TextPosition::default() (NEVER apply old bookmark's offset!).
+                        let clamped = idx.min(pending.container.len().saturating_sub(1));
+                        if pending.is_text {
+                            let enc = self.config.text_viewer.encoding;
+                            self.text_viewer.counterpart_image_count = pending.counterpart_count;
+                            self.text_viewer.set_container(
+                                pending.container,
+                                clamped,
+                                TextPosition::default(),
+                                enc,
+                            );
+                            self.mode = AppMode::TextViewer;
+                            self.last_viewer_kind = LastViewerKind::Text;
+                            self.update_window_title();
+                            self.request_redraw();
+                        } else {
+                            self.mode = AppMode::Viewer;
+                            self.last_viewer_kind = LastViewerKind::Image;
+                            self.image_counterpart_text_count = pending.counterpart_count;
+                            self.set_container(pending.container, clamped, false);
+                            self.request_redraw();
+                        }
+                    } else if self.mode == AppMode::TextViewer {
                         let enc = self.config.text_viewer.encoding;
                         if self
                             .text_viewer
@@ -3130,6 +4232,7 @@ impl KkulPixApp {
                 }
                 ImageListAction::Close => {
                     self.image_list.close();
+                    self.pending_archive_picker = None;
                     self.request_redraw();
                 }
             }
@@ -3188,9 +4291,18 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
             None,
         );
 
+        let pdf_proxy = self.proxy.clone();
+        let native_pdf = NativePdfController::new_attached(
+            window.as_ref(),
+            Arc::new(move || {
+                let _ = pdf_proxy.send_event(UserEvent::PdfUpdate);
+            }),
+        );
+
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
+        self.native_pdf = native_pdf;
         self.sync_monitor_color_profile(false);
 
         if let Some(path) = self.initial_path.take() {
@@ -3248,6 +4360,39 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                     .on_thumbnail_ready(&self.egui_ctx, generation, path, width, height, rgba);
                 if self.mode == AppMode::Browser {
                     self.request_redraw();
+                }
+            }
+            UserEvent::PdfUpdate => {
+                if let Some(ref mut pdf) = self.native_pdf {
+                    let prev_matches = self.pdf_viewer.search_snapshot.matches.len();
+                    let snap = pdf.poll_search_snapshot();
+                    let had_current = snap.current_match.is_some();
+                    self.pdf_viewer.search_snapshot = snap;
+                    // Auto-focus the first match as soon as async search finds one
+                    if prev_matches == 0
+                        && !had_current
+                        && !self.pdf_viewer.search_snapshot.matches.is_empty()
+                        && pdf.go_to_search_match(0)
+                    {
+                        self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
+                    }
+                    if pdf.take_page_changed_flag() {
+                        let p = pdf.current_page_index();
+                        self.pdf_viewer.sync_page(p);
+                        self.pdf_viewer.current_scale = pdf.scale_factor();
+                        self.record_current_auto_bookmark_throttled();
+                        self.update_window_title();
+                    }
+                }
+                if self.mode == AppMode::PdfViewer {
+                    self.request_redraw();
+                }
+            }
+            UserEvent::OpenFile(path) => {
+                if self.window.is_some() {
+                    self.open_path(path);
+                } else {
+                    self.initial_path = Some(path);
                 }
             }
         }
@@ -3316,14 +4461,14 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                         self.bookmarks_panel.open = false;
                         self.request_redraw();
                     }
-                } else if matches!(self.mode, AppMode::Viewer | AppMode::TextViewer)
-                    && self.image_list.open
-                {
+                } else if self.image_list.open {
                     self.handle_image_list_key_event(&event);
                 } else if self.mode == AppMode::Browser {
                     self.handle_browser_key_event(&event, event_loop);
                 } else if self.mode == AppMode::TextViewer {
                     self.handle_text_viewer_key_event(&event, event_loop);
+                } else if self.mode == AppMode::PdfViewer {
+                    self.handle_pdf_viewer_key_event(&event, event_loop);
                 } else if let Some(action) = map_key_event(&event, self.modifiers) {
                     self.handle_action(action, event_loop);
                 }
@@ -3355,7 +4500,10 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 self.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if matches!(self.mode, AppMode::Browser | AppMode::TextViewer)
+                if matches!(
+                    self.mode,
+                    AppMode::Browser | AppMode::TextViewer | AppMode::PdfViewer
+                )
                     || self.image_list.open
                     || self.bookmarks_panel.open
                     || egui_consumed
@@ -3398,7 +4546,7 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.mode == AppMode::Browser
+                if matches!(self.mode, AppMode::Browser | AppMode::PdfViewer)
                     || self.image_list.open
                     || self.bookmarks_panel.open
                 {
@@ -3502,7 +4650,10 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if matches!(self.mode, AppMode::Browser | AppMode::TextViewer)
+                if matches!(
+                    self.mode,
+                    AppMode::Browser | AppMode::TextViewer | AppMode::PdfViewer
+                )
                     || self.image_list.open
                     || self.bookmarks_panel.open
                     || egui_consumed
@@ -3727,6 +4878,10 @@ mod tests {
             text_row_offset: saved_pos.row_offset,
             text_char_offset: saved_pos.char_offset,
             entry_id: txt_cp949.stable_entry_id(ga_idx).map(str::to_owned),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         };
 
         let img_cp949 = ArchiveContainer::open_with_filename_encoding(
@@ -3753,6 +4908,10 @@ mod tests {
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: img_cp949.stable_entry_id(ga_img_idx).map(str::to_owned),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         };
 
         // 1. Cycle Auto -> CP949 -> CP437 -> Auto: both live reopen AND bookmark restore stay on `가.txt` & `가.png`!
@@ -3780,10 +4939,18 @@ mod tests {
             cur_txt_id = t.stable_entry_id(reopen_idx).map(str::to_owned);
             cur_txt_name = Some(t.entries()[reopen_idx].name.clone());
 
-            let (bm_idx, bm_pos, bm_matched) = resolve_bookmark_target(&t, &txt_bm);
-            assert!(bm_matched);
-            assert_eq!(bm_pos, saved_pos);
-            assert_eq!(t.read_bytes(bm_idx).unwrap().as_ref(), b"GA-NOVEL-BODY");
+            match resolve_bookmark_target(&t, &txt_bm) {
+                BookmarkResolveOutcome::Matched {
+                    index: bm_idx,
+                    pos: bm_pos,
+                    upgraded_entry_id,
+                } => {
+                    assert!(upgraded_entry_id.is_none());
+                    assert_eq!(bm_pos, saved_pos);
+                    assert_eq!(t.read_bytes(bm_idx).unwrap().as_ref(), b"GA-NOVEL-BODY");
+                }
+                other => panic!("expected Matched for text bookmark under {enc:?}, got {other:?}"),
+            }
 
             let im = ArchiveContainer::open_with_filename_encoding(&zip_path, enc).unwrap();
             let (im_idx, _, im_matched) = resolve_reopened_entry_target(
@@ -3797,10 +4964,123 @@ mod tests {
             cur_img_id = im.stable_entry_id(im_idx).map(str::to_owned);
             cur_img_name = Some(im.entries()[im_idx].name.clone());
 
-            let (ibm_idx, _, ibm_matched) = resolve_bookmark_target(&im, &img_bm);
-            assert!(ibm_matched);
-            assert_eq!(im.read_bytes(ibm_idx).unwrap().as_ref(), b"GA-IMAGE-BYTES");
+            match resolve_bookmark_target(&im, &img_bm) {
+                BookmarkResolveOutcome::Matched {
+                    index: ibm_idx,
+                    upgraded_entry_id,
+                    ..
+                } => {
+                    assert!(upgraded_entry_id.is_none());
+                    assert_eq!(im.read_bytes(ibm_idx).unwrap().as_ref(), b"GA-IMAGE-BYTES");
+                }
+                other => panic!("expected Matched for image bookmark under {enc:?}, got {other:?}"),
+            }
         }
+
+        // 1b. Legacy bookmarks WITHOUT `entry_id` (`가.txt` & `가.png` loaded from old TOML)
+        // MUST resolve unambiguously to `GA-NOVEL-BODY` / `GA-IMAGE-BYTES` across Auto, CP949,
+        // AND CP437, returning `upgraded_entry_id = Some(...)` so the store upgrades cleanly!
+        let mut legacy_store = BookmarkStore::default();
+        let legacy_txt_bm = BookmarkEntry {
+            entry_id: None,
+            ..txt_bm.clone()
+        };
+        let legacy_img_bm = BookmarkEntry {
+            entry_id: None,
+            ..img_bm.clone()
+        };
+        legacy_store.add_manual_bookmark(legacy_txt_bm.clone());
+        legacy_store.add_manual_bookmark(legacy_img_bm.clone());
+
+        for enc in [
+            ArchiveFilenameEncoding::Auto,
+            ArchiveFilenameEncoding::Cp949,
+            ArchiveFilenameEncoding::Cp437,
+        ] {
+            let t = ArchiveContainer::open_texts_with_filename_encoding(&zip_path, enc).unwrap();
+            match resolve_bookmark_target(&t, &legacy_txt_bm) {
+                BookmarkResolveOutcome::Matched {
+                    index,
+                    pos,
+                    upgraded_entry_id,
+                } => {
+                    assert_eq!(pos, saved_pos);
+                    assert_eq!(t.read_bytes(index).unwrap().as_ref(), b"GA-NOVEL-BODY");
+                    let upgraded = upgraded_entry_id.expect("legacy ZIP bookmark must report upgraded ID");
+                    assert_eq!(Some(upgraded.as_str()), txt_bm.entry_id.as_deref());
+                }
+                other => panic!("legacy text bookmark failed under {enc:?}: {other:?}"),
+            }
+
+            let im = ArchiveContainer::open_with_filename_encoding(&zip_path, enc).unwrap();
+            match resolve_bookmark_target(&im, &legacy_img_bm) {
+                BookmarkResolveOutcome::Matched {
+                    index,
+                    upgraded_entry_id,
+                    ..
+                } => {
+                    assert_eq!(im.read_bytes(index).unwrap().as_ref(), b"GA-IMAGE-BYTES");
+                    let upgraded = upgraded_entry_id.expect("legacy image ZIP bookmark must report upgraded ID");
+                    assert_eq!(Some(upgraded.as_str()), img_bm.entry_id.as_deref());
+                }
+                other => panic!("legacy image bookmark failed under {enc:?}: {other:?}"),
+            }
+        }
+
+        // Verify upgrading legacy entry_id updates the store in place while keeping both entries
+        assert!(legacy_store.upgrade_legacy_entry_id(
+            &zip_path,
+            true,
+            "가.txt",
+            txt_bm.entry_id.as_deref().unwrap()
+        ));
+        assert_eq!(legacy_store.bookmarks.len(), 2);
+        assert!(legacy_store.bookmarks.iter().any(|b| b.is_text && b.entry_id == txt_bm.entry_id));
+        assert!(legacy_store.bookmarks.iter().any(|b| !b.is_text && b.entry_id.is_none()));
+
+        // 1c. Missing or ambiguous legacy ZIP bookmark MUST return `AmbiguousOrMissing` (never
+        // jump to an arbitrary chapter or apply old offsets!)
+        let missing_legacy_bm = BookmarkEntry {
+            entry_name: "사라진회차.txt".to_string(),
+            entry_id: None,
+            ..txt_bm.clone()
+        };
+        let t_cp437 = ArchiveContainer::open_texts_with_filename_encoding(
+            &zip_path,
+            ArchiveFilenameEncoding::Cp437,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_bookmark_target(&t_cp437, &missing_legacy_bm),
+            BookmarkResolveOutcome::AmbiguousOrMissing { candidate_count: 0 }
+        );
+
+        // Ambiguous case: two distinct ZIP entries (`가.txt` UTF-8 + `가.txt` CP949) both match `"가.txt"`
+        let ambig_zip = std::env::temp_dir().join(format!("kkulpix_ambig_zip_{nanos}.zip"));
+        std::fs::write(
+            &ambig_zip,
+            build_zip(&[
+                ("가.txt".as_bytes(), b"UTF8-GA-BODY"),
+                (&ga_txt, b"CP949-GA-BODY"),
+            ]),
+        )
+        .unwrap();
+        let ambig_arc = ArchiveContainer::open_texts_with_filename_encoding(
+            &ambig_zip,
+            ArchiveFilenameEncoding::Cp437,
+        )
+        .unwrap();
+        let ambig_bm = BookmarkEntry {
+            container_path: ambig_zip.clone(),
+            entry_name: "가.txt".to_string(),
+            entry_id: None,
+            ..txt_bm.clone()
+        };
+        assert_eq!(
+            resolve_bookmark_target(&ambig_arc, &ambig_bm),
+            BookmarkResolveOutcome::AmbiguousOrMissing { candidate_count: 2 }
+        );
+        let _ = std::fs::remove_file(&ambig_zip);
 
         // 2. Replace the ZIP on disk with a DIFFERENT archive -> saved paragraph offset MUST NOT apply to another chapter!
         std::fs::write(
@@ -3812,13 +5092,9 @@ mod tests {
         )
         .unwrap();
         let replaced = ArchiveContainer::open_texts(&zip_path).unwrap();
-        let (rep_idx, rep_pos, rep_matched) = resolve_bookmark_target(&replaced, &txt_bm);
-        assert!(!rep_matched);
-        assert_eq!(rep_idx, 0);
         assert_eq!(
-            rep_pos,
-            TextPosition::default(),
-            "replaced archive must reset stale paragraph offset instead of applying it to a different chapter"
+            resolve_bookmark_target(&replaced, &txt_bm),
+            BookmarkResolveOutcome::ArchiveReplaced
         );
 
         // 3. Replace the ZIP with a DIFFERENT archive that has the EXACT SAME inner filename (`novel.txt`)!
@@ -3883,12 +5159,78 @@ mod tests {
 
         // 3b. Opening the OLD manual bookmark against the replaced `novel.txt` ZIP also resets offset!
         let new_arc = ArchiveContainer::open_texts(&same_name_zip).unwrap();
-        let (bm_idx, bm_pos, bm_matched) = resolve_bookmark_target(&new_arc, &old_bm);
-        assert!(!bm_matched);
-        assert_eq!(bm_idx, 0);
-        assert_eq!(bm_pos, TextPosition::default());
+        assert_eq!(
+            resolve_bookmark_target(&new_arc, &old_bm),
+            BookmarkResolveOutcome::ArchiveReplaced
+        );
 
         let _ = std::fs::remove_file(&same_name_zip);
         let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cjk_system_fonts_render_korean_japanese_and_chinese_without_missing_glyphs() {
+        let samples = [
+            ("ko", "한글 읽기 — 첫째 장, 읽던 곳"),
+            ("ja", "令和の日本語。縦書き、かな・カナ。"),
+            ("zh-Hans", "简体中文：汉字、阅读、龙。"),
+            ("zh-Hant", "繁體中文：漢字、閱讀、龍。"),
+        ];
+        let families = [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Name("text_sans".into()),
+            egui::FontFamily::Name("text_serif".into()),
+            egui::FontFamily::Name("text_mono".into()),
+        ];
+
+        for pref in [
+            CjkFontPreference::Korean,
+            CjkFontPreference::Japanese,
+            CjkFontPreference::SimplifiedChinese,
+            CjkFontPreference::TraditionalChinese,
+        ] {
+            let ctx = egui::Context::default();
+            configure_system_fonts(&ctx, pref);
+
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for fam in &families {
+                    let font_id = egui::FontId::new(18.0, fam.clone());
+                    let missing_galley = ui.painter().layout_no_wrap(
+                        "\u{10FFFD}".to_string(),
+                        font_id.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    let missing_uv = missing_galley.rows[0].glyphs[0].uv_rect;
+
+                    for (lang, text) in &samples {
+                        let galley = ui.painter().layout_no_wrap(
+                            (*text).to_string(),
+                            font_id.clone(),
+                            egui::Color32::WHITE,
+                        );
+                        assert!(
+                            !galley.rows.is_empty(),
+                            "empty layout for {lang} in {fam:?} ({pref:?})"
+                        );
+                        for glyph in &galley.rows[0].glyphs {
+                            if !glyph.chr.is_whitespace() {
+                                assert!(
+                                    glyph.advance_width > 0.0,
+                                    "zero-width glyph '{}' in {lang} / {fam:?} ({pref:?})",
+                                    glyph.chr
+                                );
+                                assert_ne!(
+                                    glyph.uv_rect, missing_uv,
+                                    "missing/tofu glyph '{}' (U+{:04X}) in {lang} / {fam:?} ({pref:?})",
+                                    glyph.chr, glyph.chr as u32
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 }

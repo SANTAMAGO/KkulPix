@@ -99,6 +99,13 @@ pub trait ImageContainer: Send + Sync {
         None
     }
 
+    /// Resolves a legacy bookmark entry name (without `stable_entry_id`) against all supported
+    /// filename interpretations of this container, returning unique `(display_index, stable_id)`
+    /// candidates deduplicated by `stable_id`.
+    fn find_legacy_entry_candidates(&self, _entry_name: &str) -> Vec<(usize, String)> {
+        Vec::new()
+    }
+
     fn len(&self) -> usize {
         self.entries().len()
     }

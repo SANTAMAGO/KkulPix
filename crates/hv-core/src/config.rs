@@ -137,6 +137,117 @@ impl ArchiveFilenameEncoding {
     }
 }
 
+/// Preferred CJK regional font priority for app UI (filenames, TOC, search, bookmarks) and TXT viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CjkFontPreference {
+    /// Korean primary (`ko` -> `ja` -> `zh-Hans` / `zh-Hant`).
+    #[default]
+    Korean,
+    /// Japanese primary (`ja` -> `ko` -> `zh-Hans` / `zh-Hant`).
+    Japanese,
+    /// Simplified Chinese primary (`zh-Hans` -> `zh-Hant` -> `ja` -> `ko`).
+    SimplifiedChinese,
+    /// Traditional Chinese primary (`zh-Hant` -> `zh-Hans` -> `ja` -> `ko`).
+    TraditionalChinese,
+}
+
+impl CjkFontPreference {
+    pub fn bcp47(self) -> &'static str {
+        match self {
+            Self::Korean => "ko",
+            Self::Japanese => "ja",
+            Self::SimplifiedChinese => "zh-Hans",
+            Self::TraditionalChinese => "zh-Hant",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Korean => "한국어 (ko)",
+            Self::Japanese => "日本語 (ja)",
+            Self::SimplifiedChinese => "简体中文 (zh-Hans)",
+            Self::TraditionalChinese => "繁體中文 (zh-Hant)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Korean => "KO",
+            Self::Japanese => "JA",
+            Self::SimplifiedChinese => "ZH-S",
+            Self::TraditionalChinese => "ZH-T",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Korean => Self::Japanese,
+            Self::Japanese => Self::SimplifiedChinese,
+            Self::SimplifiedChinese => Self::TraditionalChinese,
+            Self::TraditionalChinese => Self::Korean,
+        }
+    }
+}
+
+/// Page display layout for the built-in PDF viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PdfDisplayMode {
+    /// Continuous vertical scrolling across PDF pages.
+    #[default]
+    ContinuousScroll,
+    /// Single-page paged mode.
+    Paged,
+}
+
+impl PdfDisplayMode {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Paged => "페이지 넘김",
+            Self::ContinuousScroll => "연속 스크롤",
+        }
+    }
+}
+
+/// Zoom/fit mode for the built-in PDF viewer (independent of TXT viewer font size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PdfFitMode {
+    #[default]
+    FitPage,
+    FitWidth,
+    CustomZoom,
+}
+
+impl PdfFitMode {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::FitPage => "페이지 맞춤",
+            Self::FitWidth => "너비 맞춤",
+            Self::CustomZoom => "사용자 확대",
+        }
+    }
+}
+
+/// Persisted PDF viewer preferences (independent of TXT viewer settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdfViewerConfig {
+    pub display_mode: PdfDisplayMode,
+    pub fit_mode: PdfFitMode,
+    pub zoom_scale: f32,
+    pub show_toc: bool,
+}
+
+impl Default for PdfViewerConfig {
+    fn default() -> Self {
+        Self {
+            display_mode: PdfDisplayMode::ContinuousScroll,
+            fit_mode: PdfFitMode::FitPage,
+            zoom_scale: 1.0,
+            show_toc: false,
+        }
+    }
+}
+
 /// Persisted typography, layout, theme, and reading preferences for the text viewer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,7 +300,9 @@ pub struct AppConfig {
     pub window_width: u32,
     pub window_height: u32,
     pub archive_filename_encoding: ArchiveFilenameEncoding,
+    pub cjk_font_preference: CjkFontPreference,
     pub text_viewer: TextViewerConfig,
+    pub pdf_viewer: PdfViewerConfig,
 }
 
 impl Default for AppConfig {
@@ -211,7 +324,9 @@ impl Default for AppConfig {
             window_width: 1280,
             window_height: 840,
             archive_filename_encoding: ArchiveFilenameEncoding::Auto,
+            cjk_font_preference: CjkFontPreference::Korean,
             text_viewer: TextViewerConfig::default(),
+            pdf_viewer: PdfViewerConfig::default(),
         }
     }
 }
@@ -277,6 +392,11 @@ mod tests {
         cfg.text_viewer.theme = TextTheme::Sepia;
         cfg.text_viewer.encoding = TextEncodingPreference::Cp949;
         cfg.archive_filename_encoding = ArchiveFilenameEncoding::Cp437;
+        cfg.cjk_font_preference = CjkFontPreference::Japanese;
+        cfg.pdf_viewer.display_mode = PdfDisplayMode::Paged;
+        cfg.pdf_viewer.fit_mode = PdfFitMode::FitWidth;
+        cfg.pdf_viewer.zoom_scale = 1.5;
+        cfg.pdf_viewer.show_toc = true;
 
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&serialized).unwrap();
@@ -289,12 +409,21 @@ mod tests {
         assert_eq!(parsed.text_viewer.theme, TextTheme::Sepia);
         assert_eq!(parsed.text_viewer.encoding, TextEncodingPreference::Cp949);
         assert_eq!(parsed.archive_filename_encoding, ArchiveFilenameEncoding::Cp437);
+        assert_eq!(parsed.cjk_font_preference, CjkFontPreference::Japanese);
+        assert_eq!(parsed.pdf_viewer.display_mode, PdfDisplayMode::Paged);
+        assert_eq!(parsed.pdf_viewer.fit_mode, PdfFitMode::FitWidth);
+        assert!((parsed.pdf_viewer.zoom_scale - 1.5).abs() < 0.01);
+        assert!(parsed.pdf_viewer.show_toc);
 
-        // Legacy v0.1.3 config without `[text_viewer]` or `archive_filename_encoding` must deserialize with defaults
+        // Legacy v0.1.3 config without `[text_viewer]`, `[pdf_viewer]`, `cjk_font_preference`, or
+        // `archive_filename_encoding` must deserialize cleanly with defaults
         let legacy: AppConfig = toml::from_str("window_width = 1440\nwindow_height = 900\n").unwrap();
         assert_eq!(legacy.window_width, 1440);
         assert_eq!(legacy.archive_filename_encoding, ArchiveFilenameEncoding::Auto);
+        assert_eq!(legacy.cjk_font_preference, CjkFontPreference::Korean);
         assert_eq!(legacy.text_viewer.reading_mode, TextReadingMode::Paged);
         assert_eq!(legacy.text_viewer.encoding, TextEncodingPreference::Auto);
+        assert_eq!(legacy.pdf_viewer.display_mode, PdfDisplayMode::ContinuousScroll);
+        assert_eq!(legacy.pdf_viewer.fit_mode, PdfFitMode::FitPage);
     }
 }

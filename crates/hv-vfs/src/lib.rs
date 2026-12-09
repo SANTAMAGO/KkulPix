@@ -20,7 +20,7 @@ pub use navigator::{
     find_adjacent_folder,
 };
 pub use supported::{
-    SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_TEXT_EXTENSIONS,
-    is_archive_image_entry, is_archive_text_entry, is_supported_archive, is_supported_image,
-    is_supported_text,
+    SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_PDF_EXTENSIONS,
+    SUPPORTED_TEXT_EXTENSIONS, is_archive_image_entry, is_archive_text_entry,
+    is_supported_archive, is_supported_image, is_supported_pdf, is_supported_text,
 };

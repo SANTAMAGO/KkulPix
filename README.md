@@ -1,6 +1,6 @@
 # KkulPix (꿀픽스)
 
-> **Ultra-fast, ad-free native image, RAW, animation, comic archive, and Korean web-novel text viewer for Apple Silicon macOS — built in Rust with Metal (`wgpu`).**
+> **Ultra-fast, ad-free native image, RAW, animation, comic archive, PDF, and CJK/Korean web-novel text viewer for Apple Silicon macOS — built in Rust with Metal (`wgpu`) and Apple PDFKit.**
 
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md)
 
@@ -27,7 +27,13 @@
   - **Two Reading Modes (`M`)**: Switch instantly between clean line-aligned **Paged Mode** and smooth **Continuous Scroll Mode**.
   - **Custom Typography & Themes (`T`)**: Native macOS Korean fonts (**Apple SD Gothic Neo**, **AppleMyungjo Serif**, **SF Mono**), real-time **font size**, **letter spacing (자간)**, **line height (행간)**, **horizontal/vertical margins (여백)**, **max column width**, and **Dark / Sepia / Light / OLED** themes — all saved automatically.
   - **Lazy Loading for Large TXT Files**: Reads only a 64 KiB sample on open and streams newline-aligned 64 KiB chunks on demand with a bounded LRU cache (~1.5 MiB) and dynamic EOF tracking, so 100 MB+ single-file novels open and seek instantaneously.
-  - **Pinpoint Reading Position Auto-Save & Bookmarks**: Automatically saves and restores chapter, byte offset, and mid-paragraph row/character anchor (even for newline-less multi-page paragraphs and across window/font resizes), kept separate from image positions in mixed archives/folders, alongside manual bookmarks (`B` / `F3`).
+  - **Pinpoint Reading Position Auto-Save & Bookmarks**: Automatically saves and restores chapter, byte offset, and mid-paragraph row/character anchor (even for newline-less multi-page paragraphs and across window/font resizes), kept separate from image/PDF positions, with legacy ZIP bookmark recovery across filename encodings (`Auto`/`CP949`/`CP437`), alongside manual bookmarks (`B` / `F3`).
+- **Native macOS PDF Reading Mode (`PDFKit` · `v0.2.0`)**
+  - **Apple PDFKit Native Rendering**: Opens local `.pdf` files lazily by URL from the File Manager (`F`), `Cmd + O`, Finder "Open With" (`com.adobe.pdf`), drag-and-drop, or CLI args — preserving embedded/subset fonts, Japanese vertical writing (`縦書き`), CJK glyphs, tables, illustrations, mixed orientations, and Retina zoom sharpness.
+  - **Reading Controls, TOC & Non-Blocking Search**: Switch **Paged** ↔ **Continuous Scroll** (`M`), **Fit Page** / **Fit Width** / **Custom Zoom** (independent of TXT font size), browse hierarchical **TOC (`PDFOutline`)**, select & copy text (`Cmd + C`, respecting document `allowsCopying`), and run non-blocking async **`Cmd + F`** search with in-page highlights and scanned-PDF no-text-layer notice.
+  - **Password-Protected PDFs & Bookmarks**: Prompts cleanly for encrypted PDF passwords (never logged or saved), recovers gracefully from corrupted PDFs, and saves/restores PDF page & exact `PDFDestination` coordinates independently of image/TXT bookmarks.
+- **Dynamic Core Text CJK Font Cascade (`ko` / `ja` / `zh-Hans` / `zh-Hant`)**
+  - Resolves macOS system CJK fonts dynamically via Core Text (`CTFontCopyDefaultCascadeListForLanguages`) with exact `.ttc` face indices (zero proprietary Apple fonts bundled), supporting Korean, Japanese, Simplified Chinese, and Traditional Chinese with a user-selectable regional Han-unification priority in UI and Text Viewer.
 - **Smart Two-Page View & Continuous Webtoon Scroll**
   - **Two-Page Spread**: Left-to-Right (`7`) and Right-to-Left / Manga (`6`), with smart wide-spread detection, cover-page single option, `±1` pairing shift (`Shift + ← / →`), and persistent layout preferences.
   - **Webtoon Mode (`3`)**: Smooth virtualized vertical strip scrolling across consecutive pages.
@@ -141,6 +147,20 @@ The local build creates `dist/KkulPix.app` and `dist/KkulPix-0.2.0-arm64.dmg` on
 | `B` / `F3` | Pin exact chapter + byte-offset Bookmark / Open Bookmarks Panel |
 | `F` / `Esc` | Return to File Manager (auto-saves exact reading position) |
 
+### PDF Viewer (`PDFKit`)
+| Shortcut | Action |
+| :--- | :--- |
+| `Space` / `→` / `PgDn` | Next PDF page |
+| `Backspace` / `←` / `PgUp` | Previous PDF page |
+| `Home` / `End` | First / Last PDF page |
+| `M` | Toggle Paged ↔ Continuous Scroll display mode |
+| `Cmd + =` / `Cmd + -` / `Cmd + 0` | Zoom In / Zoom Out / Reset to Fit Page (independent of TXT font size) |
+| `Cmd + F` / `Cmd + G` / `Shift + Cmd + G` | Async PDF text search / Next match / Previous match |
+| `Cmd + C` | Copy selected PDF text (respects document `allowsCopying` permission) |
+| `H` | Toggle PDF HUD bars |
+| `B` / `F3` | Pin PDF page + destination Bookmark / Open Bookmarks Panel |
+| `F` / `Esc` | Close search or return to File Manager (auto-saves exact PDF destination) |
+
 ### Overlays, Bookmarks & File Manager
 | Shortcut | Action |
 | :--- | :--- |
@@ -169,8 +189,8 @@ KkulPix/
 │   ├── hv-text                 # CP949/EUC-KR/UTF-8/UTF-16 auto-detector + lazy chunked TXT document engine
 │   ├── hv-cache                # Rayon N±k prefetcher + memory-bounded LRU RAM cache
 │   ├── hv-renderer             # wgpu Metal renderer + WGSL Nearest/Bilinear/Bicubic/Lanczos3 shaders
-│   ├── hv-platform-macos       # objc2 AppKit NSScreen ICC, NSWorkspace Finder, NSFileManager Trash
-│   └── hv-app                  # winit + egui Dark Studio UI, File Manager, Webtoon, Text Viewer, Bookmarks (bin: kkulpix)
+│   ├── hv-platform-macos       # objc2 AppKit NSScreen ICC, Core Text CJK cascade, PDFKit PDFView, Finder Open With, Trash
+│   └── hv-app                  # winit + egui Dark Studio UI, File Manager, Webtoon, Text Viewer, PDF Viewer, Bookmarks (bin: kkulpix)
 └── bundle/
     ├── Info.plist              # macOS bundle metadata & document associations
     ├── AppIcon.icns            # Multi-resolution KkulPix icon

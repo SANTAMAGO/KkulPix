@@ -31,6 +31,7 @@ pub enum BrowserViewMode {
 pub enum BrowserAction {
     OpenImage(PathBuf),
     OpenText(PathBuf),
+    OpenPdf(PathBuf),
     OpenArchive(PathBuf),
     CloseToViewer,
     OpenNativeDialog,
@@ -346,6 +347,7 @@ impl FileBrowserState {
             BrowserEntryKind::Archive => Some(BrowserAction::OpenArchive(entry.path.clone())),
             BrowserEntryKind::Image => Some(BrowserAction::OpenImage(entry.path.clone())),
             BrowserEntryKind::Text => Some(BrowserAction::OpenText(entry.path.clone())),
+            BrowserEntryKind::Pdf => Some(BrowserAction::OpenPdf(entry.path.clone())),
         }
     }
 
@@ -547,7 +549,12 @@ impl FileBrowserState {
             .iter()
             .filter(|e| e.kind == BrowserEntryKind::Text)
             .count();
-        let img_count = self.entries.len() - dir_count - archive_count - text_count;
+        let pdf_count = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == BrowserEntryKind::Pdf)
+            .count();
+        let img_count = self.entries.len() - dir_count - archive_count - text_count - pdf_count;
 
         egui::Panel::bottom("hv_browser_bottom")
             .default_size(32.0)
@@ -566,11 +573,14 @@ impl FileBrowserState {
                     if archive_count > 0 {
                         parts.push(format!("{archive_count} archives"));
                     }
-                    if img_count > 0 || text_count == 0 {
+                    if img_count > 0 || (text_count == 0 && pdf_count == 0) {
                         parts.push(format!("{img_count} images"));
                     }
                     if text_count > 0 {
                         parts.push(format!("{text_count} texts"));
+                    }
+                    if pdf_count > 0 {
+                        parts.push(format!("{pdf_count} PDFs"));
                     }
                     let counts = parts.join(", ");
                     ui.label(
@@ -590,6 +600,9 @@ impl FileBrowserState {
                             }
                             BrowserEntryKind::Text => {
                                 format!("Text: {} ({})", sel.name, format_bytes(sel.file_size))
+                            }
+                            BrowserEntryKind::Pdf => {
+                                format!("PDF: {} ({})", sel.name, format_bytes(sel.file_size))
                             }
                         };
                         ui.label(
@@ -1327,6 +1340,43 @@ fn paint_grid_card(
                 Color32::WHITE,
             );
         }
+        BrowserEntryKind::Pdf => {
+            // Styled document page card with crimson PDF badge
+            let doc_rect = egui::Rect::from_center_size(
+                preview_rect.center(),
+                Vec2::new(62.0, 76.0),
+            );
+            painter.rect_filled(doc_rect, CornerRadius::same(6), Color32::from_rgb(48, 34, 38));
+            painter.rect_stroke(
+                doc_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.2, Color32::from_rgb(186, 76, 82)),
+                egui::StrokeKind::Inside,
+            );
+            for i in 0..4 {
+                let y = doc_rect.min.y + 18.0 + (i as f32) * 10.0;
+                let w = if i == 3 { 30.0 } else { 42.0 };
+                painter.line_segment(
+                    [
+                        egui::pos2(doc_rect.min.x + 10.0, y),
+                        egui::pos2(doc_rect.min.x + 10.0 + w, y),
+                    ],
+                    Stroke::new(2.0, Color32::from_rgb(198, 152, 156)),
+                );
+            }
+            let pill = egui::Rect::from_center_size(
+                egui::pos2(doc_rect.center().x, doc_rect.max.y - 12.0),
+                Vec2::new(40.0, 16.0),
+            );
+            painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgb(182, 52, 58));
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                "PDF",
+                egui::FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+        }
     }
 
     // Filename & subtitle
@@ -1354,6 +1404,7 @@ fn paint_grid_card(
         }
         BrowserEntryKind::Image => format_bytes(entry.file_size),
         BrowserEntryKind::Text => format!("TXT • {}", format_bytes(entry.file_size)),
+        BrowserEntryKind::Pdf => format!("PDF • {}", format_bytes(entry.file_size)),
     };
     painter.text(
         egui::pos2(rect.center().x, rect.max.y - 13.0),
@@ -1439,6 +1490,17 @@ fn paint_list_row(
                 Color32::WHITE,
             );
         }
+        BrowserEntryKind::Pdf => {
+            let pill = egui::Rect::from_center_size(icon_rect.center(), Vec2::new(28.0, 18.0));
+            painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgb(182, 52, 58));
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                "PDF",
+                egui::FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+        }
     }
 
     let display_row_name = compose_hangul_for_display(&entry.name);
@@ -1464,6 +1526,7 @@ fn paint_list_row(
         }
         BrowserEntryKind::Image => format_bytes(entry.file_size),
         BrowserEntryKind::Text => format!("TXT • {}", format_bytes(entry.file_size)),
+        BrowserEntryKind::Pdf => format!("PDF • {}", format_bytes(entry.file_size)),
     };
     painter.text(
         egui::pos2(rect.max.x - 12.0, rect.center().y),

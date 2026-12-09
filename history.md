@@ -6,7 +6,21 @@
 
 ## 2026-12-09
 
-### 1. ZIP 교체 안전성 · 레거시 책갈피 보존 · 연속 스크롤 리사이즈 고정 (`feat/text-viewer` 최신)
+### 1. 레거시 ZIP 책갈피 복구 · 네이티브 macOS PDF 읽기 모드(`PDFKit`) · 한중일(CJK) Core Text 글꼴 캐스케이드 (`feat/text-viewer` 최신)
+- **[P2] 레거시 ZIP 책갈피(`entry_id` 없음) 원래 회차 복구 및 안전 처리** ([crates/hv-vfs/src/container.rs](crates/hv-vfs/src/container.rs), [crates/hv-vfs/src/archive.rs](crates/hv-vfs/src/archive.rs), [crates/hv-core/src/bookmarks.rs](crates/hv-core/src/bookmarks.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - `entry_id`가 없는 이전 버전 `bookmarks.toml`의 ZIP 책갈피(예: CP949 `가.txt`)를 `Auto`/`CP949`/`CP437` 인코딩 변경 후 열어도, 현재 표시명과 모든 레거시 인코딩 후보를 ZIP `stable_entry_id` 기준으로 중복 제거해 단일 후보면 정확히 해당 회차·위치로 복원하고 `BookmarkStore::upgrade_legacy_entry_id`로 `entry_id`를 승격합니다.
+  - 후보가 0개이거나 2개 이상(모호함)일 때는 임의의 회차로 이동하거나 기존 책갈피를 덮어쓰지 않고, 안내 토스트와 함께 회차/이미지 선택 목록(`PendingArchivePicker`)을 열어 사용자가 직접 고르게 하며 이전 오프셋을 다른 회차에 적용하지 않습니다.
+- **macOS 네이티브 PDF 읽기 모드 (`Apple PDFKit`)** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs), [crates/hv-app/src/browser.rs](crates/hv-app/src/browser.rs), [crates/hv-app/src/overlays.rs](crates/hv-app/src/overlays.rs), [bundle/Info.plist](bundle/Info.plist))
+  - 파일 브라우저(`F`), `Cmd+O`, Finder "다음으로 열기"(`com.adobe.pdf` + `NSApplicationDelegate` `application:openURLs:` 동적 등록), 드래그 앤 드롭, CLI 인자로 로컬 `.pdf`를 URL 기반 지연 열기합니다.
+  - KkulPix `winit` `NSWindow` 내부에 네이티브 `PDFView`를 임베드해 임베디드 폰트·일본어 세로쓰기(`縦書き`)·회전/혼합 방향·Retina 확대를 그대로 렌더링하며, 모달 오버레이(`F3` 북마크, 암호 입력, 오류 화면) 표시 시 네이티브 뷰를 자동 숨김 처리합니다.
+  - 페이지 넘김 ↔ 연속 스크롤(`M`), 페이지 번호 점프, 페이지 맞춤/너비 맞춤/사용자 확대(TXT 글자 크기와 독립 저장), 계층형 목차(`PDFOutline` — `destination` 및 `PDFActionGoTo` 모두 지원), 텍스트 선택·복사(`Cmd+C`, `allowsCopying` 권한 준수), 비동기 검색(`beginFindString:withOptions:`, 이전/다음 이동, 하이라이트, 취소, 스캔본 텍스트 레이어 없음 안내)을 구현했습니다.
+  - 암호 보호 PDF(`isLocked` / `unlockWithPassword:`)의 마스킹 암호 입력·오류 재시도·취소(암호는 절대 로그·저장하지 않음), 손상 PDF 안전 오류 화면, 외부 링크 사용자 클릭 시 열기(`PDFViewWillClickOnLink:withURL:`), PDF 전용 `(path, page_index, PDFDestination x/y)` 자동 저장 및 수동 책갈피(`bookmarks.toml` 하위 호환)를 추가했습니다.
+- **Core Text 동적 한중일(CJK) 글꼴 캐스케이드 (`ko` / `ja` / `zh-Hans` / `zh-Hant`)** ([crates/hv-platform-macos/src/fonts.rs](crates/hv-platform-macos/src/fonts.rs), [crates/hv-core/src/config.rs](crates/hv-core/src/config.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs), [crates/hv-app/src/text_viewer.rs](crates/hv-app/src/text_viewer.rs))
+  - Apple 시스템 폰트를 앱 번들에 복사하지 않고 macOS Core Text(`CTFontCopyDefaultCascadeListForLanguages` + `CTFontManagerCreateFontDescriptorsFromURL`)로 정확한 `.ttc` 페이스를 동적 조회해 UI(제목·목차·검색·파일명·책갈피)와 텍스트 뷰어(고딕/명조/고정폭)에서 한·일·중 간체·번체 및 CJK 문장부호(`CJKSymbolsFallback.ttc`)를 누락 없이 표시합니다.
+  - 지역 한자 자형 우선순위(`CjkFontPreference`: `KO` / `JA` / `ZH-S` / `ZH-T`) 전환 UI를 추가하고, 기본(한국어/일본어) 모드에서 65 MiB `Songti.ttc` 지연 로드 및 임시 파일 버퍼 제거로 폰트 메모리 부담을 최소화했습니다.
+  - HUD 버튼의 비-BMP 이모지를 정리해 `epaint` 토푸 글리프 경고 0건을 달성했습니다.
+
+### 2. ZIP 교체 안전성 · 레거시 책갈피 보존 · 연속 스크롤 리사이즈 고정 (`49348d4`)
 - **동일 내부 파일명 교체 ZIP 오프셋 차단** ([crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - `resolve_reopened_entry_target`에서 기존 ZIP 안정 식별자(`stable_entry_id`)가 있으면 새 ZIP 목록에서 ID 일치 여부만 엄격하게 확인하도록 수정했습니다.
   - 같은 경로의 ZIP을 동일한 내부 파일명(`novel.txt`)이지만 본문이 다른 ZIP으로 교체한 뒤 ZIP 파일명 인코딩을 변경해도, 이전 문단의 행·문자 오프셋이 새 본문에 적용되거나 최근 위치(`last_positions`)에 잘못 기록되지 않고 첫 화면부터 열립니다.

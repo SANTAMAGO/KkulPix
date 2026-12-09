@@ -255,7 +255,7 @@ pub fn build_overlay_ui(root_ui: &mut egui::Ui, info: &OverlayContext<'_>) -> Op
                                 .add(
                                     egui::Button::new(
                                         RichText::new(format!(
-                                            "📖 텍스트 ({})",
+                                            "텍스트 ({})",
                                             info.counterpart_text_count
                                         ))
                                         .size(11.5)

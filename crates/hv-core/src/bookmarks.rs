@@ -35,6 +35,18 @@ pub struct BookmarkEntry {
     /// changing ZIP filename encoding still resolves the exact same chapter/image even after re-sorting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    /// True when this bookmark belongs to a local PDF document (independent of image/text positions).
+    #[serde(default)]
+    pub is_pdf: bool,
+    /// True when `pdf_dest_x_tenth` / `pdf_dest_y_tenth` hold a saved PDFDestination page point.
+    #[serde(default)]
+    pub has_pdf_dest: bool,
+    /// Saved PDFDestination X coordinate in tenths of a PDF point (`x * 10.0`).
+    #[serde(default)]
+    pub pdf_dest_x_tenth: i32,
+    /// Saved PDFDestination Y coordinate in tenths of a PDF point (`y * 10.0`).
+    #[serde(default)]
+    pub pdf_dest_y_tenth: i32,
 }
 
 impl BookmarkEntry {
@@ -104,24 +116,34 @@ impl BookmarkStore {
         crate::atomic_write_file(path, serialized.as_bytes())
     }
 
-    /// Records/updates the automatic last-read position for a `(container_path, is_text)` pair
-    /// (moved to front), so image and text positions in the same folder or mixed archive stay separate.
+    /// Records/updates the automatic last-read position for a `(container_path, is_text, is_pdf)`
+    /// tuple (moved to front), keeping image, text, and PDF positions strictly independent.
     pub fn record_last_position(&mut self, entry: BookmarkEntry) {
-        self.last_positions
-            .retain(|e| !(e.container_path == entry.container_path && e.is_text == entry.is_text));
+        self.last_positions.retain(|e| {
+            !(e.container_path == entry.container_path
+                && e.is_text == entry.is_text
+                && e.is_pdf == entry.is_pdf)
+        });
         self.last_positions.insert(0, entry);
         self.last_positions.truncate(MAX_LAST_POSITIONS);
     }
 
-    /// Looks up the last-read position for a container path and viewer kind (`is_text`).
+    /// Looks up the last-read position for a container path and viewer kind (`is_text`, non-PDF).
     pub fn find_last_position_for(
         &self,
         container_path: &Path,
         is_text: bool,
     ) -> Option<&BookmarkEntry> {
+        self.last_positions.iter().find(|e| {
+            e.container_path == container_path && !e.is_pdf && e.is_text == is_text
+        })
+    }
+
+    /// Looks up the last-read position for a PDF document path (independent of image/TXT positions).
+    pub fn find_last_pdf_position(&self, pdf_path: &Path) -> Option<&BookmarkEntry> {
         self.last_positions
             .iter()
-            .find(|e| e.container_path == container_path && e.is_text == is_text)
+            .find(|e| e.container_path == pdf_path && e.is_pdf)
     }
 
     /// Looks up the last-read image position for a container path (legacy helper).
@@ -131,16 +153,19 @@ impl BookmarkStore {
 
     /// Adds or updates a manual bookmark.
     ///
-    /// Deduplication rules within the same `(container_path, is_text)`:
+    /// Deduplication rules within the same `(container_path, is_text, is_pdf)`:
     /// - Both entries carry a stable `entry_id` -> deduplicate strictly by `entry_id`.
     /// - Only one entry carries a stable `entry_id` (legacy bookmark vs new ZIP bookmark) ->
     ///   NEVER overwrite solely by `page_index` because sort order can flip across ZIP filename
     ///   encodings; preserve the legacy bookmark when identity is ambiguous.
-    /// - Neither carries a stable `entry_id` (folders / legacy / non-ZIP archives) ->
+    /// - Neither carries a stable `entry_id` (folders / PDFs / legacy / non-ZIP archives) ->
     ///   deduplicate by `page_index`.
     pub fn add_manual_bookmark(&mut self, entry: BookmarkEntry) {
         self.bookmarks.retain(|e| {
-            if e.container_path != entry.container_path || e.is_text != entry.is_text {
+            if e.container_path != entry.container_path
+                || e.is_text != entry.is_text
+                || e.is_pdf != entry.is_pdf
+            {
                 return true;
             }
             match (&e.entry_id, &entry.entry_id) {
@@ -151,6 +176,31 @@ impl BookmarkStore {
         });
         self.bookmarks.insert(0, entry);
         self.bookmarks.truncate(MAX_MANUAL_BOOKMARKS);
+    }
+
+    /// Upgrades legacy ZIP bookmarks (`entry_id == None`) matching `(container_path, is_text, entry_name)`
+    /// by recording the resolved stable `new_entry_id` without altering unrelated bookmarks.
+    pub fn upgrade_legacy_entry_id(
+        &mut self,
+        container_path: &Path,
+        is_text: bool,
+        entry_name: &str,
+        new_entry_id: &str,
+    ) -> bool {
+        let mut changed = false;
+        for list in [&mut self.bookmarks, &mut self.last_positions] {
+            for entry in list.iter_mut() {
+                if entry.container_path == container_path
+                    && entry.is_text == is_text
+                    && entry.entry_id.is_none()
+                    && entry.entry_name == entry_name
+                {
+                    entry.entry_id = Some(new_entry_id.to_owned());
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Removes a manual bookmark by index.
@@ -195,6 +245,10 @@ mod tests {
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
         store.record_last_position(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -210,6 +264,10 @@ mod tests {
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
         store.add_manual_bookmark(BookmarkEntry {
             container_path: PathBuf::from("/tmp/vol01.cbz"),
@@ -225,6 +283,10 @@ mod tests {
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
 
         store.save_to(&path).unwrap();
@@ -263,6 +325,10 @@ mod tests {
             text_row_offset: 9,
             text_char_offset: 420,
             entry_id: Some("zip:9:aabbccdd:11223344:2000000".to_string()),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
         store.save_to(&path).unwrap();
 
@@ -298,6 +364,10 @@ mod tests {
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         };
         let txt_bm = BookmarkEntry {
             container_path: shared_dir.clone(),
@@ -313,6 +383,10 @@ mod tests {
             text_row_offset: 7,
             text_char_offset: 315,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         };
         store.record_last_position(img_bm.clone());
         store.record_last_position(txt_bm.clone());
@@ -357,6 +431,40 @@ saved_at_unix = 1000
         assert_eq!(legacy.last_positions[0].text_row_offset, 0);
         assert_eq!(legacy.last_positions[0].text_char_offset, 0);
         assert_eq!(legacy.last_positions[0].entry_id, None);
+        assert!(!legacy.last_positions[0].is_pdf);
+        assert!(!legacy.last_positions[0].has_pdf_dest);
+
+        // PDF bookmark round-trips destination coordinates independently from image & text entries
+        let pdf_path = PathBuf::from("/tmp/korean_novel.pdf");
+        store.record_last_position(BookmarkEntry {
+            container_path: pdf_path.clone(),
+            container_kind: ContainerKind::Folder,
+            display_name: "korean_novel.pdf".to_string(),
+            entry_name: "Page 12".to_string(),
+            page_index: 11,
+            total_pages: 80,
+            layout_mode: PageLayoutMode::Single,
+            saved_at_unix: 5000,
+            is_text: false,
+            text_byte_offset: 0,
+            text_row_offset: 0,
+            text_char_offset: 0,
+            entry_id: None,
+            is_pdf: true,
+            has_pdf_dest: true,
+            pdf_dest_x_tenth: 725,
+            pdf_dest_y_tenth: 6420,
+        });
+        store.save_to(&path).unwrap();
+        let with_pdf = BookmarkStore::load_from(&path);
+        let pdf_bm = with_pdf.find_last_pdf_position(&pdf_path).unwrap();
+        assert!(pdf_bm.is_pdf);
+        assert!(pdf_bm.has_pdf_dest);
+        assert_eq!(pdf_bm.page_index, 11);
+        assert_eq!(pdf_bm.pdf_dest_x_tenth, 725);
+        assert_eq!(pdf_bm.pdf_dest_y_tenth, 6420);
+        assert!(with_pdf.find_last_position_for(&pdf_path, false).is_none());
+        assert!(with_pdf.find_last_position_for(&pdf_path, true).is_none());
 
         let _ = std::fs::remove_file(&path);
     }
@@ -407,6 +515,10 @@ text_char_offset = 160
             text_row_offset: 2,
             text_char_offset: 88,
             entry_id: Some("zip:1:deadbeef:cafebabe:4096".to_string()),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         };
         store.add_manual_bookmark(cp437_other.clone());
         store.save_to(&path).unwrap();
@@ -458,6 +570,10 @@ text_char_offset = 160
             text_row_offset: 0,
             text_char_offset: 0,
             entry_id: Some("zip:2:11112222:33334444:1024".to_string()),
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
         assert_eq!(reloaded.bookmarks.len(), 3);
 

@@ -54,6 +54,9 @@ enum ArchiveBackend {
         zip_indices: Vec<usize>,
         /// Stable per-entry identity (`zip:<idx>:<name_crc>:<body_crc>:<size>`) surviving encoding re-sorts.
         stable_ids: Vec<String>,
+        /// Deduplicated names for each entry decoded under `Auto`, `CP949`, and `CP437` so legacy
+        /// bookmarks lacking `entry_id` can unambiguously resolve their original ZIP entry.
+        alt_names: Vec<Vec<String>>,
     },
     Rar {
         archive_path: PathBuf,
@@ -411,18 +414,42 @@ impl ArchiveContainer {
             .map_err(|e| VfsError::Archive(format!("ZIP open error: {e}")))?;
 
         let scan_count = archive.len().min(MAX_ARCHIVE_ENTRIES);
-        let mut items: Vec<(String, usize, u64, String)> = Vec::new();
+        let mut items: Vec<(String, usize, u64, String, Vec<String>)> = Vec::new();
         for idx in 0..scan_count {
             let Ok(entry) = archive.by_index_raw(idx) else {
                 continue;
             };
-            let name = decode_zip_entry_name(&entry, filename_encoding);
+            let extra = entry.extra_data();
+            let fallback = entry.name().ok().map(|c| c.into_owned());
+            let name_raw = entry.name_raw();
+            let name = resolve_zip_entry_name_from_parts(
+                name_raw,
+                extra.as_deref(),
+                fallback.clone(),
+                filename_encoding,
+            );
             if content_kind.matches(&name) {
-                let name_crc = crc32_ieee(entry.name_raw());
+                let name_crc = crc32_ieee(name_raw);
                 let body_crc = entry.crc32();
                 let size = entry.size();
                 let stable_id = format!("zip:{idx}:{name_crc:08x}:{body_crc:08x}:{size}");
-                items.push((name, idx, size, stable_id));
+                let mut alts = Vec::with_capacity(3);
+                for enc in [
+                    ArchiveFilenameEncoding::Auto,
+                    ArchiveFilenameEncoding::Cp949,
+                    ArchiveFilenameEncoding::Cp437,
+                ] {
+                    let cand = resolve_zip_entry_name_from_parts(
+                        name_raw,
+                        extra.as_deref(),
+                        fallback.clone(),
+                        enc,
+                    );
+                    if !alts.contains(&cand) {
+                        alts.push(cand);
+                    }
+                }
+                items.push((name, idx, size, stable_id, alts));
             }
         }
 
@@ -435,7 +462,8 @@ impl ArchiveContainer {
         let mut entries = Vec::with_capacity(items.len());
         let mut zip_indices = Vec::with_capacity(items.len());
         let mut stable_ids = Vec::with_capacity(items.len());
-        for (name, zidx, size, stable_id) in items {
+        let mut alt_names = Vec::with_capacity(items.len());
+        for (name, zidx, size, stable_id, alts) in items {
             entries.push(ImageEntry {
                 path: path.join(&name),
                 name,
@@ -444,6 +472,7 @@ impl ArchiveContainer {
             });
             zip_indices.push(zidx);
             stable_ids.push(stable_id);
+            alt_names.push(alts);
         }
 
         Ok(Self {
@@ -453,6 +482,7 @@ impl ArchiveContainer {
                 archive: Mutex::new(archive),
                 zip_indices,
                 stable_ids,
+                alt_names,
             },
             content_kind,
             max_entry_bytes,
@@ -688,6 +718,34 @@ impl ImageContainer for ArchiveContainer {
                 stable_ids.iter().position(|id| id == entry_id)
             }
             _ => None,
+        }
+    }
+
+    fn find_legacy_entry_candidates(&self, entry_name: &str) -> Vec<(usize, String)> {
+        match &self.backend {
+            ArchiveBackend::Zip {
+                stable_ids,
+                alt_names,
+                ..
+            } => {
+                let mut matches: Vec<(usize, String)> = Vec::new();
+                for (idx, stable_id) in stable_ids.iter().enumerate() {
+                    let current_matches = self
+                        .entries
+                        .get(idx)
+                        .is_some_and(|e| e.name == entry_name);
+                    let alt_matches = alt_names
+                        .get(idx)
+                        .is_some_and(|alts| alts.iter().any(|n| n == entry_name));
+                    if (current_matches || alt_matches)
+                        && !matches.iter().any(|(_, id)| id == stable_id)
+                    {
+                        matches.push((idx, stable_id.clone()));
+                    }
+                }
+                matches
+            }
+            _ => Vec::new(),
         }
     }
 

@@ -14,8 +14,8 @@ use egui::{
     Stroke, TextFormat, Vec2,
 };
 use hv_core::{
-    ArchiveFilenameEncoding, ContainerKind, TextEncodingPreference, TextFontFamily,
-    TextReadingMode, TextTheme, TextViewerConfig,
+    ArchiveFilenameEncoding, CjkFontPreference, ContainerKind, TextEncodingPreference,
+    TextFontFamily, TextReadingMode, TextTheme, TextViewerConfig,
 };
 use hv_text::{DetectedEncoding, LazyTextDocument, TextChunk, TextLine, TextSource};
 use hv_vfs::ImageContainer;
@@ -114,6 +114,7 @@ pub enum TextViewerAction {
     OpenChapterList,
     AddBookmark,
     ConfigChanged,
+    CjkFontPreferenceChanged(CjkFontPreference),
     ArchiveFilenameEncodingChanged(ArchiveFilenameEncoding),
     PositionChanged,
     Toast(String),
@@ -956,6 +957,7 @@ impl TextViewerState {
         root_ui: &mut egui::Ui,
         cfg: &mut TextViewerConfig,
         archive_filename_encoding: ArchiveFilenameEncoding,
+        cjk_pref: CjkFontPreference,
     ) -> Vec<TextViewerAction> {
         let mut actions = Vec::new();
         let pal = palette_for(cfg.theme);
@@ -1018,6 +1020,7 @@ impl TextViewerState {
                 root_ui.ctx(),
                 cfg,
                 archive_filename_encoding,
+                cjk_pref,
                 &pal,
                 &mut actions,
             );
@@ -1140,7 +1143,7 @@ impl TextViewerState {
                             && ui
                                 .button(
                                     RichText::new(format!(
-                                        "🖼 이미지 ({})",
+                                        "이미지 ({})",
                                         self.counterpart_image_count
                                     ))
                                     .size(12.0),
@@ -1153,8 +1156,8 @@ impl TextViewerState {
 
                         // 1-click toggle between Paged and Continuous Scroll mode
                         let mode_btn = match cfg.reading_mode {
-                            TextReadingMode::Paged => "📄 페이지 넘김",
-                            TextReadingMode::ContinuousScroll => "📜 연속 스크롤",
+                            TextReadingMode::Paged => "페이지 넘김",
+                            TextReadingMode::ContinuousScroll => "연속 스크롤",
                         };
                         if ui
                             .button(RichText::new(mode_btn).size(12.0))
@@ -1853,12 +1856,14 @@ impl TextViewerState {
         ctx: &egui::Context,
         cfg: &mut TextViewerConfig,
         archive_filename_encoding: ArchiveFilenameEncoding,
+        cjk_pref: CjkFontPreference,
         pal: &ThemePalette,
         actions: &mut Vec<TextViewerAction>,
     ) {
         let mut changed = false;
         let mut encoding_changed = false;
         let mut next_archive_filename_encoding: Option<ArchiveFilenameEncoding> = None;
+        let mut next_cjk_pref: Option<CjkFontPreference> = None;
         let is_archive = self
             .container
             .as_ref()
@@ -1950,6 +1955,30 @@ impl TextViewerState {
                                 {
                                     cfg.font_family = fam;
                                     changed = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // 3b. Regional CJK Font Priority (Ko / Ja / Zh-Hans / Zh-Hant)
+                        ui.label(RichText::new("한중일(CJK) 글꼴 우선순위").size(12.0).strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for pref in [
+                                CjkFontPreference::Korean,
+                                CjkFontPreference::Japanese,
+                                CjkFontPreference::SimplifiedChinese,
+                                CjkFontPreference::TraditionalChinese,
+                            ] {
+                                if ui
+                                    .selectable_label(cjk_pref == pref, pref.label())
+                                    .on_hover_text(
+                                        "동일 한자 코드포인트(Han Unification)의 지역 자형 우선순위를 선택합니다.",
+                                    )
+                                    .clicked()
+                                    && cjk_pref != pref
+                                {
+                                    next_cjk_pref = Some(pref);
                                 }
                             }
                         });
@@ -2126,6 +2155,9 @@ impl TextViewerState {
                 next_arc_enc,
             ));
         }
+        if let Some(pref) = next_cjk_pref {
+            actions.push(TextViewerAction::CjkFontPreferenceChanged(pref));
+        }
         if changed {
             actions.push(TextViewerAction::ConfigChanged);
         }
@@ -2282,7 +2314,12 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
-            actions = state.show(ui, cfg, ArchiveFilenameEncoding::Auto);
+            actions = state.show(
+                ui,
+                cfg,
+                ArchiveFilenameEncoding::Auto,
+                CjkFontPreference::Korean,
+            );
         });
         out.textures_delta.clear();
         actions
@@ -2361,6 +2398,10 @@ mod tests {
             text_row_offset: saved_pos.row_offset,
             text_char_offset: saved_pos.char_offset,
             entry_id: None,
+            is_pdf: false,
+            has_pdf_dest: false,
+            pdf_dest_x_tenth: 0,
+            pdf_dest_y_tenth: 0,
         });
         store.save_to(&bm_path).unwrap();
         let reloaded_store = BookmarkStore::load_from(&bm_path);

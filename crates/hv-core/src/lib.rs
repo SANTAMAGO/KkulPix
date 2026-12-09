@@ -7,8 +7,9 @@ pub mod view_state;
 pub use action::AppAction;
 pub use bookmarks::{BookmarkEntry, BookmarkStore};
 pub use config::{
-    AppConfig, ArchiveFilenameEncoding, TextEncodingPreference, TextFontFamily, TextReadingMode,
-    TextTheme, TextViewerConfig, WheelBehavior,
+    AppConfig, ArchiveFilenameEncoding, CjkFontPreference, PdfDisplayMode, PdfFitMode,
+    PdfViewerConfig, TextEncodingPreference, TextFontFamily, TextReadingMode, TextTheme,
+    TextViewerConfig, WheelBehavior,
 };
 pub use types::{
     AiGenerationInfo, AnimationFrame, ContainerKind, DecodedImage, ExifOrientation, ExifSummary,
@@ -124,6 +125,10 @@ mod tests {
                             text_row_offset: 0,
                             text_char_offset: 0,
                             entry_id: None,
+                            is_pdf: false,
+                            has_pdf_dest: false,
+                            pdf_dest_x_tenth: 0,
+                            pdf_dest_y_tenth: 0,
                         });
                         store.save_to(&bm_p).unwrap();
                     }

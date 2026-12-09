@@ -376,7 +376,9 @@ impl BookmarksPanelState {
                                         .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let kind_badge = if item.is_text {
+                                                let kind_badge = if item.is_pdf {
+                                                    "PDF"
+                                                } else if item.is_text {
                                                     match item.container_kind {
                                                         ContainerKind::Archive => "TXT·ARC",
                                                         ContainerKind::Folder => "TXT",
@@ -387,12 +389,16 @@ impl BookmarksPanelState {
                                                         ContainerKind::Folder => "DIR",
                                                     }
                                                 };
-                                                let badge_bg = match item.container_kind {
-                                                    ContainerKind::Archive => {
-                                                        Color32::from_rgb(52, 102, 190)
-                                                    }
-                                                    ContainerKind::Folder => {
-                                                        Color32::from_rgb(184, 144, 44)
+                                                let badge_bg = if item.is_pdf {
+                                                    Color32::from_rgb(182, 52, 58)
+                                                } else {
+                                                    match item.container_kind {
+                                                        ContainerKind::Archive => {
+                                                            Color32::from_rgb(52, 102, 190)
+                                                        }
+                                                        ContainerKind::Folder => {
+                                                            Color32::from_rgb(184, 144, 44)
+                                                        }
                                                     }
                                                 };
                                                 Frame::new()
