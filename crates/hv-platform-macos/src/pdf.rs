@@ -17,9 +17,11 @@ use hv_core::PdfFitMode;
 use std::path::Path;
 use std::path::PathBuf;
 
-/// Manual PDF zoom limits (25% .. 600%). Automatic fit can scale further down.
+/// Manual PDF zoom limits (25% .. 600%).
 pub const PDF_MIN_SCALE: f32 = 0.25;
 pub const PDF_MAX_SCALE: f32 = 6.0;
+/// Automatic fit stops at 1% to keep extreme page sizes from driving PDFKit to near-zero scales.
+const PDF_MIN_FIT_SCALE: f32 = 0.01;
 /// Extra horizontal viewport padding (in logical points) beyond `PDFView.pageBreakMargins`
 /// so scrollers and page shadows never clip a fitted page.
 pub const PDF_FIT_EXTRA_MARGIN_H: f64 = 20.0;
@@ -48,6 +50,7 @@ pub fn oriented_page_size(box_w: f64, box_h: f64, rotation_deg: isize) -> (f64, 
 /// - `FitPage`: `min(avail_w / page_w, avail_h / page_h)` so both Paged and Continuous Scroll
 ///   fit the entire page (width and height) inside the visible viewport.
 /// - `FitWidth`: `avail_w / page_w`.
+///   Both automatic modes are bounded to 1% .. 600%.
 /// - `CustomZoom`: preserves `custom_scale` clamped to `[PDF_MIN_SCALE, PDF_MAX_SCALE]`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_pdf_fit_scale(
@@ -73,11 +76,8 @@ pub fn compute_pdf_fit_scale(
             }
             let avail_w = (view_w - margin_h.max(0.0)).max(1.0);
             let avail_h = (view_h - margin_v.max(0.0)).max(1.0);
-            let scale = (avail_w / page_w).min(avail_h / page_h) as f32;
-            if !scale.is_finite() || scale <= 0.0 {
-                return None;
-            }
-            Some(scale.min(PDF_MAX_SCALE))
+            let scale = (avail_w / page_w).min(avail_h / page_h);
+            Some(scale.clamp(f64::from(PDF_MIN_FIT_SCALE), f64::from(PDF_MAX_SCALE)) as f32)
         }
         PdfFitMode::FitWidth => {
             if !view_w.is_finite() || view_w <= 20.0 {
@@ -88,11 +88,8 @@ pub fn compute_pdf_fit_scale(
                 return None;
             }
             let avail_w = (view_w - margin_h.max(0.0)).max(1.0);
-            let scale = (avail_w / page_w) as f32;
-            if !scale.is_finite() || scale <= 0.0 {
-                return None;
-            }
-            Some(scale.min(PDF_MAX_SCALE))
+            let scale = avail_w / page_w;
+            Some(scale.clamp(f64::from(PDF_MIN_FIT_SCALE), f64::from(PDF_MAX_SCALE)) as f32)
         }
     }
 }
@@ -1298,6 +1295,8 @@ mod mac {
 
         pub fn set_display_mode(&mut self, mode: PdfDisplayMode) {
             let anchor = self.capture_reading_anchor();
+            self.scroll_fit_retry_at = None;
+            self.last_scroll_fit_transition = None;
             self.display_mode = mode;
             self.last_fit_sig = None;
             let raw = match mode {
@@ -1360,11 +1359,25 @@ mod mac {
         /// Re-evaluates the fit scale when the active page changes (e.g. scrolling across mixed
         /// portrait/landscape/rotated pages in Continuous Scroll). Returns `true` if scale changed.
         pub fn sync_fit_for_current_page(&mut self) -> bool {
+            if !self.visible {
+                if self.has_real_frame
+                    && self.page_count > 0
+                    && self.fit_mode != PdfFitMode::CustomZoom
+                {
+                    self.scroll_fit_retry_at.get_or_insert_with(Instant::now);
+                }
+                return false;
+            }
             self.apply_fit_scale(FitTrigger::ScrollPageChanged, None)
         }
 
+        /// Pending fits wake the app only while the native view is visible.
         pub fn scroll_fit_retry_at(&self) -> Option<Instant> {
-            self.scroll_fit_retry_at
+            if self.visible {
+                self.scroll_fit_retry_at
+            } else {
+                None
+            }
         }
 
         pub fn scale_factor(&self) -> f32 {
@@ -2221,6 +2234,12 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         // Unrotated portrait 440 x 540 inside 1280 x 748 (typical window minus top/bottom bars)
         let mh = 28.0;
         let mv = 25.5;
+        for mode in [PdfFitMode::FitPage, PdfFitMode::FitWidth] {
+            assert_eq!(
+                compute_pdf_fit_scale(500.0, 748.0, 1e6, 2e6, 0, mode, 1.0, mh, mv),
+                Some(PDF_MIN_FIT_SCALE)
+            );
+        }
         let s_fit_page = compute_pdf_fit_scale(
             1280.0,
             748.0,
@@ -2630,6 +2649,7 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         assert_full_page_visible(&ctrl, "continuous p3 after toggle back");
 
         // 4. Anti-oscillation: repeated sync_fit_for_current_page() must be a no-op
+        ctrl.set_visible(true);
         ctrl.prev_page();
         assert_eq!(ctrl.current_page_index(), 2);
         let stable_scale = ctrl.scale_factor();
@@ -2715,6 +2735,7 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
         ctrl.set_fit_mode(PdfFitMode::FitPage, 1.0);
         assert!(ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0));
+        ctrl.set_visible(true);
         assert_eq!(ctrl.current_page_index(), 0);
         assert!((1.30..=1.38).contains(&ctrl.scale_factor()));
 
@@ -2757,8 +2778,15 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         assert!((1.30..=1.38).contains(&ctrl.scale_factor()));
         assert_eq!(ctrl.scroll_fit_retry_at(), None);
 
-        // Simulate scrolling onto landscape Page 2 (842x595)
+        // A page-change notification under a modal must defer the fit until the view is shown.
+        let previous_scale = ctrl.scale_factor();
+        ctrl.set_visible(false);
         ctrl.simulate_raw_scroll_to_page(2);
+        assert!(!ctrl.sync_fit_for_current_page());
+        assert_eq!(ctrl.scale_factor(), previous_scale);
+        assert_eq!(ctrl.scroll_fit_retry_at(), None);
+        ctrl.set_visible(true);
+        assert!(ctrl.scroll_fit_retry_at().is_some());
         assert!(ctrl.sync_fit_for_current_page());
         assert_eq!(ctrl.current_page_index(), 2);
         assert!(
@@ -2767,6 +2795,15 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
             ctrl.scale_factor() * 100.0
         );
         assert!(!ctrl.sync_fit_for_current_page());
+
+        ctrl.set_visible(false);
+        ctrl.simulate_raw_scroll_to_page(1);
+        assert!(!ctrl.sync_fit_for_current_page());
+        ctrl.set_display_mode(PdfDisplayMode::Paged);
+        ctrl.set_visible(true);
+        assert_eq!(ctrl.scroll_fit_retry_at(), None);
+        ctrl.set_display_mode(PdfDisplayMode::ContinuousScroll);
+        ctrl.go_to_page(2);
 
         // FitWidth across all 3 mixed pages in ContinuousScroll:
         //   p0 (440 wide) -> (1280-28)/440 ~= 2.845

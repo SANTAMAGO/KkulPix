@@ -2821,7 +2821,7 @@ impl KkulPixApp {
                 if self.pdf_viewer.locked_prompt.is_some() {
                     self.handle_pdf_viewer_action(PdfViewerAction::CancelPassword, event_loop);
                 } else if self.pdf_viewer.show_search {
-                    self.pdf_viewer.show_search = false;
+                    self.pdf_viewer.close_search_bar();
                     self.handle_pdf_viewer_action(PdfViewerAction::CancelSearch, event_loop);
                     self.handle_pdf_viewer_action(PdfViewerAction::FocusPdfView, event_loop);
                 }
@@ -2863,7 +2863,7 @@ impl KkulPixApp {
             }
             Key::Named(NamedKey::Escape) => {
                 if self.pdf_viewer.show_search {
-                    self.pdf_viewer.show_search = false;
+                    self.pdf_viewer.close_search_bar();
                     self.handle_pdf_viewer_action(PdfViewerAction::CancelSearch, event_loop);
                     self.handle_pdf_viewer_action(PdfViewerAction::FocusPdfView, event_loop);
                     self.request_redraw();

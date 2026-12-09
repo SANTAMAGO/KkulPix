@@ -14,6 +14,10 @@ use hv_platform_macos::{
 };
 use std::path::PathBuf;
 
+const TOC_MIN_WIDTH: f32 = 200.0;
+const SEARCH_MIN_WIDTH: f32 = 240.0;
+const PDF_MIN_CANVAS_WIDTH: f32 = 220.0;
+
 #[derive(Debug, Clone)]
 pub struct PdfPasswordPrompt {
     pub path: PathBuf,
@@ -136,6 +140,12 @@ impl PdfViewerState {
         self.focus_search_next = true;
     }
 
+    pub fn close_search_bar(&mut self) {
+        self.show_search = false;
+        self.search_focused = false;
+        self.focus_search_next = false;
+    }
+
     pub fn mark_searchable_text_confirmed(&mut self) {
         if let Some(ref mut info) = self.doc_info {
             info.text_layer_status = PdfTextLayerStatus::ConfirmedPresent;
@@ -157,20 +167,46 @@ impl PdfViewerState {
         let border = Color32::from_rgb(48, 52, 66);
         let accent = Color32::from_rgb(245, 204, 84);
         let muted = Color32::from_rgb(148, 156, 174);
+        let width = root_ui.available_width();
+        let min_canvas_width = PDF_MIN_CANVAS_WIDTH.min(width * 0.4);
+        let sidebar_budget = width - min_canvas_width;
+        let single_sidebar = sidebar_budget < TOC_MIN_WIDTH + SEARCH_MIN_WIDTH;
 
         if !self.ui_hidden {
-            self.show_top_bar(root_ui, cfg, cjk_pref, bg_bar, border, accent, &mut actions);
+            self.show_top_bar(
+                root_ui,
+                cfg,
+                cjk_pref,
+                single_sidebar,
+                bg_bar,
+                border,
+                accent,
+                &mut actions,
+            );
             self.show_bottom_bar(root_ui, bg_bar, border, accent, muted, &mut actions);
         }
 
-        // Optional Left TOC Outline Sidebar
-        if self.show_toc && self.doc_info.is_some() && !self.has_modal_overlay() {
-            self.show_toc_sidebar(root_ui, bg_panel, border, accent, muted, &mut actions);
-        }
-
-        // Optional Right Async Search Sidebar (`Cmd+F`)
-        if self.show_search && self.doc_info.is_some() && !self.has_modal_overlay() {
-            self.show_search_sidebar(root_ui, bg_panel, border, accent, muted, &mut actions);
+        if self.doc_info.is_some() && !self.has_modal_overlay() {
+            if single_sidebar && self.show_search {
+                // Keep active searches when a resize leaves room for a single sidebar.
+                self.show_toc = false;
+            }
+            if self.show_toc {
+                let max_width = if self.show_search {
+                    sidebar_budget - SEARCH_MIN_WIDTH
+                } else {
+                    sidebar_budget
+                };
+                self.show_toc_sidebar(
+                    root_ui, max_width, bg_panel, border, accent, muted, &mut actions,
+                );
+            }
+            if self.show_search {
+                let max_width = (root_ui.available_width() - min_canvas_width).max(0.0);
+                self.show_search_sidebar(
+                    root_ui, max_width, bg_panel, border, accent, muted, &mut actions,
+                );
+            }
         }
 
         // Central PDF Canvas (either shows password/error UI, or reserves exact rect for native PDFView)
@@ -237,6 +273,7 @@ impl PdfViewerState {
         root_ui: &mut egui::Ui,
         cfg: &mut PdfViewerConfig,
         cjk_pref: CjkFontPreference,
+        single_sidebar: bool,
         bg_bar: Color32,
         border: Color32,
         accent: Color32,
@@ -254,18 +291,16 @@ impl PdfViewerState {
                     .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(root_ui, |ui| {
-                let tools = egui::Layout::right_to_left(egui::Align::Center);
                 if compact {
                     ui.horizontal_wrapped(|ui| self.show_document_controls(ui, accent, actions));
                     ui.horizontal_wrapped(|ui| {
-                        self.show_reading_controls(ui, cfg, cjk_pref, actions);
+                        self.show_reading_controls(ui, cfg, cjk_pref, single_sidebar, actions);
                     });
                 } else {
                     ui.horizontal_centered(|ui| {
                         self.show_document_controls(ui, accent, actions);
-                        ui.with_layout(tools, |ui| {
-                            self.show_reading_controls(ui, cfg, cjk_pref, actions);
-                        });
+                        ui.separator();
+                        self.show_reading_controls(ui, cfg, cjk_pref, single_sidebar, actions);
                     });
                 }
             });
@@ -313,18 +348,19 @@ impl PdfViewerState {
                 );
             });
 
-        let title_width = ui.available_width().clamp(32.0, 180.0);
-        ui.add_sized(
-            [title_width, 18.0],
-            egui::Label::new(
-                RichText::new(&doc_title)
-                    .size(13.0)
-                    .strong()
-                    .color(Color32::from_rgb(236, 240, 248)),
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(180.0));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&doc_title)
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_rgb(236, 240, 248)),
+                )
+                .truncate(),
             )
-            .truncate(),
-        )
-        .on_hover_text(&doc_title);
+            .on_hover_text(&doc_title);
+        });
 
         if !allows_copying {
             Frame::new()
@@ -379,43 +415,66 @@ impl PdfViewerState {
         ui: &mut egui::Ui,
         cfg: &PdfViewerConfig,
         cjk_pref: CjkFontPreference,
+        single_sidebar: bool,
         actions: &mut Vec<PdfViewerAction>,
     ) {
         let toc_count = self.doc_info.as_ref().map(|d| d.toc.len()).unwrap_or(0);
-        // CJK UI font preference switcher
+        // Paged vs Continuous Scroll toggle
+        let mode_label = match cfg.display_mode {
+            PdfDisplayMode::Paged => "페이지 보기",
+            PdfDisplayMode::ContinuousScroll => "연속 스크롤",
+        };
         if ui
-            .button(RichText::new(format!("CJK: {}", cjk_pref.short_label())).size(11.5))
-            .on_hover_text(format!(
-                "CJK UI/텍스트 글꼴 우선 언어 전환 (현재: {})",
-                cjk_pref.label()
-            ))
+            .button(RichText::new(mode_label).size(11.5))
+            .on_hover_text("PDF 표시 방식 전환: 페이지 넘김 ↔ 연속 스크롤 (M)")
             .clicked()
         {
-            actions.push(PdfViewerAction::CycleCjkFont);
+            actions.push(PdfViewerAction::ToggleDisplayMode);
         }
 
         if ui
-            .button(RichText::new("★ 북마크").size(12.0))
-            .on_hover_text("현재 페이지/위치 북마크 저장 (B) / 목록 (F3)")
+            .selectable_label(
+                cfg.fit_mode == PdfFitMode::FitPage,
+                RichText::new("페이지 맞춤").size(11.5),
+            )
             .clicked()
         {
-            actions.push(PdfViewerAction::AddBookmark);
+            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitPage));
+        }
+        if ui
+            .selectable_label(
+                cfg.fit_mode == PdfFitMode::FitWidth,
+                RichText::new("너비 맞춤").size(11.5),
+            )
+            .clicked()
+        {
+            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitWidth));
         }
 
+        // Zoom controls (independent from TXT font size!)
         if ui
-            .selectable_label(self.show_search, RichText::new("검색").size(12.0))
-            .on_hover_text("PDF 본문 검색 (Cmd+F)")
+            .button(RichText::new("−").size(12.5).strong())
+            .on_hover_text("축소 (Cmd+-)")
             .clicked()
         {
-            if self.show_search {
-                self.show_search = false;
-                actions.push(PdfViewerAction::CancelSearch);
-                actions.push(PdfViewerAction::FocusPdfView);
-            } else {
-                self.open_search_bar();
-                actions.push(PdfViewerAction::FocusHostView);
-            }
+            actions.push(PdfViewerAction::ZoomOut);
         }
+        let zoom_pct = (self.current_scale * 100.0).round().max(1.0) as u32;
+        if ui
+            .button(RichText::new(format!("{zoom_pct}%")).size(11.5))
+            .on_hover_text("확대/축소 초기화 (Cmd+0)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ResetZoom);
+        }
+        if ui
+            .button(RichText::new("+").size(12.5).strong())
+            .on_hover_text("확대 (Cmd+=)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ZoomIn);
+        }
+        ui.separator();
 
         let toc_label = if toc_count > 0 {
             format!("☰ 목차 ({toc_count})")
@@ -428,64 +487,46 @@ impl PdfViewerState {
             .clicked()
         {
             self.show_toc = !self.show_toc;
-        }
-
-        ui.separator();
-
-        // Zoom controls (independent from TXT font size!)
-        if ui
-            .button(RichText::new("+").size(12.5).strong())
-            .on_hover_text("확대 (Cmd+=)")
-            .clicked()
-        {
-            actions.push(PdfViewerAction::ZoomIn);
-        }
-        let zoom_pct = (self.current_scale * 100.0).round() as u32;
-        if ui
-            .button(RichText::new(format!("{zoom_pct}%")).size(11.5))
-            .on_hover_text("확대/축소 초기화 (Cmd+0)")
-            .clicked()
-        {
-            actions.push(PdfViewerAction::ResetZoom);
-        }
-        if ui
-            .button(RichText::new("−").size(12.5).strong())
-            .on_hover_text("축소 (Cmd+-)")
-            .clicked()
-        {
-            actions.push(PdfViewerAction::ZoomOut);
+            if single_sidebar && self.show_toc && self.show_search {
+                self.close_search_bar();
+                actions.push(PdfViewerAction::CancelSearch);
+                actions.push(PdfViewerAction::FocusPdfView);
+            }
         }
 
         if ui
-            .selectable_label(
-                cfg.fit_mode == PdfFitMode::FitWidth,
-                RichText::new("너비 맞춤").size(11.5),
-            )
+            .selectable_label(self.show_search, RichText::new("검색").size(12.0))
+            .on_hover_text("PDF 본문 검색 (Cmd+F)")
             .clicked()
         {
-            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitWidth));
-        }
-        if ui
-            .selectable_label(
-                cfg.fit_mode == PdfFitMode::FitPage,
-                RichText::new("페이지 맞춤").size(11.5),
-            )
-            .clicked()
-        {
-            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitPage));
+            if self.show_search {
+                self.close_search_bar();
+                actions.push(PdfViewerAction::CancelSearch);
+                actions.push(PdfViewerAction::FocusPdfView);
+            } else {
+                self.open_search_bar();
+                actions.push(PdfViewerAction::FocusHostView);
+            }
         }
 
-        // Paged vs Continuous Scroll toggle
-        let mode_label = match cfg.display_mode {
-            PdfDisplayMode::Paged => "페이지 보기",
-            PdfDisplayMode::ContinuousScroll => "연속 스크롤",
-        };
         if ui
-            .button(RichText::new(mode_label).size(11.5))
-            .on_hover_text("PDF 표시 방식 전환: 페이지 넘김 ↔ 연속 스크롤 (M)")
+            .button(RichText::new("★ 북마크").size(12.0))
+            .on_hover_text("현재 페이지/위치 북마크 저장 (B) / 목록 (F3)")
             .clicked()
         {
-            actions.push(PdfViewerAction::ToggleDisplayMode);
+            actions.push(PdfViewerAction::AddBookmark);
+        }
+
+        // CJK UI font preference switcher
+        if ui
+            .button(RichText::new(format!("CJK: {}", cjk_pref.short_label())).size(11.5))
+            .on_hover_text(format!(
+                "CJK UI/텍스트 글꼴 우선 언어 전환 (현재: {})",
+                cjk_pref.label()
+            ))
+            .clicked()
+        {
+            actions.push(PdfViewerAction::CycleCjkFont);
         }
     }
 
@@ -562,20 +603,19 @@ impl PdfViewerState {
                         );
                     }
 
-                    if compact {
-                        self.show_footer_actions(ui, allows_copying, page_count, actions);
-                    } else {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저",
+                    self.show_footer_actions(ui, allows_copying, page_count, actions);
+                    if !compact && ui.available_width() >= 40.0 {
+                        let shortcuts = "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저";
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(shortcuts).size(11.0).color(muted))
+                                        .truncate(),
                                 )
-                                .size(11.0)
-                                .color(muted),
-                            );
-                            ui.separator();
-                            self.show_footer_actions(ui, allows_copying, page_count, actions);
-                        });
+                                .on_hover_text(shortcuts);
+                            },
+                        );
                     }
                 });
             });
@@ -588,6 +628,14 @@ impl PdfViewerState {
         page_count: usize,
         actions: &mut Vec<PdfViewerAction>,
     ) {
+        if ui
+            .button(RichText::new("북마크 목록").size(11.5))
+            .on_hover_text("저장된 북마크 및 마지막 읽은 위치 열기 (F3)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::OpenBookmarks);
+        }
+
         let copy_btn = ui.add_enabled(
             allows_copying && page_count > 0,
             egui::Button::new(RichText::new("복사 (Cmd+C)").size(11.5)),
@@ -602,19 +650,13 @@ impl PdfViewerState {
         if copy_btn.clicked() {
             actions.push(PdfViewerAction::CopySelection);
         }
-
-        if ui
-            .button(RichText::new("북마크 목록").size(11.5))
-            .on_hover_text("저장된 북마크 및 마지막 읽은 위치 열기 (F3)")
-            .clicked()
-        {
-            actions.push(PdfViewerAction::OpenBookmarks);
-        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_toc_sidebar(
         &mut self,
         root_ui: &mut egui::Ui,
+        max_width: f32,
         bg_panel: Color32,
         border: Color32,
         accent: Color32,
@@ -627,10 +669,10 @@ impl PdfViewerState {
             .map(|d| d.toc.clone())
             .unwrap_or_default();
 
+        let max_width = max_width.min(380.0);
         egui::Panel::left("hv_pdf_toc_sidebar")
-            .default_size(260.0)
-            .min_size(200.0)
-            .max_size(380.0)
+            .default_size(260.0_f32.min(max_width))
+            .size_range(TOC_MIN_WIDTH.min(max_width)..=max_width)
             .show_separator_line(false)
             .frame(
                 Frame::new()
@@ -647,7 +689,7 @@ impl PdfViewerState {
                             .color(accent),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        if ui.button("닫기").clicked() {
                             self.show_toc = false;
                         }
                     });
@@ -733,9 +775,11 @@ impl PdfViewerState {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_search_sidebar(
         &mut self,
         root_ui: &mut egui::Ui,
+        max_width: f32,
         bg_panel: Color32,
         border: Color32,
         accent: Color32,
@@ -748,10 +792,10 @@ impl PdfViewerState {
             .map(|d| d.text_layer_status)
             .unwrap_or(PdfTextLayerStatus::ConfirmedPresent);
 
+        let max_width = max_width.min(420.0);
         egui::Panel::right("hv_pdf_search_sidebar")
-            .default_size(295.0)
-            .min_size(240.0)
-            .max_size(420.0)
+            .default_size(295.0_f32.min(max_width))
+            .size_range(SEARCH_MIN_WIDTH.min(max_width)..=max_width)
             .show_separator_line(false)
             .frame(
                 Frame::new()
@@ -768,8 +812,8 @@ impl PdfViewerState {
                             .color(accent),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
-                            self.show_search = false;
+                        if ui.button("닫기").clicked() {
+                            self.close_search_bar();
                             actions.push(PdfViewerAction::CancelSearch);
                             actions.push(PdfViewerAction::FocusPdfView);
                         }
@@ -1061,14 +1105,12 @@ impl PdfViewerState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn narrow_window_toolbars_leave_room_for_the_pdf_canvas() {
-        let ctx = egui::Context::default();
+    fn opened_viewer(title: String) -> PdfViewerState {
         let mut viewer = PdfViewerState::default();
         viewer.set_opened(
             PdfDocumentInfo {
                 path: PathBuf::from("poster.pdf"),
-                title: "A long PDF title ".repeat(16),
+                title,
                 page_count: 220,
                 allows_copying: false,
                 text_layer_status: PdfTextLayerStatus::ConfirmedPresent,
@@ -1077,27 +1119,129 @@ mod tests {
             0,
             1.0,
         );
+        viewer
+    }
+
+    fn draw_pdf_viewer(
+        ctx: &egui::Context,
+        viewer: &mut PdfViewerState,
+        cfg: &mut PdfViewerConfig,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> (Rect, egui::FullOutput, Vec<PdfViewerAction>) {
+        let mut canvas = None;
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 872.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                (canvas, actions) = viewer.show(ui, cfg, CjkFontPreference::Korean);
+            },
+        );
+        output.textures_delta.clear();
+        (
+            canvas.expect("the open document should have a PDF canvas"),
+            output,
+            actions,
+        )
+    }
+
+    fn text_rect(output: &egui::FullOutput, text: &str) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.text() == text => {
+                    Some(Rect::from_min_size(label.pos, label.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {text}"))
+    }
+
+    #[test]
+    fn narrow_window_toolbars_leave_room_for_the_pdf_canvas() {
+        let ctx = egui::Context::default();
+        let mut viewer = opened_viewer("A long PDF title ".repeat(16));
         let mut cfg = PdfViewerConfig::default();
 
         for width in [500.0, 400.0] {
-            let mut canvas = None;
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        Vec2::new(width, 872.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    canvas = viewer.show(ui, &mut cfg, CjkFontPreference::Korean).0;
-                },
-            );
-            output.textures_delta.clear();
-            let canvas = canvas.expect("the open document should have a PDF canvas");
+            let (canvas, _, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, vec![]);
             assert!(canvas.width() >= width - 1.0, "{canvas:?}");
             assert!(canvas.min.y < 160.0, "{canvas:?}");
             assert!(canvas.height() > 650.0, "{canvas:?}");
         }
+    }
+
+    #[test]
+    fn zoom_and_footer_order_and_natural_title_width_match_at_both_window_widths() {
+        let ctx = egui::Context::default();
+        let mut viewer = opened_viewer("a.pdf".into());
+        let mut cfg = PdfViewerConfig::default();
+        viewer.current_scale = 0.001;
+
+        for width in [1280.0, 920.0, 400.0] {
+            let (_, output, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, vec![]);
+            let minus = text_rect(&output, "−");
+            let percent = text_rect(&output, "1%");
+            let plus = text_rect(&output, "+");
+            assert!(minus.max.x < percent.min.x && percent.max.x < plus.min.x);
+            let bookmarks = text_rect(&output, "북마크 목록");
+            let copy = text_rect(&output, "복사 (Cmd+C)");
+            assert!(bookmarks.max.x < copy.min.x);
+            let title = text_rect(&output, "a.pdf");
+            let badge = text_rect(&output, "PDF");
+            assert!((0.0..24.0).contains(&(title.min.x - badge.max.x)));
+        }
+    }
+
+    #[test]
+    fn sidebars_leave_a_pdf_canvas_and_switch_to_one_panel_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut viewer = opened_viewer("a.pdf".into());
+        let mut cfg = PdfViewerConfig::default();
+        viewer.show_toc = true;
+        viewer.open_search_bar();
+
+        let (canvas, _, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 680.0, vec![]);
+        assert!(viewer.show_toc && viewer.show_search);
+        assert!(canvas.min.x >= TOC_MIN_WIDTH && canvas.max.x <= 680.0 - SEARCH_MIN_WIDTH);
+        assert!(canvas.width() >= PDF_MIN_CANVAS_WIDTH - 1.0, "{canvas:?}");
+
+        let (canvas, output, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 440.0, vec![]);
+        assert!(!viewer.show_toc && viewer.show_search);
+        assert_eq!(canvas.min.x, 0.0);
+        assert!(canvas.width() >= 175.0, "{canvas:?}");
+
+        let toc = text_rect(&output, "☰ 목차").center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: toc,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw_pdf_viewer(
+            &ctx,
+            &mut viewer,
+            &mut cfg,
+            440.0,
+            vec![egui::Event::PointerMoved(toc), button(true)],
+        );
+        let (canvas, _, actions) =
+            draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 440.0, vec![button(false)]);
+        assert!(viewer.show_toc && !viewer.show_search);
+        assert!(!viewer.search_focused);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, PdfViewerAction::CancelSearch))
+        );
+        assert!(canvas.min.x > 0.0 && canvas.width() >= 175.0, "{canvas:?}");
     }
 }
