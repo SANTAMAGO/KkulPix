@@ -80,7 +80,7 @@ KkulPix includes a native, distraction-free reader tailored for long-form Korean
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### Option 1: Install from `.dmg`
-1. Download the latest published Apple Silicon DMG from [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) (latest published release: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg); for `v0.2.0` builds from this branch, use Option 2 below).
+1. Download the latest published Apple Silicon DMG from [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) (latest published release: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg); for `v0.2.1` builds from this branch, use Option 2 below).
 2. Double-click the `.dmg` and drag **`KkulPix.app`** into **`Applications`**.
 3. Local builds created by `./bundle/build-dmg.sh` use ad-hoc signing for personal use. For public distribution to other macOS users, sign `KkulPix.app` with an Apple **Developer ID Application** certificate and notarize the DMG via Apple Notary (`xcrun notarytool`).
 
@@ -98,7 +98,7 @@ cargo fetch --locked
 # Build KkulPix.app and the local DMG
 ./bundle/build-dmg.sh
 ```
-The local build creates `dist/KkulPix.app` and `dist/KkulPix-0.2.0-arm64.dmg` on your Mac. The `dist/` directory is created by the build and is excluded from Git.
+The local build creates `dist/KkulPix.app` and `dist/KkulPix-0.2.1-arm64.dmg` on your Mac. The `dist/` directory is created by the build and is excluded from Git.
 
 ---
 
@@ -195,7 +195,7 @@ KkulPix/
     ├── Info.plist              # macOS bundle metadata & document associations
     ├── AppIcon.icns            # Multi-resolution KkulPix icon
     ├── build-app.sh            # Build & ad-hoc sign dist/KkulPix.app
-    └── build-dmg.sh            # Package compressed dist/KkulPix-0.2.0-arm64.dmg
+    └── build-dmg.sh            # Package compressed dist/KkulPix-0.2.1-arm64.dmg
 ```
 
 ## License

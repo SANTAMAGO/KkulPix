@@ -80,7 +80,7 @@ KkulPix는 장편 한국 웹소설과 회차별 텍스트 압축파일을 쾌적
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### 방법 1: `.dmg` 설치 파일 사용
-1. [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases)에서 공개된 Apple Silicon용 DMG를 내려받습니다(현재 공개 릴리스: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg), `v0.2.0` 텍스트 뷰어 브랜치 빌드는 아래 방법 2 사용).
+1. [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases)에서 공개된 Apple Silicon용 DMG를 내려받습니다(현재 공개 릴리스: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg), `v0.2.1` 텍스트·PDF 뷰어 브랜치 빌드는 아래 방법 2 사용).
 2. **`KkulPix.app`** 아이콘을 **`Applications` (응용 프로그램)** 폴더로 드래그합니다.
 3. `./bundle/build-dmg.sh`의 기본 빌드는 로컬 사용을 위한 Ad-hoc 서명을 사용합니다. 일반 사용자에게 배포할 때는 Apple **Developer ID Application** 인증서 서명과 Apple 공증(`xcrun notarytool`)을 적용하는 것을 권장합니다.
 
@@ -98,7 +98,7 @@ cargo fetch --locked
 # KkulPix.app과 로컬 DMG 생성
 ./bundle/build-dmg.sh
 ```
-로컬 빌드가 완료되면 `dist/KkulPix.app`과 `dist/KkulPix-0.2.0-arm64.dmg`가 생성됩니다. `dist/`는 빌드 시 만들어지는 폴더이며 Git 추적에서 제외됩니다.
+로컬 빌드가 완료되면 `dist/KkulPix.app`과 `dist/KkulPix-0.2.1-arm64.dmg`가 생성됩니다. `dist/`는 빌드 시 만들어지는 폴더이며 Git 추적에서 제외됩니다.
 
 ---
 

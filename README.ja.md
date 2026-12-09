@@ -77,7 +77,7 @@ KkulPix には長編小説や話数入り書庫を快適に閲覧できるネイ
 - **Apple Silicon** (`arm64`: M1 / M2 / M3 / M4)
 
 ### 方法 1: `.dmg` インストーラーから導入
-1. [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) から公開済みの Apple Silicon 版 DMG をダウンロードします（公開中の最新版: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg)。`v0.2.0` のローカルビルドは下記の方法 2 を使用してください）。
+1. [GitHub Releases](https://github.com/SANTAMAGO/KkulPix/releases) から公開済みの Apple Silicon 版 DMG をダウンロードします（公開中の最新版: [KkulPix v0.1.4 DMG](https://github.com/SANTAMAGO/KkulPix/releases/download/v0.1.4/KkulPix-0.1.4-arm64.dmg)。`v0.2.1` のローカルビルドは下記の方法 2 を使用してください）。
 2. **`KkulPix.app`** を **`Applications`** フォルダへドラッグします。
 3. `./bundle/build-dmg.sh` のローカルビルドは個人利用向けの Ad-hoc 署名を使用します。一般配布する場合は Apple の **Developer ID Application** 証明書による署名と Apple 公証（`xcrun notarytool`）を実施してください。
 
@@ -95,7 +95,7 @@ cargo fetch --locked
 # KkulPix.app とローカル DMG を生成
 ./bundle/build-dmg.sh
 ```
-ローカルビルドが完了すると、お使いの Mac に `dist/KkulPix.app` と `dist/KkulPix-0.2.0-arm64.dmg` が生成されます。`dist/` はビルド時に作成され、Git の追跡対象外です。
+ローカルビルドが完了すると、お使いの Mac に `dist/KkulPix.app` と `dist/KkulPix-0.2.1-arm64.dmg` が生成されます。`dist/` はビルド時に作成され、Git の追跡対象外です。
 
 ---
 

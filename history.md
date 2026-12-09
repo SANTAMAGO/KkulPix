@@ -6,7 +6,17 @@
 
 ## 2026-12-09
 
-### 1. 레거시 ZIP 책갈피 복구 · 네이티브 macOS PDF 읽기 모드(`PDFKit`) · 한중일(CJK) Core Text 글꼴 캐스케이드 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` CJK TTC 글꼴 인덱스 패닉 수정 · PDF 텍스트 표본 판별 개선 (`feat/text-viewer` 최신)
+- **[P1] 파일 기준 TTC 인덱스 조회 및 렌더러 사전 검증으로 글꼴 패닉 차단** ([crates/hv-platform-macos/src/fonts.rs](crates/hv-platform-macos/src/fonts.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - 제한된 환경에서 Core Text가 가변 폰트 컬렉션(`PingFangUI.ttc`, 실제 32페이스)의 가변 인스턴스까지 펼친 설명자 순번(`180`, `186`)을 TTC 인덱스로 오인해 `egui`/`harfrust`가 패닉하던 문제를 수정했습니다.
+  - `skrifa::raw::FileRef`로 실제 `.ttc`/`.ttf`/`.otf` 파일을 직접 열어 `nameID=6` 및 `fvar` named instance PostScript 이름으로 정확한 파일 페이스 인덱스(`PingFang.ttc`: SC `3`/TC `2`, `PingFangUI.ttc`: SC `20`/TC `21`)를 조회하며, 이름을 안정적으로 찾을 수 없으면 임의 인덱스로 대체하지 않고 해당 후보를 건너뜁니다.
+  - 시작 기본 글꼴·Core Text 후보·지역 전환(`KO → JA → ZH-S → ZH-T`) 전 경로에 `font_face_count` + `harfrust::Font::new` + `skrifa::FontRef::from_index` 사전 검증(`validate_font_face_for_renderer`)을 적용하고, 실패 후보는 경고 로그 후 다음 대체 글꼴로 복구하며 새 세트가 검증되기 전에는 기존 글꼴 세트와 `config.toml`을 유지합니다.
+- **[P3] PDF 텍스트 레이어 3상태 표본 판별 및 검색 상태 동기화** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - `PdfTextLayerStatus::{ConfirmedPresent, ConfirmedAbsentAllPages, UnverifiedSampleEmpty}`를 도입해 전 페이지를 확인한 스캔 PDF와 일부 표본(24쪽)만 비어 있는 대용량/혼합 PDF(예: 49쪽 중 2쪽에만 텍스트)를 구분했습니다.
+  - 표본 검사 결과와 무관하게 검색을 항상 허용하고, 검색 결과 발견 시 `ConfirmedPresent`로 즉시 승격하며 첫 일치 페이지로 이동·HUD 페이지 표시를 동기화합니다.
+- **버전 상향**: `0.2.0` → `0.2.1` ([Cargo.toml](Cargo.toml), [bundle/Info.plist](bundle/Info.plist), [bundle/build-dmg.sh](bundle/build-dmg.sh)).
+
+### 2. 레거시 ZIP 책갈피 복구 · 네이티브 macOS PDF 읽기 모드(`PDFKit`) · 한중일(CJK) Core Text 글꼴 캐스케이드 (`1a2f763`)
 - **[P2] 레거시 ZIP 책갈피(`entry_id` 없음) 원래 회차 복구 및 안전 처리** ([crates/hv-vfs/src/container.rs](crates/hv-vfs/src/container.rs), [crates/hv-vfs/src/archive.rs](crates/hv-vfs/src/archive.rs), [crates/hv-core/src/bookmarks.rs](crates/hv-core/src/bookmarks.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - `entry_id`가 없는 이전 버전 `bookmarks.toml`의 ZIP 책갈피(예: CP949 `가.txt`)를 `Auto`/`CP949`/`CP437` 인코딩 변경 후 열어도, 현재 표시명과 모든 레거시 인코딩 후보를 ZIP `stable_entry_id` 기준으로 중복 제거해 단일 후보면 정확히 해당 회차·위치로 복원하고 `BookmarkStore::upgrade_legacy_entry_id`로 `entry_id`를 승격합니다.
   - 후보가 0개이거나 2개 이상(모호함)일 때는 임의의 회차로 이동하거나 기존 책갈피를 덮어쓰지 않고, 안내 토스트와 함께 회차/이미지 선택 목록(`PendingArchivePicker`)을 열어 사용자가 직접 고르게 하며 이전 오프셋을 다른 회차에 적용하지 않습니다.

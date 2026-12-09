@@ -2,12 +2,13 @@ pub mod fonts;
 pub mod pdf;
 
 pub use fonts::{
-    CjkFontSet, ResolvedSystemFont, resolve_cjk_cascade_for_language, resolve_cjk_font_set,
-    resolve_font_by_postscript_name,
+    CjkFontSet, ResolvedSystemFont, font_face_count, resolve_cjk_cascade_for_language,
+    resolve_cjk_font_set, resolve_font_by_postscript_name, resolve_ttc_index_in_bytes,
+    resolve_ttc_index_in_file,
 };
 pub use pdf::{
     NativePdfController, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome, PdfSearchMatch,
-    PdfSearchSnapshot, PdfTocItem,
+    PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem,
 };
 
 use std::path::{Path, PathBuf};

@@ -1398,11 +1398,12 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hv-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "egui",
  "egui-winit",
+ "harfrust",
  "hv-cache",
  "hv-core",
  "hv-decoder",
@@ -1412,6 +1413,7 @@ dependencies = [
  "hv-vfs",
  "lru",
  "rayon",
+ "skrifa",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
@@ -1420,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "hv-cache"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "hv-core",
@@ -1433,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "hv-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "directories",
  "serde",
@@ -1443,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "hv-decoder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "hv-core",
@@ -1463,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "hv-platform-macos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hv-core",
  "objc2 0.6.5",
@@ -1472,12 +1474,13 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "rfd",
+ "skrifa",
  "tracing",
 ]
 
 [[package]]
 name = "hv-renderer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1492,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "hv-text"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hv-core",
  "lru",
@@ -1501,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "hv-vfs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alphanumeric-sort",
  "hv-core",

@@ -10,7 +10,7 @@ use egui::{
 };
 use hv_core::{CjkFontPreference, PdfDisplayMode, PdfFitMode, PdfViewerConfig};
 use hv_platform_macos::{
-    PdfDestinationPos, PdfDocumentInfo, PdfSearchSnapshot,
+    PdfDestinationPos, PdfDocumentInfo, PdfSearchSnapshot, PdfTextLayerStatus,
 };
 use std::path::PathBuf;
 
@@ -134,6 +134,12 @@ impl PdfViewerState {
     pub fn open_search_bar(&mut self) {
         self.show_search = true;
         self.focus_search_next = true;
+    }
+
+    pub fn mark_searchable_text_confirmed(&mut self) {
+        if let Some(ref mut info) = self.doc_info {
+            info.text_layer_status = PdfTextLayerStatus::ConfirmedPresent;
+        }
     }
 
     /// Renders the PDF viewer HUD bars, optional TOC/Search sidebars, password/error overlays,
@@ -699,11 +705,11 @@ impl PdfViewerState {
         muted: Color32,
         actions: &mut Vec<PdfViewerAction>,
     ) {
-        let has_searchable_text = self
+        let text_layer_status = self
             .doc_info
             .as_ref()
-            .map(|d| d.has_searchable_text)
-            .unwrap_or(true);
+            .map(|d| d.text_layer_status)
+            .unwrap_or(PdfTextLayerStatus::ConfirmedPresent);
 
         egui::Panel::right("hv_pdf_search_sidebar")
             .default_size(295.0)
@@ -775,22 +781,47 @@ impl PdfViewerState {
                     }
                 });
 
-                if !has_searchable_text {
-                    ui.add_space(8.0);
-                    Frame::new()
-                        .fill(Color32::from_rgb(56, 44, 24))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(168, 128, 52)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "검색 가능한 텍스트 레이어가 없습니다 (스캔본/이미지 PDF).",
-                                )
-                                .size(12.0)
-                                .color(Color32::from_rgb(255, 224, 148)),
-                            );
-                        });
+                if self.search_snapshot.matches.is_empty() {
+                    match text_layer_status {
+                        PdfTextLayerStatus::ConfirmedPresent => {}
+                        PdfTextLayerStatus::ConfirmedAbsentAllPages => {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(Color32::from_rgb(56, 44, 24))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(168, 128, 52)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "검색 가능한 텍스트 레이어가 없습니다 (스캔본/이미지 PDF).",
+                                        )
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(255, 224, 148)),
+                                    );
+                                });
+                        }
+                        PdfTextLayerStatus::UnverifiedSampleEmpty {
+                            sampled_pages,
+                            total_pages,
+                        } => {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(Color32::from_rgb(32, 38, 52))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(76, 98, 138)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "표본 {sampled_pages}/{total_pages}쪽에서는 텍스트가 확인되지 않았습니다. 검색 시 전체 페이지를 확인합니다."
+                                        ))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(198, 214, 242)),
+                                    );
+                                });
+                        }
+                    }
                 }
 
                 ui.add_space(6.0);

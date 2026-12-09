@@ -71,89 +71,324 @@ pub enum UserEvent {
 /// Covers Latin (SF Pro / SF Mono), Korean (`ko`), Japanese (`ja`), Simplified Chinese (`zh-Hans`),
 /// Traditional Chinese (`zh-Hant`), and CJK punctuation/symbols (`CJKSymbolsFallback.ttc`) across
 /// UI Proportional, UI Monospace, and Text Viewer Sans/Serif/Mono families according to `cjk_pref`.
-fn configure_system_fonts(ctx: &egui::Context, cjk_pref: CjkFontPreference) {
+#[derive(Debug, Clone)]
+struct FontCandidate {
+    key_prefix: String,
+    path: PathBuf,
+    /// When `Some`, the face's actual PostScript name (or `fvar` named instance) in the file MUST
+    /// match this name at `ttc_index`; mismatches are rejected instead of silently picking a wrong face.
+    expected_postscript_name: Option<String>,
+    ttc_index: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SystemFontPlan {
+    latin_sans: Vec<FontCandidate>,
+    latin_mono: Vec<FontCandidate>,
+    symbols: Vec<FontCandidate>,
+    cjk_sans_slots: Vec<Vec<FontCandidate>>,
+    cjk_serif_slots: Vec<Vec<FontCandidate>>,
+    cjk_symbols: Vec<FontCandidate>,
+}
+
+struct ValidatedFontBundle {
+    defs: egui::FontDefinitions,
+    cjk_sans_loaded: usize,
+    loaded_faces: Vec<(String, PathBuf, u32)>,
+}
+
+type SharedFontBlob = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Validates that `(bytes, ttc_index)` is an in-bounds, renderer-parseable font face using the
+/// EXACT `skrifa` + `harfrust` parsers that `egui`/`epaint` uses, preventing any runtime panic on
+/// out-of-bounds TTC indices, corrupted files, or unsupported tables.
+fn validate_font_face_for_renderer(
+    bytes: &SharedFontBlob,
+    ttc_index: u32,
+    expected_ps_name: Option<&str>,
+) -> Result<(), String> {
+    let slice: &[u8] = (**bytes).as_ref();
+    let face_count = hv_platform_macos::font_face_count(slice)
+        .ok_or_else(|| "not a valid TrueType/OpenType font or TTC container".to_string())?;
+    if ttc_index >= face_count {
+        return Err(format!(
+            "TTC face index {ttc_index} out of bounds (file contains {face_count} faces)"
+        ));
+    }
+    if let Some(ps_name) = expected_ps_name {
+        let matched_idx = hv_platform_macos::resolve_ttc_index_in_bytes(slice, ps_name);
+        if matched_idx != Some(ttc_index) {
+            return Err(format!(
+                "PostScript name '{ps_name}' does not match face index {ttc_index} (file lookup returned {matched_idx:?})"
+            ));
+        }
+    }
+
+    // Exact shaper parse performed by `epaint::text::FontFace::new`
+    let blob = harfrust::font::Blob::from(Arc::clone(bytes));
+    if harfrust::Font::new(blob, ttc_index).is_none() {
+        return Err(format!("harfrust failed to parse face index {ttc_index}"));
+    }
+
+    // Exact outline/charmap parse performed by `epaint::text::FontFace::new`
+    let skrifa_font = skrifa::FontRef::from_index(slice, ttc_index)
+        .map_err(|err| format!("skrifa failed to parse face index {ttc_index}: {err}"))?;
+    let _ = skrifa::MetadataProvider::charmap(&skrifa_font);
+    let _ = skrifa::MetadataProvider::outline_glyphs(&skrifa_font);
+    Ok(())
+}
+
+fn build_system_font_plan(cjk_pref: CjkFontPreference) -> SystemFontPlan {
+    let cjk_set = hv_platform_macos::resolve_cjk_font_set(cjk_pref.bcp47());
+
+    let to_candidate = |prefix: &str, f: &hv_platform_macos::ResolvedSystemFont| FontCandidate {
+        key_prefix: format!("{prefix}_{}", f.postscript_name),
+        path: f.path.clone(),
+        expected_postscript_name: Some(f.postscript_name.clone()),
+        ttc_index: f.ttc_index,
+    };
+
+    let mut cjk_sans_slots: Vec<Vec<FontCandidate>> = cjk_set
+        .sans_slots
+        .iter()
+        .enumerate()
+        .map(|(slot_idx, slot)| {
+            slot.iter()
+                .map(|f| to_candidate(&format!("cjk_sans_{slot_idx}"), f))
+                .collect()
+        })
+        .collect();
+
+    if cjk_sans_slots.is_empty() && !cjk_set.sans.is_empty() {
+        cjk_sans_slots = cjk_set
+            .sans
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| vec![to_candidate(&format!("cjk_sans_{idx}"), f)])
+            .collect();
+    }
+
+    let mut cjk_serif_slots: Vec<Vec<FontCandidate>> = cjk_set
+        .serif_slots
+        .iter()
+        .enumerate()
+        .map(|(slot_idx, slot)| {
+            slot.iter()
+                .map(|f| to_candidate(&format!("cjk_serif_{slot_idx}"), f))
+                .collect()
+        })
+        .collect();
+
+    if cjk_serif_slots.is_empty() && !cjk_set.serif.is_empty() {
+        cjk_serif_slots = cjk_set
+            .serif
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| vec![to_candidate(&format!("cjk_serif_{idx}"), f)])
+            .collect();
+    }
+
+    let cjk_symbols: Vec<FontCandidate> = cjk_set
+        .symbols
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| to_candidate(&format!("cjk_sym_{idx}"), f))
+        .collect();
+
+    SystemFontPlan {
+        latin_sans: vec![
+            FontCandidate {
+                key_prefix: "sf_pro".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "helvetica_neue".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/HelveticaNeue.ttc"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+        ],
+        latin_mono: vec![
+            FontCandidate {
+                key_prefix: "sf_mono".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/SFNSMono.ttf"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "monaco".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/Monaco.ttf"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "menlo".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+        ],
+        symbols: vec![FontCandidate {
+            key_prefix: "apple_symbols".to_string(),
+            path: PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
+            expected_postscript_name: None,
+            ttc_index: 0,
+        }],
+        cjk_sans_slots,
+        cjk_serif_slots,
+        cjk_symbols,
+    }
+}
+
+/// Builds a complete, renderer-validated `egui::FontDefinitions` from `plan`.
+/// Every single candidate is checked for file readability, TTC index bounds, PostScript name
+/// consistency, `harfrust` shaping parse, and `skrifa` outline parse before registration.
+/// Failing candidates are logged and skipped without ever crashing the app.
+fn build_validated_font_definitions(plan: &SystemFontPlan) -> ValidatedFontBundle {
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded_by_key: HashMap<(PathBuf, u32), String> = HashMap::new();
+    let mut shared_blobs: HashMap<PathBuf, SharedFontBlob> = HashMap::new();
+    let mut loaded_faces: Vec<(String, PathBuf, u32)> = Vec::new();
 
-    let mut load_font = |preferred_name: &str, path: &std::path::Path, ttc_index: u32| -> Option<String> {
-        let key = (path.to_path_buf(), ttc_index);
+    let mut try_register = |cand: &FontCandidate| -> Option<String> {
+        let key = (cand.path.clone(), cand.ttc_index);
         if let Some(existing) = loaded_by_key.get(&key) {
             return Some(existing.clone());
         }
-        let bytes = std::fs::read(path).ok()?;
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = ttc_index;
-        let name = preferred_name.to_owned();
+        let bytes: SharedFontBlob = if let Some(cached) = shared_blobs.get(&cand.path) {
+            Arc::clone(cached)
+        } else {
+            match std::fs::read(&cand.path) {
+                Ok(raw) => {
+                    let arc: SharedFontBlob = Arc::new(raw);
+                    shared_blobs.insert(cand.path.clone(), Arc::clone(&arc));
+                    arc
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping font candidate '{}' ({}, index={}): read failed: {err}",
+                        cand.expected_postscript_name
+                            .as_deref()
+                            .unwrap_or(&cand.key_prefix),
+                        cand.path.display(),
+                        cand.ttc_index
+                    );
+                    return None;
+                }
+            }
+        };
+
+        if let Err(reason) = validate_font_face_for_renderer(
+            &bytes,
+            cand.ttc_index,
+            cand.expected_postscript_name.as_deref(),
+        ) {
+            tracing::warn!(
+                "Skipping invalid font candidate '{}' ({}, index={}): {reason}",
+                cand.expected_postscript_name
+                    .as_deref()
+                    .unwrap_or(&cand.key_prefix),
+                cand.path.display(),
+                cand.ttc_index
+            );
+            return None;
+        }
+
+        let name = cand.key_prefix.clone();
+        let data = egui::FontData::from_blob(Arc::clone(&bytes), cand.ttc_index);
         fonts.font_data.insert(name.clone(), Arc::new(data));
         loaded_by_key.insert(key, name.clone());
+        loaded_faces.push((
+            cand.expected_postscript_name
+                .clone()
+                .unwrap_or_else(|| name.clone()),
+            cand.path.clone(),
+            cand.ttc_index,
+        ));
         Some(name)
     };
 
-    let sf_pro = load_font("sf_pro", std::path::Path::new("/System/Library/Fonts/SFNS.ttf"), 0);
-    let apple_symbols = load_font(
-        "apple_symbols",
-        std::path::Path::new("/System/Library/Fonts/Apple Symbols.ttf"),
-        0,
-    );
-    let mono_primary = load_font(
-        "sf_mono",
-        std::path::Path::new("/System/Library/Fonts/SFNSMono.ttf"),
-        0,
-    )
-    .or_else(|| load_font("monaco", std::path::Path::new("/System/Library/Fonts/Monaco.ttf"), 0));
+    let sf_pro = plan.latin_sans.iter().find_map(&mut try_register);
+    let apple_symbols = plan.symbols.iter().find_map(&mut try_register);
+    let mono_primary = plan.latin_mono.iter().find_map(&mut try_register);
 
-    // Dynamically resolve macOS CJK Sans, Serif, and CJK Symbols faces via Core Text cascade
-    let cjk_set = hv_platform_macos::resolve_cjk_font_set(cjk_pref.bcp47());
     let mut cjk_sans_names: Vec<String> = Vec::new();
-    for (idx, font) in cjk_set.sans.iter().enumerate() {
-        let key_name = format!("cjk_sans_{idx}_{}", font.postscript_name);
-        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+    for slot in &plan.cjk_sans_slots {
+        if let Some(name) = slot.iter().find_map(&mut try_register)
             && !cjk_sans_names.contains(&name)
         {
             cjk_sans_names.push(name);
         }
     }
 
-    // Fallback safety if Core Text returned no Korean sans face
+    // Last-resort direct macOS built-in CJK fallbacks if all Core Text slots failed validation
     if cjk_sans_names.is_empty() {
-        if let Some(name) = load_font(
-            "apple_sd_gothic",
-            std::path::Path::new("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
-            0,
-        ) {
-            cjk_sans_names.push(name);
-        } else if let Some(name) = load_font(
-            "apple_gothic",
-            std::path::Path::new("/System/Library/Fonts/Supplemental/AppleGothic.ttf"),
-            0,
-        ) {
-            cjk_sans_names.push(name);
+        let emergency_cjk = [
+            FontCandidate {
+                key_prefix: "fallback_sd_gothic".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+                expected_postscript_name: Some("AppleSDGothicNeo-Regular".to_string()),
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "fallback_apple_gothic".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/Supplemental/AppleGothic.ttf"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "fallback_hiragino_gb".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "fallback_stheiti".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+            FontCandidate {
+                key_prefix: "fallback_arial_unicode".to_string(),
+                path: PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+                expected_postscript_name: None,
+                ttc_index: 0,
+            },
+        ];
+        for cand in &emergency_cjk {
+            if let Some(name) = try_register(cand)
+                && !cjk_sans_names.contains(&name)
+            {
+                cjk_sans_names.push(name);
+            }
         }
     }
 
     let mut cjk_serif_names: Vec<String> = Vec::new();
-    for (idx, font) in cjk_set.serif.iter().enumerate() {
-        let key_name = format!("cjk_serif_{idx}_{}", font.postscript_name);
-        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+    for slot in &plan.cjk_serif_slots {
+        if let Some(name) = slot.iter().find_map(&mut try_register)
             && !cjk_serif_names.contains(&name)
         {
             cjk_serif_names.push(name);
         }
     }
-    if cjk_serif_names.is_empty()
-        && let Some(name) = load_font(
-            "apple_myungjo",
-            std::path::Path::new("/System/Library/Fonts/Supplemental/AppleMyungjo.ttf"),
-            0,
-        )
-    {
-        cjk_serif_names.push(name);
+    if cjk_serif_names.is_empty() {
+        let emergency_serif = FontCandidate {
+            key_prefix: "fallback_apple_myungjo".to_string(),
+            path: PathBuf::from("/System/Library/Fonts/Supplemental/AppleMyungjo.ttf"),
+            expected_postscript_name: None,
+            ttc_index: 0,
+        };
+        if let Some(name) = try_register(&emergency_serif) {
+            cjk_serif_names.push(name);
+        }
     }
 
     let mut cjk_symbol_names: Vec<String> = Vec::new();
-    for (idx, font) in cjk_set.symbols.iter().enumerate() {
-        let key_name = format!("cjk_sym_{idx}_{}", font.postscript_name);
-        if let Some(name) = load_font(&key_name, &font.path, font.ttc_index)
+    for cand in &plan.cjk_symbols {
+        if let Some(name) = try_register(cand)
             && !cjk_symbol_names.contains(&name)
         {
             cjk_symbol_names.push(name);
@@ -252,7 +487,52 @@ fn configure_system_fonts(ctx: &egui::Context, cjk_pref: CjkFontPreference) {
         .families
         .insert(egui::FontFamily::Name("text_mono".into()), text_mono);
 
-    ctx.set_fonts(fonts);
+    ValidatedFontBundle {
+        defs: fonts,
+        cjk_sans_loaded: cjk_sans_names.len(),
+        loaded_faces,
+    }
+}
+
+/// Prepares and applies a validated macOS system font bundle for `cjk_pref`.
+/// Falls back to the default Korean verified set (or egui's built-in defaults) if the requested
+/// regional font set yields zero usable CJK faces, guaranteeing startup & switching never panic.
+fn configure_system_fonts(ctx: &egui::Context, cjk_pref: CjkFontPreference) -> bool {
+    let plan = build_system_font_plan(cjk_pref);
+    let bundle = build_validated_font_definitions(&plan);
+    if bundle.cjk_sans_loaded > 0 {
+        tracing::info!(
+            "Configured validated system fonts for {}: {:?}",
+            cjk_pref.bcp47(),
+            bundle
+                .loaded_faces
+                .iter()
+                .map(|(ps, p, idx)| format!(
+                    "{ps}@{}#{idx}",
+                    p.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                ))
+                .collect::<Vec<_>>()
+        );
+        ctx.set_fonts(bundle.defs);
+        return true;
+    }
+
+    if cjk_pref != CjkFontPreference::Korean {
+        let fallback_plan = build_system_font_plan(CjkFontPreference::Korean);
+        let fallback_bundle = build_validated_font_definitions(&fallback_plan);
+        if fallback_bundle.cjk_sans_loaded > 0 {
+            tracing::warn!(
+                "No usable CJK system fonts for {}; fell back to default Korean verified font set",
+                cjk_pref.bcp47()
+            );
+            ctx.set_fonts(fallback_bundle.defs);
+            return false;
+        }
+    }
+
+    // Apply whatever validated non-CJK defaults we have so the app still opens cleanly
+    ctx.set_fonts(bundle.defs);
+    false
 }
 
 /// Applies a cohesive, high-contrast Dark Studio theme (Honeyview / Lightroom style)
@@ -775,8 +1055,23 @@ impl KkulPixApp {
         if self.config.cjk_font_preference == pref {
             return;
         }
+        // Prepare and validate the complete new font bundle BEFORE touching UI or saving config!
+        let plan = build_system_font_plan(pref);
+        let bundle = build_validated_font_definitions(&plan);
+        if bundle.cjk_sans_loaded == 0 {
+            tracing::warn!(
+                "Keeping current working font set: no usable CJK fonts validated for {}",
+                pref.bcp47()
+            );
+            self.show_toast(format!(
+                "CJK 글꼴 전환 실패({}): 현재 글꼴 세트를 유지합니다",
+                pref.label()
+            ));
+            return;
+        }
+
+        self.egui_ctx.set_fonts(bundle.defs);
         self.config.cjk_font_preference = pref;
-        configure_system_fonts(&self.egui_ctx, pref);
         if let Err(err) = self.config.save() {
             tracing::warn!("Failed to save CJK font preference: {err}");
         }
@@ -4363,11 +4658,18 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                 }
             }
             UserEvent::PdfUpdate => {
+                let mut page_changed = false;
+                let mut title_dirty = false;
                 if let Some(ref mut pdf) = self.native_pdf {
                     let prev_matches = self.pdf_viewer.search_snapshot.matches.len();
                     let snap = pdf.poll_search_snapshot();
                     let had_current = snap.current_match.is_some();
                     self.pdf_viewer.search_snapshot = snap;
+                    if !self.pdf_viewer.search_snapshot.matches.is_empty() {
+                        // A live search hit proves the document has searchable text (even if the
+                        // bounded startup sample skipped the page containing text).
+                        self.pdf_viewer.mark_searchable_text_confirmed();
+                    }
                     // Auto-focus the first match as soon as async search finds one
                     if prev_matches == 0
                         && !had_current
@@ -4375,14 +4677,23 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
                         && pdf.go_to_search_match(0)
                     {
                         self.pdf_viewer.search_snapshot = pdf.poll_search_snapshot();
+                        let p = pdf.current_page_index();
+                        self.pdf_viewer.sync_page(p);
+                        title_dirty = true;
                     }
                     if pdf.take_page_changed_flag() {
                         let p = pdf.current_page_index();
                         self.pdf_viewer.sync_page(p);
                         self.pdf_viewer.current_scale = pdf.scale_factor();
-                        self.record_current_auto_bookmark_throttled();
-                        self.update_window_title();
+                        page_changed = true;
+                        title_dirty = true;
                     }
+                }
+                if page_changed {
+                    self.record_current_auto_bookmark_throttled();
+                }
+                if title_dirty {
+                    self.update_window_title();
                 }
                 if self.mode == AppMode::PdfViewer {
                     self.request_redraw();
@@ -5231,6 +5542,166 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn invalid_ttc_index_and_unmatched_face_candidates_are_skipped_without_panic_and_fallback_renders_cjk()
+    {
+        let samples = [
+            ("ko", "한글 읽기 — 첫째 장, 읽던 곳"),
+            ("ja", "令和の日本語。縦書き、かな・カナ。"),
+            ("zh-Hans", "简体中文：汉字、阅读、龙。"),
+            ("zh-Hant", "繁體中文：漢字、閱讀、龍。"),
+            ("han", "直骨海門今"),
+        ];
+
+        // Start from a real plan, then inject bad candidates (out-of-bounds TTC index 180,
+        // unmatched PostScript name at index 0, and missing/corrupt path) AHEAD of valid fallbacks!
+        let mut plan = build_system_font_plan(CjkFontPreference::SimplifiedChinese);
+        let real_ttc = if std::path::Path::new(
+            "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        )
+        .is_file()
+        {
+            PathBuf::from(
+                "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+            )
+        } else {
+            PathBuf::from("/System/Library/Fonts/AppleSDGothicNeo.ttc")
+        };
+
+        assert!(!plan.cjk_sans_slots.is_empty());
+        // Prepend the exact failing patterns Codex reported:
+        // 1) Out-of-bounds index 180 on a real TTC
+        // 2) Unmatched PostScript name on a real TTC (index 0 must NOT be silently substituted!)
+        // 3) Missing file path
+        plan.cjk_sans_slots[0].splice(
+            0..0,
+            [
+                FontCandidate {
+                    key_prefix: "bad_oob_180".to_string(),
+                    path: real_ttc.clone(),
+                    expected_postscript_name: Some("PingFangSC-Regular".to_string()),
+                    ttc_index: 180,
+                },
+                FontCandidate {
+                    key_prefix: "bad_unmatched_ps".to_string(),
+                    path: real_ttc.clone(),
+                    expected_postscript_name: Some("NonExistent-Regional-Face".to_string()),
+                    ttc_index: 0,
+                },
+                FontCandidate {
+                    key_prefix: "bad_missing_file".to_string(),
+                    path: PathBuf::from("/nonexistent/kkulpix_missing_font.ttc"),
+                    expected_postscript_name: None,
+                    ttc_index: 0,
+                },
+            ],
+        );
+
+        let bundle = build_validated_font_definitions(&plan);
+        assert!(bundle.cjk_sans_loaded >= 2);
+        assert!(!bundle.defs.font_data.contains_key("bad_oob_180"));
+        assert!(!bundle.defs.font_data.contains_key("bad_unmatched_ps"));
+        assert!(!bundle.defs.font_data.contains_key("bad_missing_file"));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(bundle.defs);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for fam in [
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Name("text_sans".into()),
+                egui::FontFamily::Name("text_serif".into()),
+                egui::FontFamily::Name("text_mono".into()),
+            ] {
+                let font_id = egui::FontId::new(18.0, fam.clone());
+                let missing_uv = ui
+                    .painter()
+                    .layout_no_wrap("\u{10FFFD}".to_string(), font_id.clone(), egui::Color32::WHITE)
+                    .rows[0]
+                    .glyphs[0]
+                    .uv_rect;
+                for (lang, text) in &samples {
+                    let galley = ui.painter().layout_no_wrap(
+                        (*text).to_string(),
+                        font_id.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    for g in &galley.rows[0].glyphs {
+                        if !g.chr.is_whitespace() {
+                            assert_ne!(
+                                g.uv_rect, missing_uv,
+                                "missing glyph '{}' after skipping bad candidate ({lang}, {fam:?})",
+                                g.chr
+                            );
+                        }
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+
+        // Also explicitly verify PingFangUI.ttc (restricted environment) face resolution + egui layout!
+        let pingfang_ui = PathBuf::from(
+            "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+        );
+        if pingfang_ui.is_file() {
+            let sc_idx =
+                hv_platform_macos::resolve_ttc_index_in_file(&pingfang_ui, "PingFangSC-Regular")
+                    .expect("PingFangSC-Regular must resolve in PingFangUI.ttc");
+            let tc_idx =
+                hv_platform_macos::resolve_ttc_index_in_file(&pingfang_ui, "PingFangTC-Regular")
+                    .expect("PingFangTC-Regular must resolve in PingFangUI.ttc");
+            assert_ne!(sc_idx, tc_idx);
+
+            for (ps, idx) in [("PingFangSC-Regular", sc_idx), ("PingFangTC-Regular", tc_idx)] {
+                let mut ui_plan = build_system_font_plan(CjkFontPreference::Korean);
+                ui_plan.cjk_sans_slots.insert(
+                    0,
+                    vec![FontCandidate {
+                        key_prefix: format!("pingfang_ui_{ps}"),
+                        path: pingfang_ui.clone(),
+                        expected_postscript_name: Some(ps.to_string()),
+                        ttc_index: idx,
+                    }],
+                );
+                let ui_bundle = build_validated_font_definitions(&ui_plan);
+                assert!(ui_bundle.defs.font_data.contains_key(&format!("pingfang_ui_{ps}")));
+                let ui_ctx = egui::Context::default();
+                ui_ctx.set_fonts(ui_bundle.defs);
+                let mut ui_out = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let font_id = egui::FontId::new(18.0, egui::FontFamily::Proportional);
+                    let missing_uv = ui
+                        .painter()
+                        .layout_no_wrap(
+                            "\u{10FFFD}".to_string(),
+                            font_id.clone(),
+                            egui::Color32::WHITE,
+                        )
+                        .rows[0]
+                        .glyphs[0]
+                        .uv_rect;
+                    for (lang, text) in &samples {
+                        let g = ui.painter().layout_no_wrap(
+                            (*text).to_string(),
+                            font_id.clone(),
+                            egui::Color32::WHITE,
+                        );
+                        for glyph in &g.rows[0].glyphs {
+                            if !glyph.chr.is_whitespace() {
+                                assert_ne!(
+                                    glyph.uv_rect, missing_uv,
+                                    "PingFangUI.ttc ({ps}#{idx}) missing glyph '{}' in {lang}",
+                                    glyph.chr
+                                );
+                            }
+                        }
+                    }
+                });
+                ui_out.textures_delta.clear();
+            }
         }
     }
 }

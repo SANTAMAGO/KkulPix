@@ -59,6 +59,26 @@ pub struct PdfSearchSnapshot {
     pub current_match: Option<usize>,
 }
 
+/// Text-layer probe classification for a PDF document.
+///
+/// Bounded startup probing checks at most 24 pages so large PDFs open lazily without reading
+/// every page. Only documents where ALL pages were inspected and found empty are classified as
+/// confirmed scanned/no-text PDFs; larger documents whose sampled subset had no text remain
+/// `UnverifiedSampleEmpty` so search is never contradicted if text exists on an unsampled page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfTextLayerStatus {
+    /// Extractable text was confirmed (during initial probe or via a live search match).
+    ConfirmedPresent,
+    /// Every page in the document was checked and none contained non-whitespace text.
+    ConfirmedAbsentAllPages,
+    /// Only a bounded sample of pages was checked and none contained text; unchecked pages may
+    /// still contain searchable text.
+    UnverifiedSampleEmpty {
+        sampled_pages: usize,
+        total_pages: usize,
+    },
+}
+
 /// Metadata extracted immediately upon opening/unlocking a PDF document.
 #[derive(Debug, Clone)]
 pub struct PdfDocumentInfo {
@@ -66,7 +86,7 @@ pub struct PdfDocumentInfo {
     pub title: String,
     pub page_count: usize,
     pub allows_copying: bool,
-    pub has_searchable_text: bool,
+    pub text_layer_status: PdfTextLayerStatus,
     pub toc: Vec<PdfTocItem>,
 }
 
@@ -87,7 +107,7 @@ pub enum PdfOpenOutcome {
 mod mac {
     use super::{
         MAX_SEARCH_MATCHES, MAX_TOC_DEPTH, MAX_TOC_ITEMS, PdfDestinationPos, PdfDocumentInfo,
-        PdfOpenOutcome, PdfSearchMatch, PdfSearchSnapshot, PdfTocItem,
+        PdfOpenOutcome, PdfSearchMatch, PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem,
     };
     use hv_core::{PdfDisplayMode, PdfFitMode};
     use objc2::rc::{Allocated, Retained};
@@ -291,7 +311,7 @@ mod mac {
                 .to_string()
         });
 
-        let has_searchable_text = probe_has_searchable_text(doc, page_count);
+        let text_layer_status = probe_text_layer_status(doc, page_count);
         let toc = extract_toc(doc);
 
         PdfDocumentInfo {
@@ -299,7 +319,7 @@ mod mac {
             title,
             page_count,
             allows_copying: allows_copying.as_bool(),
-            has_searchable_text,
+            text_layer_status,
             toc,
         }
     }
@@ -314,13 +334,19 @@ mod mac {
             .filter(|s| !s.is_empty())
     }
 
-    /// Checks whether the PDF has any extractable text layer by sampling up to 24 evenly spread
-    /// pages (fast O(1) bounded check even for 1000-page scanned PDFs).
-    fn probe_has_searchable_text(doc: &AnyObject, page_count: usize) -> bool {
+    /// Probes up to `MAX_TEXT_PROBE_PAGES` pages to classify the PDF text layer without forcing
+    /// full-document parsing on large PDFs.
+    ///
+    /// - If text is found on any sampled page -> `ConfirmedPresent`.
+    /// - If `page_count <= MAX_TEXT_PROBE_PAGES` (all pages inspected) and none have text -> `ConfirmedAbsentAllPages`.
+    /// - If `page_count > MAX_TEXT_PROBE_PAGES` and no sampled page had text -> `UnverifiedSampleEmpty`
+    ///   so unsampled pages (e.g. page 2 of a 49-page hybrid PDF) are never misreported as scanned!
+    fn probe_text_layer_status(doc: &AnyObject, page_count: usize) -> PdfTextLayerStatus {
+        const MAX_TEXT_PROBE_PAGES: usize = 24;
         if page_count == 0 {
-            return false;
+            return PdfTextLayerStatus::ConfirmedAbsentAllPages;
         }
-        let sample_limit = 24usize.min(page_count);
+        let sample_limit = MAX_TEXT_PROBE_PAGES.min(page_count);
         let step = (page_count / sample_limit).max(1);
         let mut checked = 0usize;
         let mut idx = 0usize;
@@ -330,12 +356,19 @@ mod mac {
                 && let Some(text) = ns_string_to_rust(unsafe { msg_send![&*page, string] })
                 && text.chars().any(|c| !c.is_whitespace())
             {
-                return true;
+                return PdfTextLayerStatus::ConfirmedPresent;
             }
             idx += step;
             checked += 1;
         }
-        false
+        if checked >= page_count {
+            PdfTextLayerStatus::ConfirmedAbsentAllPages
+        } else {
+            PdfTextLayerStatus::UnverifiedSampleEmpty {
+                sampled_pages: checked,
+                total_pages: page_count,
+            }
+        }
     }
 
     fn extract_toc(doc: &AnyObject) -> Vec<PdfTocItem> {
@@ -1260,7 +1293,7 @@ mod tests {
         let info = probe.info();
         assert_eq!(info.page_count, 1);
         assert!(info.allows_copying);
-        assert!(info.has_searchable_text);
+        assert_eq!(info.text_layer_status, PdfTextLayerStatus::ConfirmedPresent);
         let txt = probe.page_text(0).unwrap();
         assert!(txt.contains("Hello KkulPix PDFKit"), "got: {txt}");
         let matches = probe.find_matches("kkulpix");
@@ -1296,11 +1329,77 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
         let scanned = PdfDocumentProbe::open(&scanned_path).unwrap();
         let scanned_info = scanned.info();
         assert_eq!(scanned_info.page_count, 1);
-        assert!(
-            !scanned_info.has_searchable_text,
-            "image-only scanned PDF must report has_searchable_text == false"
+        assert_eq!(
+            scanned_info.text_layer_status,
+            PdfTextLayerStatus::ConfirmedAbsentAllPages,
+            "1-page image-only scanned PDF must report ConfirmedAbsentAllPages"
         );
         assert!(scanned.find_matches("anything").is_empty());
+
+        // 1b. Hybrid 49-page PDF where ONLY page 2 (index 1) has text (unsampled by step=2!)
+        // Must report UnverifiedSampleEmpty (NOT ConfirmedAbsentAllPages!) and search MUST find
+        // the 1 match on page index 1!
+        let hybrid_path = std::env::temp_dir().join(format!("kkulpix_hybrid49_{nanos}.pdf"));
+        {
+            let total_pages = 49usize;
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"%PDF-1.4\n");
+            let mut offs = Vec::new();
+            // obj 1: Catalog, obj 2: Pages, obj 3: Font, obj 4: blank stream, obj 5: text stream
+            // objs 6..(6+49): Page objects
+            let kids: String = (0..total_pages)
+                .map(|i| format!("{} 0 R", 6 + i))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut objects = vec![
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+                format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {total_pages} >>\nendobj\n"),
+                "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+                "4 0 obj\n<< /Length 25 >>\nstream\n0.9 0.9 0.8 rg 0 0 612 792 re f\nendstream\nendobj\n".to_string(),
+                "5 0 obj\n<< /Length 42 >>\nstream\nBT /F1 14 Tf 48 720 Td (HybridPageTwoHit) Tj ET\nendstream\nendobj\n".to_string(),
+            ];
+            for p in 0..total_pages {
+                let obj_num = 6 + p;
+                let content_ref = if p == 1 { 5 } else { 4 };
+                objects.push(format!(
+                    "{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_ref} 0 R >>\nendobj\n"
+                ));
+            }
+            for o in &objects {
+                offs.push(buf.len());
+                buf.extend_from_slice(o.as_bytes());
+            }
+            let xref = buf.len();
+            buf.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes(),
+            );
+            for off in &offs {
+                buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            buf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offs.len() + 1
+                )
+                .as_bytes(),
+            );
+            std::fs::write(&hybrid_path, buf).unwrap();
+        }
+        let hybrid = PdfDocumentProbe::open(&hybrid_path).unwrap();
+        let hybrid_info = hybrid.info();
+        assert_eq!(hybrid_info.page_count, 49);
+        assert_eq!(
+            hybrid_info.text_layer_status,
+            PdfTextLayerStatus::UnverifiedSampleEmpty {
+                sampled_pages: 24,
+                total_pages: 49,
+            },
+            "49-page PDF with text only on unsampled page 2 must NOT be mislabeled as ConfirmedAbsentAllPages"
+        );
+        let hybrid_hits = hybrid.find_matches("HybridPageTwoHit");
+        assert_eq!(hybrid_hits.len(), 1);
+        assert_eq!(hybrid_hits[0].page_index, 1);
+        let _ = std::fs::remove_file(&hybrid_path);
 
         // 2. Multi-page PDF with real CJK UTF-16BE TOC outline entries
         let toc_path = std::env::temp_dir().join(format!("kkulpix_toc_{nanos}.pdf"));
