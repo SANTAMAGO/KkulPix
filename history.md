@@ -6,11 +6,15 @@
 
 ## 2026-12-09
 
-### 1. `v0.2.1` CJK TTC 글꼴 인덱스 패닉 수정 · PDF 텍스트 표본 판별 개선 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` CJK TTC 글꼴 인덱스 패닉 · `PingFangUI.ttc` 빈 글자 차단 · PDF 텍스트 표본 판별 개선 (`feat/text-viewer` 최신)
 - **[P1] 파일 기준 TTC 인덱스 조회 및 렌더러 사전 검증으로 글꼴 패닉 차단** ([crates/hv-platform-macos/src/fonts.rs](crates/hv-platform-macos/src/fonts.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - 제한된 환경에서 Core Text가 가변 폰트 컬렉션(`PingFangUI.ttc`, 실제 32페이스)의 가변 인스턴스까지 펼친 설명자 순번(`180`, `186`)을 TTC 인덱스로 오인해 `egui`/`harfrust`가 패닉하던 문제를 수정했습니다.
   - `skrifa::raw::FileRef`로 실제 `.ttc`/`.ttf`/`.otf` 파일을 직접 열어 `nameID=6` 및 `fvar` named instance PostScript 이름으로 정확한 파일 페이스 인덱스(`PingFang.ttc`: SC `3`/TC `2`, `PingFangUI.ttc`: SC `20`/TC `21`)를 조회하며, 이름을 안정적으로 찾을 수 없으면 임의 인덱스로 대체하지 않고 해당 후보를 건너뜁니다.
   - 시작 기본 글꼴·Core Text 후보·지역 전환(`KO → JA → ZH-S → ZH-T`) 전 경로에 `font_face_count` + `harfrust::Font::new` + `skrifa::FontRef::from_index` 사전 검증(`validate_font_face_for_renderer`)을 적용하고, 실패 후보는 경고 로그 후 다음 대체 글꼴로 복구하며 새 세트가 검증되기 전에는 기존 글꼴 세트와 `config.toml`을 유지합니다.
+- **[P2] 아웃라인 미지원(`hvgl` 전용 `PingFangUI.ttc` 등) 빈 글자 글꼴 후보 자동 제외** ([crates/hv-platform-macos/src/fonts.rs](crates/hv-platform-macos/src/fonts.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - `PingFangUI.ttc`는 `glyf`/`CFF`/`CFF2` 없이 Apple 전용 `hvgl` 테이블만 가져 `cmap`이 `has_glyph=true`를 반환하면서도 `skrifa`/`egui`가 픽셀 면적 `0`인 빈칸을 그리던 문제를 수정했습니다.
+  - 등록 전 검증(`validate_font_face_for_renderer`)에서 `outline_glyphs().format().is_some()` 및 대표 가시 문자(라틴·한글·일본어 가나/한자·간체·번체·공통 한자·CJK 문장부호 `—·。·、·：`, 공백/줄바꿈 제외) 실제 `OutlinePen` 드로우 면적을 검사해 빈 글리프를 만드는 후보를 자동 제외하고 같은 지역 내장 대체 글꼴(`STHeiti Light.ttc`, `Hiragino Sans GB.ttc`, `Songti.ttc`)로 전환합니다.
+  - 회귀 테스트에 `uv_rect.size > 0 && !uv_rect.is_nothing()` 가시 픽셀 검증과 `PingFangUI.ttc` 수정 전(빈 글자 발생) vs 수정 후(자동 제외 및 100% 가시 렌더링) 대조 검증을 추가했습니다.
 - **[P3] PDF 텍스트 레이어 3상태 표본 판별 및 검색 상태 동기화** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - `PdfTextLayerStatus::{ConfirmedPresent, ConfirmedAbsentAllPages, UnverifiedSampleEmpty}`를 도입해 전 페이지를 확인한 스캔 PDF와 일부 표본(24쪽)만 비어 있는 대용량/혼합 PDF(예: 49쪽 중 2쪽에만 텍스트)를 구분했습니다.
   - 표본 검사 결과와 무관하게 검색을 항상 허용하고, 검색 결과 발견 시 `ConfirmedPresent`로 즉시 승격하며 첫 일치 페이지로 이동·HUD 페이지 표시를 동기화합니다.

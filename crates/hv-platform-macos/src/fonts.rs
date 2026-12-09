@@ -39,6 +39,18 @@ pub struct CjkFontSet {
     pub symbols: Vec<ResolvedSystemFont>,
 }
 
+/// Returns `true` if face `ttc_index` in `bytes` has renderer-drawable standard outlines
+/// (`glyf`, `CFF`, or `CFF2`) that `skrifa` / `egui` can rasterize.
+///
+/// Rejects Apple-proprietary `hvgl`-only fonts such as `PingFangUI.ttc` whose `cmap` claims to
+/// support CJK characters but produces blank invisible glyphs in `skrifa`.
+pub fn font_has_drawable_outlines(bytes: &[u8], ttc_index: u32) -> bool {
+    let Ok(font) = FontRef::from_index(bytes, ttc_index) else {
+        return false;
+    };
+    font.outline_glyphs().format().is_some()
+}
+
 /// Returns the actual number of font faces stored in `bytes` (`1` for a single `.ttf`/`.otf`,
 /// `ttc.len()` for a TrueType Collection `.ttc`), or `None` if `bytes` is not a valid container.
 pub fn font_face_count(bytes: &[u8]) -> Option<u32> {
@@ -390,7 +402,17 @@ mod mac {
         names: &[&str],
     ) {
         let candidates = collect_available_candidates(names);
-        if let Some(first) = candidates.first()
+        // Pick the first candidate with actual drawable outlines (`glyf`/`CFF`/`CFF2`) for the
+        // convenience `primary_list` so `PingFangUI.ttc` (`hvgl`-only) never shadows drawable fallbacks.
+        let best_drawable = candidates
+            .iter()
+            .find(|c| {
+                std::fs::read(&c.path)
+                    .ok()
+                    .is_some_and(|b| super::font_has_drawable_outlines(&b, c.ttc_index))
+            })
+            .or_else(|| candidates.first());
+        if let Some(first) = best_drawable
             && !primary_list
                 .iter()
                 .any(|f| f.path == first.path && f.ttc_index == first.ttc_index)

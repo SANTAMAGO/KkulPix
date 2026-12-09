@@ -99,9 +99,84 @@ struct ValidatedFontBundle {
 
 type SharedFontBlob = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-/// Validates that `(bytes, ttc_index)` is an in-bounds, renderer-parseable font face using the
-/// EXACT `skrifa` + `harfrust` parsers that `egui`/`epaint` uses, preventing any runtime panic on
-/// out-of-bounds TTC indices, corrupted files, or unsupported tables.
+/// Representative visible (non-whitespace) characters spanning Latin, Korean, Japanese (Kana +
+/// Kanji), Simplified Chinese, Traditional Chinese, common Han, and CJK punctuation.
+/// Used once during font registration to confirm that any glyph a face's `cmap` claims to support
+/// actually draws non-empty outlines in `skrifa`/`egui` (rejecting Apple `hvgl`-only fonts such
+/// as `PingFangUI.ttc` that report `has_glyph=true` yet rasterize blank invisible rectangles).
+const PROBE_VISIBLE_CHARS: &[char] = &[
+    'A', '0', '한', '글', '가', '読', 'あ', 'カ', '令', '简', '汉', '阅', '读', '龙', '繁', '體',
+    '漢', '閱', '龍', '直', '骨', '海', '—', '。', '、', '：',
+];
+
+#[derive(Default)]
+struct CountingOutlinePen {
+    segments: usize,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    has_point: bool,
+}
+
+impl CountingOutlinePen {
+    fn record_pt(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if !self.has_point {
+            self.min_x = x;
+            self.max_x = x;
+            self.min_y = y;
+            self.max_y = y;
+            self.has_point = true;
+        } else {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+
+    fn has_drawable_area(&self) -> bool {
+        self.has_point && self.segments > 0 && self.max_x > self.min_x && self.max_y > self.min_y
+    }
+}
+
+impl skrifa::outline::OutlinePen for CountingOutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.record_pt(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.segments += 1;
+        self.record_pt(x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.segments += 1;
+        self.record_pt(cx0, cy0);
+        self.record_pt(x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.segments += 1;
+        self.record_pt(cx0, cy0);
+        self.record_pt(cx1, cy1);
+        self.record_pt(x, y);
+    }
+
+    fn close(&mut self) {}
+}
+
+/// Validates that `(bytes, ttc_index)` is an in-bounds, renderer-parseable, AND actually drawable
+/// font face using the EXACT `skrifa` + `harfrust` parsers that `egui`/`epaint` uses.
+///
+/// Rejects:
+/// - out-of-bounds TTC indices or corrupted containers (preventing `harfrust`/`egui` panics),
+/// - PostScript name mismatches (preventing silent regional glyph substitution),
+/// - outline-less / Apple `hvgl`-only fonts (such as `PingFangUI.ttc`) whose `cmap` claims to
+///   support visible CJK characters yet produces zero drawn pixels in `skrifa`/`egui`.
 fn validate_font_face_for_renderer(
     bytes: &SharedFontBlob,
     ttc_index: u32,
@@ -133,9 +208,103 @@ fn validate_font_face_for_renderer(
     // Exact outline/charmap parse performed by `epaint::text::FontFace::new`
     let skrifa_font = skrifa::FontRef::from_index(slice, ttc_index)
         .map_err(|err| format!("skrifa failed to parse face index {ttc_index}: {err}"))?;
-    let _ = skrifa::MetadataProvider::charmap(&skrifa_font);
-    let _ = skrifa::MetadataProvider::outline_glyphs(&skrifa_font);
+    let charmap = skrifa::MetadataProvider::charmap(&skrifa_font);
+    let outline_glyphs = skrifa::MetadataProvider::outline_glyphs(&skrifa_font);
+    if outline_glyphs.format().is_none() {
+        return Err(format!(
+            "face index {ttc_index} has no renderer-drawable glyf/CFF/CFF2 outlines (e.g. Apple hvgl-only)"
+        ));
+    }
+
+    // Verify that representative visible characters mapped by this face actually draw non-empty
+    // outline bounds in `skrifa` (never probing whitespace/newlines).
+    let mut probed_mapped = 0usize;
+    let mut undrawable_chars = Vec::new();
+    for &ch in PROBE_VISIBLE_CHARS {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if let Some(gid) = charmap.map(ch) {
+            probed_mapped += 1;
+            let mut pen = CountingOutlinePen::default();
+            let draw_settings = skrifa::outline::DrawSettings::unhinted(
+                skrifa::instance::Size::new(18.0),
+                skrifa::instance::LocationRef::default(),
+            );
+            let drew_ok = outline_glyphs
+                .get(gid)
+                .is_some_and(|g| g.draw(draw_settings, &mut pen).is_ok() && pen.has_drawable_area());
+            if !drew_ok {
+                undrawable_chars.push(ch);
+            }
+        }
+    }
+    if probed_mapped > 0 && !undrawable_chars.is_empty() {
+        return Err(format!(
+            "face index {ttc_index} maps visible character(s) {undrawable_chars:?} in cmap but skrifa drew empty outlines"
+        ));
+    }
+
     Ok(())
+}
+
+fn direct_file_candidate(key_prefix: &str, path: &str, ps_name: &str) -> Option<FontCandidate> {
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return None;
+    }
+    let idx = hv_platform_macos::resolve_ttc_index_in_file(&p, ps_name)?;
+    Some(FontCandidate {
+        key_prefix: format!("{key_prefix}_{ps_name}"),
+        path: p,
+        expected_postscript_name: Some(ps_name.to_string()),
+        ttc_index: idx,
+    })
+}
+
+fn append_direct_regional_fallbacks(
+    slots: &mut Vec<Vec<FontCandidate>>,
+    cjk_pref: CjkFontPreference,
+) {
+    let ko_direct = [
+        ("/System/Library/Fonts/AppleSDGothicNeo.ttc", "AppleSDGothicNeo-Regular"),
+        ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", "AppleGothic"),
+    ];
+    let ja_direct = [
+        ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", "HiraginoSans-W3"),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", "HiraginoSansGB-W3"),
+    ];
+    let zh_sc_direct = [
+        ("/System/Library/Fonts/STHeiti Light.ttc", "STHeitiSC-Light"),
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc", "HiraginoSansGB-W3"),
+        ("/System/Library/Fonts/Supplemental/Songti.ttc", "STSongti-SC-Regular"),
+    ];
+    let zh_tc_direct = [
+        ("/System/Library/Fonts/STHeiti Light.ttc", "STHeitiTC-Light"),
+        ("/System/Library/Fonts/Supplemental/Songti.ttc", "STSongti-TC-Regular"),
+    ];
+
+    let ordered_groups: [&[(&str, &str)]; 3] = match cjk_pref {
+        CjkFontPreference::Japanese => [&ja_direct, &ko_direct, &zh_sc_direct],
+        CjkFontPreference::SimplifiedChinese => [&zh_sc_direct, &ja_direct, &ko_direct],
+        CjkFontPreference::TraditionalChinese => [&zh_tc_direct, &ja_direct, &ko_direct],
+        CjkFontPreference::Korean => [&ko_direct, &ja_direct, &zh_sc_direct],
+    };
+
+    for (slot_idx, group) in ordered_groups.iter().enumerate() {
+        if slot_idx >= slots.len() {
+            slots.push(Vec::new());
+        }
+        for &(path, ps) in *group {
+            if let Some(cand) = direct_file_candidate(&format!("cjk_direct_{slot_idx}"), path, ps)
+                && !slots[slot_idx]
+                    .iter()
+                    .any(|e| e.path == cand.path && e.ttc_index == cand.ttc_index)
+            {
+                slots[slot_idx].push(cand);
+            }
+        }
+    }
 }
 
 fn build_system_font_plan(cjk_pref: CjkFontPreference) -> SystemFontPlan {
@@ -167,6 +336,10 @@ fn build_system_font_plan(cjk_pref: CjkFontPreference) -> SystemFontPlan {
             .map(|(idx, f)| vec![to_candidate(&format!("cjk_sans_{idx}"), f)])
             .collect();
     }
+
+    // Ensure every regional slot has direct built-in macOS drawable fallbacks (e.g. STHeiti Light,
+    // Hiragino Sans GB, Songti) even if Core Text returns hvgl-only PingFangUI.ttc under a sandbox.
+    append_direct_regional_fallbacks(&mut cjk_sans_slots, cjk_pref);
 
     let mut cjk_serif_slots: Vec<Vec<FontCandidate>> = cjk_set
         .serif_slots
@@ -5480,6 +5653,62 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn assert_all_visible_glyphs_rendered_in_egui(
+        ui: &egui::Ui,
+        font_id: &egui::FontId,
+        samples: &[(&str, &str)],
+        context: &str,
+    ) {
+        let missing_galley = ui.painter().layout_no_wrap(
+            "\u{10FFFD}".to_string(),
+            font_id.clone(),
+            egui::Color32::WHITE,
+        );
+        let missing_uv = missing_galley.rows[0].glyphs[0].uv_rect;
+
+        for (lang, text) in samples {
+            let galley = ui.painter().layout_no_wrap(
+                (*text).to_string(),
+                font_id.clone(),
+                egui::Color32::WHITE,
+            );
+            assert!(!galley.rows.is_empty(), "empty layout for {lang} ({context})");
+            for glyph in &galley.rows[0].glyphs {
+                if !glyph.chr.is_whitespace() {
+                    assert!(
+                        glyph.advance_width > 0.0,
+                        "zero advance_width for '{}' (U+{:04X}) in {lang} ({context})",
+                        glyph.chr,
+                        glyph.chr as u32
+                    );
+                    assert_ne!(
+                        glyph.uv_rect, missing_uv,
+                        "tofu/missing glyph '{}' (U+{:04X}) in {lang} ({context})",
+                        glyph.chr, glyph.chr as u32
+                    );
+                    assert!(
+                        glyph.uv_rect.size.x > 0.0
+                            && glyph.uv_rect.size.y > 0.0
+                            && !glyph.uv_rect.is_nothing(),
+                        "blank/invisible glyph '{}' (U+{:04X}) with empty uv_rect {:?} in {lang} ({context})",
+                        glyph.chr,
+                        glyph.chr as u32,
+                        glyph.uv_rect
+                    );
+                    let qsize = glyph.size();
+                    assert!(
+                        qsize.x > 0.0 && qsize.y > 0.0,
+                        "blank/invisible glyph '{}' (U+{:04X}) with zero quad size {:?} in {lang} ({context})",
+                        glyph.chr,
+                        glyph.chr as u32,
+                        qsize
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn cjk_system_fonts_render_korean_japanese_and_chinese_without_missing_glyphs() {
         let samples = [
@@ -5487,6 +5716,7 @@ mod tests {
             ("ja", "令和の日本語。縦書き、かな・カナ。"),
             ("zh-Hans", "简体中文：汉字、阅读、龙。"),
             ("zh-Hant", "繁體中文：漢字、閱讀、龍。"),
+            ("han-punct", "直骨海門今—。、："),
         ];
         let families = [
             egui::FontFamily::Proportional,
@@ -5502,43 +5732,17 @@ mod tests {
             CjkFontPreference::TraditionalChinese,
         ] {
             let ctx = egui::Context::default();
-            configure_system_fonts(&ctx, pref);
+            assert!(configure_system_fonts(&ctx, pref));
 
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for fam in &families {
                     let font_id = egui::FontId::new(18.0, fam.clone());
-                    let missing_galley = ui.painter().layout_no_wrap(
-                        "\u{10FFFD}".to_string(),
-                        font_id.clone(),
-                        egui::Color32::WHITE,
+                    assert_all_visible_glyphs_rendered_in_egui(
+                        ui,
+                        &font_id,
+                        &samples,
+                        &format!("{pref:?} / {fam:?}"),
                     );
-                    let missing_uv = missing_galley.rows[0].glyphs[0].uv_rect;
-
-                    for (lang, text) in &samples {
-                        let galley = ui.painter().layout_no_wrap(
-                            (*text).to_string(),
-                            font_id.clone(),
-                            egui::Color32::WHITE,
-                        );
-                        assert!(
-                            !galley.rows.is_empty(),
-                            "empty layout for {lang} in {fam:?} ({pref:?})"
-                        );
-                        for glyph in &galley.rows[0].glyphs {
-                            if !glyph.chr.is_whitespace() {
-                                assert!(
-                                    glyph.advance_width > 0.0,
-                                    "zero-width glyph '{}' in {lang} / {fam:?} ({pref:?})",
-                                    glyph.chr
-                                );
-                                assert_ne!(
-                                    glyph.uv_rect, missing_uv,
-                                    "missing/tofu glyph '{}' (U+{:04X}) in {lang} / {fam:?} ({pref:?})",
-                                    glyph.chr, glyph.chr as u32
-                                );
-                            }
-                        }
-                    }
                 }
             });
             out.textures_delta.clear();
@@ -5554,11 +5758,17 @@ mod tests {
             ("ja", "令和の日本語。縦書き、かな・カナ。"),
             ("zh-Hans", "简体中文：汉字、阅读、龙。"),
             ("zh-Hant", "繁體中文：漢字、閱讀、龍。"),
-            ("han", "直骨海門今"),
+            ("han-punct", "直骨海門今—。、："),
+        ];
+        let families = [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Name("text_sans".into()),
+            egui::FontFamily::Name("text_serif".into()),
+            egui::FontFamily::Name("text_mono".into()),
         ];
 
-        // Start from a real plan, then inject bad candidates (out-of-bounds TTC index 180,
-        // unmatched PostScript name at index 0, and missing/corrupt path) AHEAD of valid fallbacks!
+        // 1. Inject bad candidates (out-of-bounds TTC index 180, unmatched PostScript name at
+        //    index 0, and missing file) AHEAD of valid fallbacks -> skipped without panic!
         let mut plan = build_system_font_plan(CjkFontPreference::SimplifiedChinese);
         let real_ttc = if std::path::Path::new(
             "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
@@ -5573,10 +5783,6 @@ mod tests {
         };
 
         assert!(!plan.cjk_sans_slots.is_empty());
-        // Prepend the exact failing patterns Codex reported:
-        // 1) Out-of-bounds index 180 on a real TTC
-        // 2) Unmatched PostScript name on a real TTC (index 0 must NOT be silently substituted!)
-        // 3) Missing file path
         plan.cjk_sans_slots[0].splice(
             0..0,
             [
@@ -5610,94 +5816,137 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(bundle.defs);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for fam in [
-                egui::FontFamily::Proportional,
-                egui::FontFamily::Name("text_sans".into()),
-                egui::FontFamily::Name("text_serif".into()),
-                egui::FontFamily::Name("text_mono".into()),
-            ] {
+            for fam in &families {
                 let font_id = egui::FontId::new(18.0, fam.clone());
-                let missing_uv = ui
-                    .painter()
-                    .layout_no_wrap("\u{10FFFD}".to_string(), font_id.clone(), egui::Color32::WHITE)
-                    .rows[0]
-                    .glyphs[0]
-                    .uv_rect;
-                for (lang, text) in &samples {
-                    let galley = ui.painter().layout_no_wrap(
-                        (*text).to_string(),
-                        font_id.clone(),
-                        egui::Color32::WHITE,
-                    );
-                    for g in &galley.rows[0].glyphs {
-                        if !g.chr.is_whitespace() {
-                            assert_ne!(
-                                g.uv_rect, missing_uv,
-                                "missing glyph '{}' after skipping bad candidate ({lang}, {fam:?})",
-                                g.chr
-                            );
-                        }
-                    }
-                }
+                assert_all_visible_glyphs_rendered_in_egui(
+                    ui,
+                    &font_id,
+                    &samples,
+                    &format!("skip_bad_candidates / {fam:?}"),
+                );
             }
         });
         out.textures_delta.clear();
 
-        // Also explicitly verify PingFangUI.ttc (restricted environment) face resolution + egui layout!
+        // 2. Fixed-file PingFangUI.ttc regression test (reproducing the restricted-sandbox
+        //    environment even on machines where normal PingFang.ttc exists!):
+        //    PingFangUI.ttc uses Apple's proprietary `hvgl` table without glyf/CFF/CFF2 outlines,
+        //    so `validate_font_face_for_renderer` MUST reject its SC/TC faces and fall back to
+        //    drawable regional fonts (`STHeiti Light.ttc`, `Hiragino Sans GB.ttc`, `PingFang.ttc`),
+        //    producing real non-empty rasterized pixels for EVERY visible CJK glyph!
         let pingfang_ui = PathBuf::from(
             "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
         );
         if pingfang_ui.is_file() {
+            let ui_bytes: SharedFontBlob = Arc::new(std::fs::read(&pingfang_ui).unwrap());
             let sc_idx =
-                hv_platform_macos::resolve_ttc_index_in_file(&pingfang_ui, "PingFangSC-Regular")
+                hv_platform_macos::resolve_ttc_index_in_bytes((*ui_bytes).as_ref(), "PingFangSC-Regular")
                     .expect("PingFangSC-Regular must resolve in PingFangUI.ttc");
             let tc_idx =
-                hv_platform_macos::resolve_ttc_index_in_file(&pingfang_ui, "PingFangTC-Regular")
+                hv_platform_macos::resolve_ttc_index_in_bytes((*ui_bytes).as_ref(), "PingFangTC-Regular")
                     .expect("PingFangTC-Regular must resolve in PingFangUI.ttc");
             assert_ne!(sc_idx, tc_idx);
 
-            for (ps, idx) in [("PingFangSC-Regular", sc_idx), ("PingFangTC-Regular", tc_idx)] {
-                let mut ui_plan = build_system_font_plan(CjkFontPreference::Korean);
-                ui_plan.cjk_sans_slots.insert(
+            // Control check (BEFORE fix): if PingFangUI.ttc#20 were registered without our
+            // drawable-outline validator, egui lays out `简体中文：汉字、阅读、龙。` with blank
+            // invisible glyphs (`uv_rect.is_nothing() == true`), proving this test reproduces the bug!
+            {
+                let mut raw_defs = egui::FontDefinitions::default();
+                raw_defs.font_data.insert(
+                    "unvalidated_pingfang_ui".to_string(),
+                    Arc::new(egui::FontData::from_blob(Arc::clone(&ui_bytes), sc_idx)),
+                );
+                raw_defs
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "unvalidated_pingfang_ui".to_string());
+                let raw_ctx = egui::Context::default();
+                raw_ctx.set_fonts(raw_defs);
+                let mut blank_count = 0usize;
+                let mut raw_out = raw_ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let g = ui.painter().layout_no_wrap(
+                        "简体中文：汉字、阅读、龙。".to_string(),
+                        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+                        egui::Color32::WHITE,
+                    );
+                    for glyph in &g.rows[0].glyphs {
+                        if !glyph.chr.is_whitespace() && glyph.uv_rect.is_nothing() {
+                            blank_count += 1;
+                        }
+                    }
+                });
+                raw_out.textures_delta.clear();
+                assert!(
+                    blank_count > 0,
+                    "control check expected blank invisible glyphs when PingFangUI.ttc#{sc_idx} is loaded unvalidated"
+                );
+            }
+
+            // Both PingFangUI.ttc faces MUST be rejected by drawable-outline validation
+            let sc_err = validate_font_face_for_renderer(&ui_bytes, sc_idx, Some("PingFangSC-Regular"))
+                .expect_err("PingFangUI.ttc SC face (hvgl-only) must be rejected as undrawable");
+            assert!(
+                sc_err.contains("outlines"),
+                "unexpected rejection reason for PingFangUI SC: {sc_err}"
+            );
+            let tc_err = validate_font_face_for_renderer(&ui_bytes, tc_idx, Some("PingFangTC-Regular"))
+                .expect_err("PingFangUI.ttc TC face (hvgl-only) must be rejected as undrawable");
+            assert!(
+                tc_err.contains("outlines"),
+                "unexpected rejection reason for PingFangUI TC: {tc_err}"
+            );
+
+            // Inject PingFangUI.ttc ahead of regional fallbacks (with normal PingFang.ttc stripped
+            // from the plan to simulate a strict sandbox where PingFang.ttc is inaccessible!)
+            for (pref, ps, idx) in [
+                (CjkFontPreference::Korean, "PingFangSC-Regular", sc_idx),
+                (CjkFontPreference::Japanese, "PingFangSC-Regular", sc_idx),
+                (CjkFontPreference::SimplifiedChinese, "PingFangSC-Regular", sc_idx),
+                (CjkFontPreference::TraditionalChinese, "PingFangTC-Regular", tc_idx),
+            ] {
+                let mut ui_plan = build_system_font_plan(pref);
+                // Strip any normal PingFang.ttc candidates so we strictly verify the non-PingFang
+                // regional fallback path after rejecting PingFangUI.ttc!
+                for slot in &mut ui_plan.cjk_sans_slots {
+                    slot.retain(|c| {
+                        c.path.file_name().and_then(|n| n.to_str()) != Some("PingFang.ttc")
+                    });
+                }
+                ui_plan.cjk_sans_slots[0].insert(
                     0,
-                    vec![FontCandidate {
+                    FontCandidate {
                         key_prefix: format!("pingfang_ui_{ps}"),
                         path: pingfang_ui.clone(),
                         expected_postscript_name: Some(ps.to_string()),
                         ttc_index: idx,
-                    }],
+                    },
                 );
+
                 let ui_bundle = build_validated_font_definitions(&ui_plan);
-                assert!(ui_bundle.defs.font_data.contains_key(&format!("pingfang_ui_{ps}")));
+                assert!(
+                    !ui_bundle.defs.font_data.contains_key(&format!("pingfang_ui_{ps}")),
+                    "undrawable PingFangUI.ttc must NOT be registered in FontDefinitions"
+                );
+                assert!(
+                    ui_bundle
+                        .loaded_faces
+                        .iter()
+                        .all(|(_, p, _)| p.file_name().and_then(|n| n.to_str()) != Some("PingFangUI.ttc")),
+                    "PingFangUI.ttc must never appear in loaded_faces"
+                );
+
                 let ui_ctx = egui::Context::default();
                 ui_ctx.set_fonts(ui_bundle.defs);
                 let mut ui_out = ui_ctx.run_ui(egui::RawInput::default(), |ui| {
-                    let font_id = egui::FontId::new(18.0, egui::FontFamily::Proportional);
-                    let missing_uv = ui
-                        .painter()
-                        .layout_no_wrap(
-                            "\u{10FFFD}".to_string(),
-                            font_id.clone(),
-                            egui::Color32::WHITE,
-                        )
-                        .rows[0]
-                        .glyphs[0]
-                        .uv_rect;
-                    for (lang, text) in &samples {
-                        let g = ui.painter().layout_no_wrap(
-                            (*text).to_string(),
-                            font_id.clone(),
-                            egui::Color32::WHITE,
+                    for fam in &families {
+                        let font_id = egui::FontId::new(18.0, fam.clone());
+                        assert_all_visible_glyphs_rendered_in_egui(
+                            ui,
+                            &font_id,
+                            &samples,
+                            &format!("PingFangUI_rejected_fallback / {pref:?} / {fam:?}"),
                         );
-                        for glyph in &g.rows[0].glyphs {
-                            if !glyph.chr.is_whitespace() {
-                                assert_ne!(
-                                    glyph.uv_rect, missing_uv,
-                                    "PingFangUI.ttc ({ps}#{idx}) missing glyph '{}' in {lang}",
-                                    glyph.chr
-                                );
-                            }
-                        }
                     }
                 });
                 ui_out.textures_delta.clear();
