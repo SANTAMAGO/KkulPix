@@ -242,6 +242,41 @@ impl PdfViewerState {
         accent: Color32,
         actions: &mut Vec<PdfViewerAction>,
     ) {
+        let compact = root_ui.available_width() < 1120.0;
+        egui::Panel::top("hv_pdf_top_bar")
+            .default_size(42.0)
+            .min_size(42.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(bg_bar)
+                    .stroke(Stroke::new(1.0, border))
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(root_ui, |ui| {
+                let tools = egui::Layout::right_to_left(egui::Align::Center);
+                if compact {
+                    ui.horizontal_wrapped(|ui| self.show_document_controls(ui, accent, actions));
+                    ui.horizontal_wrapped(|ui| {
+                        self.show_reading_controls(ui, cfg, cjk_pref, actions);
+                    });
+                } else {
+                    ui.horizontal_centered(|ui| {
+                        self.show_document_controls(ui, accent, actions);
+                        ui.with_layout(tools, |ui| {
+                            self.show_reading_controls(ui, cfg, cjk_pref, actions);
+                        });
+                    });
+                }
+            });
+    }
+
+    fn show_document_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        accent: Color32,
+        actions: &mut Vec<PdfViewerAction>,
+    ) {
         let doc_title = self
             .doc_info
             .as_ref()
@@ -254,214 +289,204 @@ impl PdfViewerState {
             .as_ref()
             .map(|d| d.allows_copying)
             .unwrap_or(true);
-        let toc_count = self.doc_info.as_ref().map(|d| d.toc.len()).unwrap_or(0);
+        if ui
+            .button(RichText::new("← Browser").size(12.0))
+            .on_hover_text("파일 브라우저로 돌아가기 (F)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::OpenBrowser);
+        }
 
-        egui::Panel::top("hv_pdf_top_bar")
-            .default_size(42.0)
-            .min_size(42.0)
-            .max_size(42.0)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(bg_bar)
-                    .stroke(Stroke::new(1.0, border))
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show(root_ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui
-                        .button(RichText::new("← Browser").size(12.0))
-                        .on_hover_text("파일 브라우저로 돌아가기 (F)")
-                        .clicked()
-                    {
-                        actions.push(PdfViewerAction::OpenBrowser);
-                    }
+        ui.separator();
 
-                    ui.separator();
-
-                    // PDF badge + Title
-                    Frame::new()
-                        .fill(Color32::from_rgb(176, 52, 56))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("PDF")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
-
-                    let clipped_title = if doc_title.chars().count() > 28 {
-                        let s: String = doc_title.chars().take(26).collect();
-                        format!("{s}…")
-                    } else {
-                        doc_title
-                    };
-                    ui.label(
-                        RichText::new(clipped_title)
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::from_rgb(236, 240, 248)),
-                    );
-
-                    if !allows_copying {
-                        Frame::new()
-                            .fill(Color32::from_rgb(92, 54, 34))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(5, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("복사 제한")
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(255, 210, 148)),
-                                );
-                            })
-                            .response
-                            .on_hover_text("이 PDF 문서의 권한 설정으로 텍스트 복사가 제한되어 있습니다.");
-                    }
-
-                    // Page jump box
-                    if page_count > 0 {
-                        ui.separator();
-                        let edit = ui.add(
-                            TextEdit::singleline(&mut self.page_input)
-                                .desired_width(42.0)
-                                .align(egui::Align2::CENTER_CENTER),
-                        );
-                        if edit.gained_focus() {
-                            actions.push(PdfViewerAction::FocusHostView);
-                        }
-                        self.page_input_focused = edit.has_focus();
-                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if let Ok(p) = self.page_input.trim().parse::<usize>()
-                                && p >= 1
-                            {
-                                let clamped = (p - 1).min(page_count.saturating_sub(1));
-                                self.page_input = format!("{}", clamped + 1);
-                                actions.push(PdfViewerAction::GoToPage(clamped));
-                            } else {
-                                self.page_input = format!("{}", self.current_page + 1);
-                            }
-                            actions.push(PdfViewerAction::FocusPdfView);
-                        }
-                        ui.label(
-                            RichText::new(format!("/ {page_count}"))
-                                .size(12.0)
-                                .color(accent),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // CJK UI font preference switcher
-                        if ui
-                            .button(RichText::new(format!("CJK: {}", cjk_pref.short_label())).size(11.5))
-                            .on_hover_text(format!(
-                                "CJK UI/텍스트 글꼴 우선 언어 전환 (현재: {})",
-                                cjk_pref.label()
-                            ))
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::CycleCjkFont);
-                        }
-
-                        if ui
-                            .button(RichText::new("★ 북마크").size(12.0))
-                            .on_hover_text("현재 페이지/위치 북마크 저장 (B) / 목록 (F3)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::AddBookmark);
-                        }
-
-                        if ui
-                            .selectable_label(self.show_search, RichText::new("검색").size(12.0))
-                            .on_hover_text("PDF 본문 검색 (Cmd+F)")
-                            .clicked()
-                        {
-                            if self.show_search {
-                                self.show_search = false;
-                                actions.push(PdfViewerAction::CancelSearch);
-                                actions.push(PdfViewerAction::FocusPdfView);
-                            } else {
-                                self.open_search_bar();
-                                actions.push(PdfViewerAction::FocusHostView);
-                            }
-                        }
-
-                        let toc_label = if toc_count > 0 {
-                            format!("☰ 목차 ({toc_count})")
-                        } else {
-                            "☰ 목차".to_string()
-                        };
-                        if ui
-                            .selectable_label(self.show_toc, RichText::new(toc_label).size(12.0))
-                            .on_hover_text("PDF 목차(Outline) 사이드바 열기/닫기")
-                            .clicked()
-                        {
-                            self.show_toc = !self.show_toc;
-                        }
-
-                        ui.separator();
-
-                        // Zoom controls (independent from TXT font size!)
-                        if ui
-                            .button(RichText::new("+").size(12.5).strong())
-                            .on_hover_text("확대 (Cmd+=)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::ZoomIn);
-                        }
-                        let zoom_pct = (self.current_scale * 100.0).round() as u32;
-                        if ui
-                            .button(RichText::new(format!("{zoom_pct}%")).size(11.5))
-                            .on_hover_text("확대/축소 초기화 (Cmd+0)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::ResetZoom);
-                        }
-                        if ui
-                            .button(RichText::new("−").size(12.5).strong())
-                            .on_hover_text("축소 (Cmd+-)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::ZoomOut);
-                        }
-
-                        if ui
-                            .selectable_label(
-                                cfg.fit_mode == PdfFitMode::FitWidth,
-                                RichText::new("너비 맞춤").size(11.5),
-                            )
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitWidth));
-                        }
-                        if ui
-                            .selectable_label(
-                                cfg.fit_mode == PdfFitMode::FitPage,
-                                RichText::new("페이지 맞춤").size(11.5),
-                            )
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitPage));
-                        }
-
-                        // Paged vs Continuous Scroll toggle
-                        let mode_label = match cfg.display_mode {
-                            PdfDisplayMode::Paged => "페이지 보기",
-                            PdfDisplayMode::ContinuousScroll => "연속 스크롤",
-                        };
-                        if ui
-                            .button(RichText::new(mode_label).size(11.5))
-                            .on_hover_text("PDF 표시 방식 전환: 페이지 넘김 ↔ 연속 스크롤 (M)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::ToggleDisplayMode);
-                        }
-                    });
-                });
+        // PDF badge + Title
+        Frame::new()
+            .fill(Color32::from_rgb(176, 52, 56))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("PDF")
+                        .size(10.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
             });
+
+        let title_width = ui.available_width().clamp(32.0, 180.0);
+        ui.add_sized(
+            [title_width, 18.0],
+            egui::Label::new(
+                RichText::new(&doc_title)
+                    .size(13.0)
+                    .strong()
+                    .color(Color32::from_rgb(236, 240, 248)),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&doc_title);
+
+        if !allows_copying {
+            Frame::new()
+                .fill(Color32::from_rgb(92, 54, 34))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("복사 제한")
+                            .size(10.0)
+                            .color(Color32::from_rgb(255, 210, 148)),
+                    );
+                })
+                .response
+                .on_hover_text("이 PDF 문서의 권한 설정으로 텍스트 복사가 제한되어 있습니다.");
+        }
+
+        // Page jump box
+        if page_count > 0 {
+            ui.separator();
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.page_input)
+                    .desired_width(42.0)
+                    .align(egui::Align2::CENTER_CENTER),
+            );
+            if edit.gained_focus() {
+                actions.push(PdfViewerAction::FocusHostView);
+            }
+            self.page_input_focused = edit.has_focus();
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Ok(p) = self.page_input.trim().parse::<usize>()
+                    && p >= 1
+                {
+                    let clamped = (p - 1).min(page_count.saturating_sub(1));
+                    self.page_input = format!("{}", clamped + 1);
+                    actions.push(PdfViewerAction::GoToPage(clamped));
+                } else {
+                    self.page_input = format!("{}", self.current_page + 1);
+                }
+                actions.push(PdfViewerAction::FocusPdfView);
+            }
+            ui.label(
+                RichText::new(format!("/ {page_count}"))
+                    .size(12.0)
+                    .color(accent),
+            );
+        }
+    }
+
+    fn show_reading_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &PdfViewerConfig,
+        cjk_pref: CjkFontPreference,
+        actions: &mut Vec<PdfViewerAction>,
+    ) {
+        let toc_count = self.doc_info.as_ref().map(|d| d.toc.len()).unwrap_or(0);
+        // CJK UI font preference switcher
+        if ui
+            .button(RichText::new(format!("CJK: {}", cjk_pref.short_label())).size(11.5))
+            .on_hover_text(format!(
+                "CJK UI/텍스트 글꼴 우선 언어 전환 (현재: {})",
+                cjk_pref.label()
+            ))
+            .clicked()
+        {
+            actions.push(PdfViewerAction::CycleCjkFont);
+        }
+
+        if ui
+            .button(RichText::new("★ 북마크").size(12.0))
+            .on_hover_text("현재 페이지/위치 북마크 저장 (B) / 목록 (F3)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::AddBookmark);
+        }
+
+        if ui
+            .selectable_label(self.show_search, RichText::new("검색").size(12.0))
+            .on_hover_text("PDF 본문 검색 (Cmd+F)")
+            .clicked()
+        {
+            if self.show_search {
+                self.show_search = false;
+                actions.push(PdfViewerAction::CancelSearch);
+                actions.push(PdfViewerAction::FocusPdfView);
+            } else {
+                self.open_search_bar();
+                actions.push(PdfViewerAction::FocusHostView);
+            }
+        }
+
+        let toc_label = if toc_count > 0 {
+            format!("☰ 목차 ({toc_count})")
+        } else {
+            "☰ 목차".to_string()
+        };
+        if ui
+            .selectable_label(self.show_toc, RichText::new(toc_label).size(12.0))
+            .on_hover_text("PDF 목차(Outline) 사이드바 열기/닫기")
+            .clicked()
+        {
+            self.show_toc = !self.show_toc;
+        }
+
+        ui.separator();
+
+        // Zoom controls (independent from TXT font size!)
+        if ui
+            .button(RichText::new("+").size(12.5).strong())
+            .on_hover_text("확대 (Cmd+=)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ZoomIn);
+        }
+        let zoom_pct = (self.current_scale * 100.0).round() as u32;
+        if ui
+            .button(RichText::new(format!("{zoom_pct}%")).size(11.5))
+            .on_hover_text("확대/축소 초기화 (Cmd+0)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ResetZoom);
+        }
+        if ui
+            .button(RichText::new("−").size(12.5).strong())
+            .on_hover_text("축소 (Cmd+-)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ZoomOut);
+        }
+
+        if ui
+            .selectable_label(
+                cfg.fit_mode == PdfFitMode::FitWidth,
+                RichText::new("너비 맞춤").size(11.5),
+            )
+            .clicked()
+        {
+            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitWidth));
+        }
+        if ui
+            .selectable_label(
+                cfg.fit_mode == PdfFitMode::FitPage,
+                RichText::new("페이지 맞춤").size(11.5),
+            )
+            .clicked()
+        {
+            actions.push(PdfViewerAction::SetFitMode(PdfFitMode::FitPage));
+        }
+
+        // Paged vs Continuous Scroll toggle
+        let mode_label = match cfg.display_mode {
+            PdfDisplayMode::Paged => "페이지 보기",
+            PdfDisplayMode::ContinuousScroll => "연속 스크롤",
+        };
+        if ui
+            .button(RichText::new(mode_label).size(11.5))
+            .on_hover_text("PDF 표시 방식 전환: 페이지 넘김 ↔ 연속 스크롤 (M)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::ToggleDisplayMode);
+        }
     }
 
     fn show_bottom_bar(
@@ -480,10 +505,10 @@ impl PdfViewerState {
             .map(|d| d.allows_copying)
             .unwrap_or(true);
 
+        let compact = root_ui.available_width() < 900.0;
         egui::Panel::bottom("hv_pdf_bottom_bar")
             .default_size(38.0)
             .min_size(38.0)
-            .max_size(38.0)
             .show_separator_line(false)
             .frame(
                 Frame::new()
@@ -492,7 +517,7 @@ impl PdfViewerState {
                     .inner_margin(Margin::symmetric(12, 6)),
             )
             .show(root_ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let has_prev = self.current_page > 0;
                     let has_next = page_count > 0 && self.current_page + 1 < page_count;
 
@@ -537,42 +562,54 @@ impl PdfViewerState {
                         );
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저",
-                            )
-                            .size(11.0)
-                            .color(muted),
-                        );
-
-                        ui.separator();
-
-                        let copy_btn = ui.add_enabled(
-                            allows_copying && page_count > 0,
-                            egui::Button::new(RichText::new("복사 (Cmd+C)").size(11.5)),
-                        );
-                        let copy_btn = if !allows_copying {
-                            copy_btn.on_disabled_hover_text(
-                                "이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다.",
-                            )
-                        } else {
-                            copy_btn.on_hover_text("선택한 PDF 텍스트를 클립보드로 복사")
-                        };
-                        if copy_btn.clicked() {
-                            actions.push(PdfViewerAction::CopySelection);
-                        }
-
-                        if ui
-                            .button(RichText::new("북마크 목록").size(11.5))
-                            .on_hover_text("저장된 북마크 및 마지막 읽은 위치 열기 (F3)")
-                            .clicked()
-                        {
-                            actions.push(PdfViewerAction::OpenBookmarks);
-                        }
-                    });
+                    if compact {
+                        self.show_footer_actions(ui, allows_copying, page_count, actions);
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저",
+                                )
+                                .size(11.0)
+                                .color(muted),
+                            );
+                            ui.separator();
+                            self.show_footer_actions(ui, allows_copying, page_count, actions);
+                        });
+                    }
                 });
             });
+    }
+
+    fn show_footer_actions(
+        &self,
+        ui: &mut egui::Ui,
+        allows_copying: bool,
+        page_count: usize,
+        actions: &mut Vec<PdfViewerAction>,
+    ) {
+        let copy_btn = ui.add_enabled(
+            allows_copying && page_count > 0,
+            egui::Button::new(RichText::new("복사 (Cmd+C)").size(11.5)),
+        );
+        let copy_btn = if !allows_copying {
+            copy_btn.on_disabled_hover_text(
+                "이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다.",
+            )
+        } else {
+            copy_btn.on_hover_text("선택한 PDF 텍스트를 클립보드로 복사")
+        };
+        if copy_btn.clicked() {
+            actions.push(PdfViewerAction::CopySelection);
+        }
+
+        if ui
+            .button(RichText::new("북마크 목록").size(11.5))
+            .on_hover_text("저장된 북마크 및 마지막 읽은 위치 열기 (F3)")
+            .clicked()
+        {
+            actions.push(PdfViewerAction::OpenBookmarks);
+        }
     }
 
     fn show_toc_sidebar(
@@ -1016,6 +1053,51 @@ impl PdfViewerState {
             actions.push(PdfViewerAction::CancelPassword);
         } else if let Some(pw) = submit_pw {
             actions.push(PdfViewerAction::SubmitPassword(pw));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_window_toolbars_leave_room_for_the_pdf_canvas() {
+        let ctx = egui::Context::default();
+        let mut viewer = PdfViewerState::default();
+        viewer.set_opened(
+            PdfDocumentInfo {
+                path: PathBuf::from("poster.pdf"),
+                title: "A long PDF title ".repeat(16),
+                page_count: 220,
+                allows_copying: false,
+                text_layer_status: PdfTextLayerStatus::ConfirmedPresent,
+                toc: Vec::new(),
+            },
+            0,
+            1.0,
+        );
+        let mut cfg = PdfViewerConfig::default();
+
+        for width in [500.0, 400.0] {
+            let mut canvas = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 872.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas = viewer.show(ui, &mut cfg, CjkFontPreference::Korean).0;
+                },
+            );
+            output.textures_delta.clear();
+            let canvas = canvas.expect("the open document should have a PDF canvas");
+            assert!(canvas.width() >= width - 1.0, "{canvas:?}");
+            assert!(canvas.min.y < 160.0, "{canvas:?}");
+            assert!(canvas.height() > 650.0, "{canvas:?}");
         }
     }
 }
