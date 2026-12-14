@@ -1903,7 +1903,12 @@ impl NativePdfController {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// AppKit/PDFKit (`NSView` / `PDFView`) is not safe to mutate concurrently across
+    /// Rust's parallel test worker threads. Serialize PDFKit tests within this binary.
+    static PDFKIT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Generates a minimal valid 1-page PDF containing ASCII text (no external tools required).
     fn minimal_ascii_pdf(text: &str) -> Vec<u8> {
@@ -1950,6 +1955,7 @@ mod tests {
 
     #[test]
     fn pdfkit_probe_opens_valid_pdf_searches_text_and_rejects_corrupted_file() {
+        let _pdf_guard = PDFKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1982,6 +1988,7 @@ mod tests {
 
     #[test]
     fn pdfkit_probe_handles_scanned_no_text_toc_and_password_encrypted_pdfs() {
+        let _pdf_guard = PDFKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use objc2::rc::Retained;
         use objc2::runtime::{AnyClass, AnyObject, Bool};
         use objc2::msg_send;
@@ -2382,6 +2389,7 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
 
     #[test]
     fn native_pdf_controller_fit_page_matches_between_paged_and_continuous_scroll() {
+        let _pdf_guard = PDFKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use hv_core::{PdfDisplayMode, PdfFitMode};
         use std::sync::Arc;
 
@@ -2521,6 +2529,7 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
 
     #[test]
     fn native_pdf_controller_mixed_orientation_rotated_cropbox_resize_and_bookmark_restore() {
+        let _pdf_guard = PDFKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use hv_core::{PdfDisplayMode, PdfFitMode};
         use std::sync::Arc;
 
@@ -2695,6 +2704,7 @@ trailer << /Size 5 /Root 1 0 R >>\nstartxref\n276\n%%EOF\n";
 
     #[test]
     fn native_pdf_controller_scroll_page_change_fit_width_and_search_match_on_mixed_pages() {
+        let _pdf_guard = PDFKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use hv_core::{PdfDisplayMode, PdfFitMode};
         use std::sync::Arc;
 

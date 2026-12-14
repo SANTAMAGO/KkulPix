@@ -1,12 +1,30 @@
 # KkulPix 개발 변경 이력 (`history.md`)
 
-> 기록 범위: **2026-12-08 ~ 2026-12-09** (`feat/text-viewer` 브랜치 · `v0.2.0` 한국 웹소설 텍스트 뷰어 도입 및 검수·안정화 작업)
+> 기록 범위: **2026-12-08 ~ 2026-12-14** (`feat/text-viewer` 브랜치 · `v0.2.0` 한국 웹소설 텍스트 뷰어 및 `v0.2.1` PDF/CJK 안정화 작업)
+
+---
+
+## 2026-12-14
+
+### 1. `v0.2.1` PDF 소형 배율·역방향 스크롤 재시도·좁은 창 툴바/사이드바·PDFKit 테스트 직렬화 안정화 (`feat/text-viewer` 최신)
+- **초대형 페이지(`A0` 포스터 등) 25% 미만 자동 맞춤 및 1% 기술 하한 적용** (`5a358ff`, `f070f59` — [crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs))
+  - 수동 확대/축소 범위(`25%..600%`)와 분리된 자동 맞춤 하한(`PDF_MIN_FIT_SCALE = 0.01`, `1%`)을 도입하고 `PDFView.minScaleFactor`를 동적으로 내려 `A0` 등 대형 페이지도 `FitPage`/`FitWidth`에서 잘리지 않게 표시하며, 극단 `/MediaBox`가 `0%` HUD 표기나 0에 수렴하는 배율을 만들지 않도록 차단했습니다.
+  - 25% 미만 자동 맞춤 상태에서 축소(`Cmd+-` / `−`)를 눌렀을 때 오히려 25%로 확대되던 현상을 `zoom_by -> Option<f32>`로 방지했습니다.
+- **역방향 스크롤 경계 재시도 및 모달 표시 중 지연 맞춤 처리** (`5a358ff`, `f070f59` — [crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - 200ms 진동 방지 가드 중 역방향 스크롤 후 멈춘 경우 `scroll_fit_retry_at`과 `about_to_wait` 타이머로 만료 직후 1회 재적용하도록 보완했습니다.
+  - `PDFView`가 모달 오버레이(`F3` 북마크 등)에 가려진 동안 발생한 페이지 변경 알림은 뷰가 다시 표시될 때까지 맞춤 적용을 보류하고, `set_display_mode` 전환 시 남은 재시도 상태를 초기화합니다.
+- **좁은 창 상·하단 툴바 줄바꿈, 컨트롤 순서 통일, 제목 자연 폭 및 사이드바 캔버스 보호** (`2bcb661`, `f070f59` — [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - 좁은 창(`< 1120px` 상단, `< 900px` 하단)에서 툴바를 줄바꿈해 PDF 캔버스 높이를 확보하고, 넓은 창·좁은 창 모두에서 동일한 좌→우 컨트롤 순서(`− / % / +`, `북마크 목록 / 복사`)와 자연 폭 제목 말줄임(`max_width = 180px`)을 유지하도록 정리했습니다.
+  - 목차(`200px`)와 검색(`240px`) 사이드바가 동시에 열려도 최소 PDF 캔버스 폭(`min(220px, 40%)`)을 보장하며, 공간이 부족한 좁은 창에서는 단일 사이드바 전환 및 검색 닫기(`close_search_bar`)로 캔버스 잠식을 방지합니다.
+- **병렬 테스트 환경 PDFKit/AppKit `SIGSEGV` 레이스 수정** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs))
+  - `hv-platform-macos`의 PDFKit/`PDFView` 단위 테스트들이 Rust 기본 병렬 스레드에서 동시 실행될 때 간헐적으로 발생하던 `SIGSEGV`를 `PDFKIT_TEST_LOCK` 직렬화로 해결했습니다(병렬 10회 연속 실행 10/10 통과).
+- **검증**: `cargo test --workspace --locked --offline` **95/95 통과**, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 통과, `dist/KkulPix.app` 및 `dist/KkulPix-0.2.1-arm64.dmg` 재빌드·검증 완료.
 
 ---
 
 ## 2026-12-09
 
-### 1. `v0.2.1` PDF 연속 스크롤 페이지 맞춤(`FitPage`) 배율 통일 및 자동 갱신 안정화 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` PDF 연속 스크롤 페이지 맞춤(`FitPage`) 배율 통일 및 자동 갱신 안정화 (`de72ff2`)
 - **[P3] 연속 스크롤 + 페이지 맞춤이 페이지 높이를 무시하던 문제 수정** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/src/lib.rs](crates/hv-platform-macos/src/lib.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
   - Apple PDFKit의 `autoScales = YES`가 `SinglePageContinuous` 모드에서 너비 맞춤으로 동작해 세로형 PDF(`440 × 540 pt`)가 약 `286%`로 확대되며 하단이 잘리던 문제를 해결했습니다.
   - `oriented_page_size` 및 `compute_pdf_fit_scale`을 도입해 `PDFView.pageBreakMargins`와 여유 패딩을 반영한 `min(표시 영역 너비 / 페이지 너비, 표시 영역 높이 / 페이지 높이)`를 명시적으로 계산·적용하여 **페이지 보기**와 **연속 스크롤** 모두에서 `FitPage`가 동일한 의미(페이지 상단~하단 전체가 한 화면에 들어옴, `1280×760` 뷰 기준 `136.0%`)로 동작하도록 통일했습니다.
