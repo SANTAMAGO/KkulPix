@@ -160,6 +160,7 @@ impl PdfViewerState {
         root_ui: &mut egui::Ui,
         cfg: &mut PdfViewerConfig,
         cjk_pref: CjkFontPreference,
+        active_toast: Option<&str>,
     ) -> (Option<Rect>, Vec<PdfViewerAction>) {
         let mut actions = Vec::new();
         let bg_bar = Color32::from_rgb(26, 28, 35);
@@ -183,6 +184,10 @@ impl PdfViewerState {
                 accent,
                 &mut actions,
             );
+            // Fixed-height status strip sits at the very bottom edge (below the bottom navigation
+            // bar and completely outside the native PDFView canvas), so appearing/disappearing
+            // notifications never overlap PDFView and never change the PDF viewport size.
+            self.show_status_bar(root_ui, active_toast, bg_bar, border, accent, muted);
             self.show_bottom_bar(root_ui, bg_bar, border, accent, muted, &mut actions);
         }
 
@@ -530,6 +535,76 @@ impl PdfViewerState {
         }
     }
 
+    fn show_status_bar(
+        &self,
+        root_ui: &mut egui::Ui,
+        active_toast: Option<&str>,
+        bg_bar: Color32,
+        border: Color32,
+        accent: Color32,
+        muted: Color32,
+    ) {
+        let single_line_toast = active_toast
+            .map(|t| t.replace(['\r', '\n'], " "))
+            .filter(|t| !t.trim().is_empty());
+        let bg_fill = if single_line_toast.is_some() {
+            Color32::from_rgb(33, 37, 48)
+        } else {
+            bg_bar
+        };
+        let stroke_color = if single_line_toast.is_some() {
+            Color32::from_rgb(86, 98, 126)
+        } else {
+            border
+        };
+
+        egui::Panel::bottom("hv_pdf_status_bar")
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(bg_fill)
+                    .stroke(Stroke::new(1.0, stroke_color))
+                    .inner_margin(Margin::symmetric(12, 3)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(ref text) = single_line_toast {
+                        Frame::new()
+                            .fill(Color32::from_rgb(76, 62, 26))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("알림")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(accent),
+                                );
+                            });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(245, 247, 252)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(text);
+                    } else {
+                        let shortcuts =
+                            "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저";
+                        ui.add(
+                            egui::Label::new(RichText::new(shortcuts).size(11.0).color(muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(shortcuts);
+                    }
+                });
+            });
+    }
+
     fn show_bottom_bar(
         &mut self,
         root_ui: &mut egui::Ui,
@@ -546,7 +621,6 @@ impl PdfViewerState {
             .map(|d| d.allows_copying)
             .unwrap_or(true);
 
-        let compact = root_ui.available_width() < 900.0;
         egui::Panel::bottom("hv_pdf_bottom_bar")
             .default_size(38.0)
             .min_size(38.0)
@@ -603,20 +677,7 @@ impl PdfViewerState {
                         );
                     }
 
-                    self.show_footer_actions(ui, allows_copying, page_count, actions);
-                    if !compact && ui.available_width() >= 40.0 {
-                        let shortcuts = "Cmd+F 검색 · Cmd+± 확대/축소 · B 북마크 · F3 북마크 목록 · F 브라우저";
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(shortcuts).size(11.0).color(muted))
-                                        .truncate(),
-                                )
-                                .on_hover_text(shortcuts);
-                            },
-                        );
-                    }
+                    self.show_footer_actions(ui, allows_copying, page_count, muted, actions);
                 });
             });
     }
@@ -626,6 +687,7 @@ impl PdfViewerState {
         ui: &mut egui::Ui,
         allows_copying: bool,
         page_count: usize,
+        muted: Color32,
         actions: &mut Vec<PdfViewerAction>,
     ) {
         if ui
@@ -636,14 +698,14 @@ impl PdfViewerState {
             actions.push(PdfViewerAction::OpenBookmarks);
         }
 
-        let copy_btn = ui.add_enabled(
-            allows_copying && page_count > 0,
-            egui::Button::new(RichText::new("복사 (Cmd+C)").size(11.5)),
-        );
+        let copy_label = if allows_copying {
+            RichText::new("복사 (Cmd+C)").size(11.5)
+        } else {
+            RichText::new("복사 (Cmd+C)").size(11.5).color(muted)
+        };
+        let copy_btn = ui.add_enabled(page_count > 0, egui::Button::new(copy_label));
         let copy_btn = if !allows_copying {
-            copy_btn.on_disabled_hover_text(
-                "이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다.",
-            )
+            copy_btn.on_hover_text("이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다.")
         } else {
             copy_btn.on_hover_text("선택한 PDF 텍스트를 클립보드로 복사")
         };
@@ -1127,6 +1189,7 @@ mod tests {
         viewer: &mut PdfViewerState,
         cfg: &mut PdfViewerConfig,
         width: f32,
+        active_toast: Option<&str>,
         events: Vec<egui::Event>,
     ) -> (Rect, egui::FullOutput, Vec<PdfViewerAction>) {
         let mut canvas = None;
@@ -1141,7 +1204,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                (canvas, actions) = viewer.show(ui, cfg, CjkFontPreference::Korean);
+                (canvas, actions) = viewer.show(ui, cfg, CjkFontPreference::Korean, active_toast);
             },
         );
         output.textures_delta.clear();
@@ -1165,6 +1228,45 @@ mod tests {
             .unwrap_or_else(|| panic!("missing text: {text}"))
     }
 
+    fn text_rect_starting_with(output: &egui::FullOutput, prefix: &str) -> (bool, Rect) {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.text().starts_with(prefix) => Some((
+                    label.galley.elided,
+                    Rect::from_min_size(label.pos, label.galley.size()),
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text starting with: {prefix}"))
+    }
+
+    fn click_point(
+        ctx: &egui::Context,
+        viewer: &mut PdfViewerState,
+        cfg: &mut PdfViewerConfig,
+        width: f32,
+        active_toast: Option<&str>,
+        pos: egui::Pos2,
+    ) -> (Rect, egui::FullOutput, Vec<PdfViewerAction>) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw_pdf_viewer(
+            ctx,
+            viewer,
+            cfg,
+            width,
+            active_toast,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        draw_pdf_viewer(ctx, viewer, cfg, width, active_toast, vec![button(false)])
+    }
+
     #[test]
     fn narrow_window_toolbars_leave_room_for_the_pdf_canvas() {
         let ctx = egui::Context::default();
@@ -1172,7 +1274,8 @@ mod tests {
         let mut cfg = PdfViewerConfig::default();
 
         for width in [500.0, 400.0] {
-            let (canvas, _, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, vec![]);
+            let (canvas, _, _) =
+                draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
             assert!(canvas.width() >= width - 1.0, "{canvas:?}");
             assert!(canvas.min.y < 160.0, "{canvas:?}");
             assert!(canvas.height() > 650.0, "{canvas:?}");
@@ -1187,7 +1290,8 @@ mod tests {
         viewer.current_scale = 0.001;
 
         for width in [1280.0, 920.0, 400.0] {
-            let (_, output, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, vec![]);
+            let (_, output, _) =
+                draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
             let minus = text_rect(&output, "−");
             let percent = text_rect(&output, "1%");
             let plus = text_rect(&output, "+");
@@ -1209,32 +1313,18 @@ mod tests {
         viewer.show_toc = true;
         viewer.open_search_bar();
 
-        let (canvas, _, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 680.0, vec![]);
+        let (canvas, _, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 680.0, None, vec![]);
         assert!(viewer.show_toc && viewer.show_search);
         assert!(canvas.min.x >= TOC_MIN_WIDTH && canvas.max.x <= 680.0 - SEARCH_MIN_WIDTH);
         assert!(canvas.width() >= PDF_MIN_CANVAS_WIDTH - 1.0, "{canvas:?}");
 
-        let (canvas, output, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 440.0, vec![]);
+        let (canvas, output, _) = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 440.0, None, vec![]);
         assert!(!viewer.show_toc && viewer.show_search);
         assert_eq!(canvas.min.x, 0.0);
         assert!(canvas.width() >= 175.0, "{canvas:?}");
 
         let toc = text_rect(&output, "☰ 목차").center();
-        let button = |pressed| egui::Event::PointerButton {
-            pos: toc,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        draw_pdf_viewer(
-            &ctx,
-            &mut viewer,
-            &mut cfg,
-            440.0,
-            vec![egui::Event::PointerMoved(toc), button(true)],
-        );
-        let (canvas, _, actions) =
-            draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, 440.0, vec![button(false)]);
+        let (canvas, _, actions) = click_point(&ctx, &mut viewer, &mut cfg, 440.0, None, toc);
         assert!(viewer.show_toc && !viewer.show_search);
         assert!(!viewer.search_focused);
         assert!(
@@ -1243,5 +1333,136 @@ mod tests {
                 .any(|action| matches!(action, PdfViewerAction::CancelSearch))
         );
         assert!(canvas.min.x > 0.0 && canvas.width() >= 175.0, "{canvas:?}");
+    }
+
+    #[test]
+    fn pdf_notifications_stay_outside_canvas_without_shifting_viewport_and_keep_buttons_clickable()
+    {
+        let ctx = egui::Context::default();
+        let mut cfg = PdfViewerConfig::default();
+
+        let long_open_toast = format!(
+            "PDF 열기: {} (220쪽)",
+            "매우_긴_한글_일본어_중국어_문서_제목_테스트_".repeat(12)
+        );
+        let copy_toast = "복사할 텍스트가 선택되지 않았습니다";
+        let fit_toast = "PDF 확대: 너비 맞춤";
+
+        // Check all three required window configurations:
+        // 1) 440pt narrow window + Search sidebar
+        // 2) 680pt window + TOC & Search sidebars simultaneously
+        // 3) 1280pt standard window
+        for (label, width, show_toc, show_search) in [
+            ("440pt+search", 440.0, false, true),
+            ("680pt+toc+search", 680.0, true, true),
+            ("1280pt-normal", 1280.0, false, false),
+        ] {
+            let mut viewer = opened_viewer("a.pdf".into());
+            viewer.show_toc = show_toc;
+            if show_search {
+                viewer.open_search_bar();
+            }
+
+            // Settle initial egui wrapped panel layout (2 warm-up frames)
+            for _ in 0..2 {
+                let _ = draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
+            }
+            let (canvas_idle, _, _) =
+                draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
+            let (canvas_idle_2, _, _) =
+                draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
+            assert_eq!(
+                canvas_idle, canvas_idle_2,
+                "{label}: idle canvas should be stable"
+            );
+
+            for (toast_name, toast_text, prefix) in [
+                ("long_open", long_open_toast.as_str(), "PDF 열기:"),
+                ("copy", copy_toast, "복사할 텍스트가"),
+                ("fit_mode", fit_toast, "PDF 확대:"),
+            ] {
+                let (canvas_with_toast, output, _) = draw_pdf_viewer(
+                    &ctx,
+                    &mut viewer,
+                    &mut cfg,
+                    width,
+                    Some(toast_text),
+                    vec![],
+                );
+                // Viewport rect MUST NOT shift by even a fraction of a point when a toast appears!
+                assert_eq!(
+                    canvas_with_toast, canvas_idle,
+                    "{label}/{toast_name}: canvas shifted when toast appeared"
+                );
+
+                let badge_rect = text_rect(&output, "알림");
+                let (elided, msg_rect) = text_rect_starting_with(&output, prefix);
+
+                // Notification must lie strictly BELOW the PDFView canvas (zero overlap!)
+                assert!(
+                    !badge_rect.intersects(canvas_with_toast),
+                    "{label}/{toast_name}: badge overlapped canvas"
+                );
+                assert!(
+                    !msg_rect.intersects(canvas_with_toast),
+                    "{label}/{toast_name}: toast text overlapped canvas"
+                );
+                assert!(
+                    msg_rect.min.y >= canvas_with_toast.max.y,
+                    "{label}/{toast_name}: toast must sit below PDFView canvas"
+                );
+                assert!(
+                    msg_rect.max.x <= width + 1.0,
+                    "{label}/{toast_name}: toast overflowed window width {width}: {msg_rect:?}"
+                );
+                if toast_name == "long_open" {
+                    assert!(
+                        elided,
+                        "{label}: long filename toast should be ellipsized"
+                    );
+                }
+
+                // Toolbar buttons (FitWidth & Copy) remain clickable while a toast is active
+                let fit_w_pos = text_rect(&output, "너비 맞춤").center();
+                let (_, _, fit_actions) = click_point(
+                    &ctx,
+                    &mut viewer,
+                    &mut cfg,
+                    width,
+                    Some(toast_text),
+                    fit_w_pos,
+                );
+                assert!(
+                    fit_actions
+                        .iter()
+                        .any(|a| matches!(a, PdfViewerAction::SetFitMode(PdfFitMode::FitWidth))),
+                    "{label}/{toast_name}: FitWidth button click failed"
+                );
+
+                let copy_pos = text_rect(&output, "복사 (Cmd+C)").center();
+                let (_, _, copy_actions) = click_point(
+                    &ctx,
+                    &mut viewer,
+                    &mut cfg,
+                    width,
+                    Some(toast_text),
+                    copy_pos,
+                );
+                assert!(
+                    copy_actions
+                        .iter()
+                        .any(|a| matches!(a, PdfViewerAction::CopySelection)),
+                    "{label}/{toast_name}: Copy button click failed (even when allows_copying=false)"
+                );
+            }
+
+            // Clearing the toast must restore the EXACT same canvas rect (zero jump on dismiss!)
+            let (canvas_after_clear, _, _) =
+                draw_pdf_viewer(&ctx, &mut viewer, &mut cfg, width, None, vec![]);
+            assert_eq!(
+                canvas_after_clear, canvas_idle,
+                "{label}: canvas shifted when toast disappeared"
+            );
+        }
     }
 }

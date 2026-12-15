@@ -8,8 +8,9 @@ pub use fonts::{
 };
 pub use pdf::{
     NativePdfController, PDF_FIT_EXTRA_MARGIN_H, PDF_FIT_EXTRA_MARGIN_V, PDF_MAX_SCALE,
-    PDF_MIN_SCALE, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome, PdfSearchMatch,
-    PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem, compute_pdf_fit_scale, oriented_page_size,
+    PDF_MIN_SCALE, PdfCopyResult, PdfDestinationPos, PdfDocumentInfo, PdfOpenOutcome,
+    PdfSearchMatch, PdfSearchSnapshot, PdfTextLayerStatus, PdfTocItem, compute_pdf_fit_scale,
+    oriented_page_size,
 };
 
 use std::path::{Path, PathBuf};

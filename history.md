@@ -1,12 +1,30 @@
 # KkulPix 개발 변경 이력 (`history.md`)
 
-> 기록 범위: **2026-12-08 ~ 2026-12-14** (`feat/text-viewer` 브랜치 · `v0.2.0` 한국 웹소설 텍스트 뷰어 및 `v0.2.1` PDF/CJK 안정화 작업)
+> 기록 범위: **2026-12-08 ~ 2026-12-15** (`feat/text-viewer` 브랜치 · `v0.2.0` 한국 웹소설 텍스트 뷰어 및 `v0.2.1` PDF/CJK 안정화 작업)
+
+---
+
+## 2026-12-15
+
+### 1. `v0.2.1` PDFKit 뷰 테스트 메인 스레드 이관 · 미선택 복사 성공 알림 차단 · PDF 알림 고정 상태바 이동 (`feat/text-viewer` 최신)
+- **[P2] PDFKit `NSView`/`PDFView` 네이티브 테스트를 macOS 프로세스 메인 스레드로 이관** ([crates/hv-platform-macos/Cargo.toml](crates/hv-platform-macos/Cargo.toml), [crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/tests/pdf_view_main_thread.rs](crates/hv-platform-macos/tests/pdf_view_main_thread.rs))
+  - 기존 Rust 테스트 워커 스레드에서 실행되던 `PDFView` 네이티브 테스트 3종을 `harness = false` 전용 통합 테스트 바이너리(`pdf_view_main_thread`)로 분리해 생성·레이아웃·조작·해제 전 과정을 프로세스 메인 스레드에서 실행하도록 변경했습니다.
+  - 진입부·`new_detached_for_test`·`Drop`에서 `MainThreadMarker::new()` 및 `+[NSThread isMainThread]` 검사를 강제하며, A0 맞춤·회전된 CropBox·책갈피 복원·역스크롤 재시도·숨김 상태 보류 검증을 모두 유지했습니다.
+  - 별도 프로세스 10회 연속 실행 10/10 통과 및 신규 `.ips` 크래시 리포트 `0건`을 확인했습니다.
+- **[P3] 선택된 텍스트가 없을 때 복사 성공 알림 차단 및 권한/선택/복사 결과 3분류** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/src/lib.rs](crates/hv-platform-macos/src/lib.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs))
+  - `PdfCopyResult::{Copied, NoSelection, CopyingRestricted}`를 도입해 `allowsCopying` 권한을 최우선 확인하고, `currentSelection.string`에 비어 있지 않은 텍스트가 있을 때만 PDFKit `copy:`를 호출합니다.
+  - 하단 `복사 (Cmd+C)` 버튼과 앱이 처리하는 `Cmd+C` 모두 동일한 `PdfViewerAction::CopySelection` 판정 경로를 사용하며, 복사 완료 / 선택된 텍스트 없음 / 문서에서 복사 제한을 구분해 안내합니다.
+  - 메인 스레드 네이티브 테스트에서 미선택·스캔본·복사 제한·한중일(`한국어 日本語 中文`) 텍스트 선택 및 실제 macOS `NSPasteboard` 일치 검증까지 완료했습니다.
+- **[P3] PDF 알림을 `PDFView`와 겹치지 않는 고정 높이 상태 영역(`hv_pdf_status_bar`)으로 이동** ([crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs))
+  - 네이티브 `PDFView` 뒤에 가리던 부유 `pdf_toast_overlay`를 제거하고, 하단 네비게이션 바 아래에 항상 `26pt` 고정 높이로 자리하는 `hv_pdf_status_bar`를 배치했습니다.
+  - 긴 파일명은 말줄임(`.truncate()`) 처리하고 마우스 호버로 전체 문구를 확인할 수 있으며, 알림 표시·소멸 시 `PDFView` 표시 영역과 확대 배율·읽기 위치가 전혀 튀지 않도록 보장했습니다.
+- **검증**: `cargo test --workspace --locked --offline` **98/98 통과**, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 통과, `git diff --check` 통과, `pdf_view_main_thread` 10회 별도 프로세스 실행(신규 `.ips` 0건), 실제 `KkulPix.app` 440pt/680pt/1280pt 창 검증 및 `dist/KkulPix-0.2.1-arm64.dmg` 재빌드 완료.
 
 ---
 
 ## 2026-12-14
 
-### 1. `v0.2.1` PDF 소형 배율·역방향 스크롤 재시도·좁은 창 툴바/사이드바·PDFKit 테스트 직렬화 안정화 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` PDF 소형 배율·역방향 스크롤 재시도·좁은 창 툴바/사이드바·PDFKit 테스트 직렬화 안정화 (`05a7858`)
 - **초대형 페이지(`A0` 포스터 등) 25% 미만 자동 맞춤 및 1% 기술 하한 적용** (`5a358ff`, `f070f59` — [crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-app/src/app.rs](crates/hv-app/src/app.rs), [crates/hv-app/src/pdf_viewer.rs](crates/hv-app/src/pdf_viewer.rs))
   - 수동 확대/축소 범위(`25%..600%`)와 분리된 자동 맞춤 하한(`PDF_MIN_FIT_SCALE = 0.01`, `1%`)을 도입하고 `PDFView.minScaleFactor`를 동적으로 내려 `A0` 등 대형 페이지도 `FitPage`/`FitWidth`에서 잘리지 않게 표시하며, 극단 `/MediaBox`가 `0%` HUD 표기나 0에 수렴하는 배율을 만들지 않도록 차단했습니다.
   - 25% 미만 자동 맞춤 상태에서 축소(`Cmd+-` / `−`)를 눌렀을 때 오히려 25%로 확대되던 현상을 `zoom_by -> Option<f32>`로 방지했습니다.

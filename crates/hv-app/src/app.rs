@@ -13,7 +13,7 @@ use hv_core::{
     PdfFitMode, TextReadingMode, ViewState, WheelBehavior,
 };
 use hv_platform_macos::{
-    MonitorColorProfile, NativePdfController, PdfDestinationPos, PdfOpenOutcome,
+    MonitorColorProfile, NativePdfController, PdfCopyResult, PdfDestinationPos, PdfOpenOutcome,
 };
 use hv_renderer::{
     FrameStatus, GpuRenderer, ImageDrawLayout, ImageSlot, QuadSlot, TextureKey,
@@ -3068,15 +3068,12 @@ impl KkulPixApp {
                 self.request_redraw();
             }
             PdfViewerAction::CopySelection => {
-                let copied = self
+                let result = self
                     .native_pdf
                     .as_ref()
-                    .is_some_and(|pdf| pdf.copy_selection());
-                if copied {
-                    self.show_toast("선택한 텍스트를 복사했습니다");
-                } else {
-                    self.show_toast("이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다");
-                }
+                    .map(NativePdfController::copy_selection)
+                    .unwrap_or(PdfCopyResult::NoSelection);
+                self.show_toast(pdf_copy_toast_message(result));
             }
             PdfViewerAction::SubmitPassword(password) => {
                 let res = match self.native_pdf.as_mut() {
@@ -4416,7 +4413,11 @@ impl KkulPixApp {
                 })
             }
             AppMode::PdfViewer => {
-                let toast_ref = self.toast.as_ref();
+                let active_toast = self
+                    .toast
+                    .as_ref()
+                    .filter(|toast| Instant::now() < toast.expires_at)
+                    .map(|toast| toast.text.as_str());
                 let pdf_cfg = &mut self.config.pdf_viewer;
                 let cjk_pref = self.config.cjk_font_preference;
                 let pdf_viewer = &mut self.pdf_viewer;
@@ -4424,36 +4425,10 @@ impl KkulPixApp {
                 let bookmarks = &self.bookmarks;
 
                 self.egui_ctx.run_ui(raw_input, |ui| {
-                    let (canvas_r, acts) = pdf_viewer.show(ui, pdf_cfg, cjk_pref);
+                    let (canvas_r, acts) = pdf_viewer.show(ui, pdf_cfg, cjk_pref, active_toast);
                     pdf_canvas_rect = canvas_r;
                     pdf_actions = acts;
                     bookmark_action = bookmarks_panel.show(ui.ctx(), bookmarks);
-
-                    if let Some(toast) = toast_ref
-                        && Instant::now() < toast.expires_at
-                    {
-                        egui::Area::new(egui::Id::unique("pdf_toast_overlay"))
-                            .anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::new(0.0, -52.0))
-                            .order(egui::Order::Tooltip)
-                            .interactable(false)
-                            .show(ui.ctx(), |ui| {
-                                egui::Frame::new()
-                                    .fill(egui::Color32::from_rgba_unmultiplied(20, 22, 28, 244))
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        egui::Color32::from_rgb(84, 90, 110),
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(14, 7))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&toast.text)
-                                                .color(egui::Color32::WHITE)
-                                                .size(12.5),
-                                        );
-                                    });
-                            });
-                    }
                 })
             }
             AppMode::Viewer => {
@@ -5266,6 +5241,14 @@ impl ApplicationHandler<UserEvent> for KkulPixApp {
     }
 }
 
+fn pdf_copy_toast_message(result: PdfCopyResult) -> &'static str {
+    match result {
+        PdfCopyResult::Copied => "선택한 텍스트를 복사했습니다",
+        PdfCopyResult::NoSelection => "복사할 텍스트가 선택되지 않았습니다",
+        PdfCopyResult::CopyingRestricted => "이 PDF는 권한 설정으로 텍스트 복사가 제한되어 있습니다",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5994,5 +5977,18 @@ mod tests {
                 ui_out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn pdf_copy_toast_message_distinguishes_copied_empty_and_restricted() {
+        let copied = pdf_copy_toast_message(PdfCopyResult::Copied);
+        let empty = pdf_copy_toast_message(PdfCopyResult::NoSelection);
+        let restricted = pdf_copy_toast_message(PdfCopyResult::CopyingRestricted);
+        assert_ne!(copied, empty);
+        assert_ne!(copied, restricted);
+        assert_ne!(empty, restricted);
+        assert!(copied.contains("복사했습니다"));
+        assert!(empty.contains("선택되지 않았습니다"));
+        assert!(restricted.contains("제한"));
     }
 }
