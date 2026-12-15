@@ -15,8 +15,7 @@ mod mac_tests {
     use hv_core::{PdfDisplayMode, PdfFitMode};
     use hv_platform_macos::pdf::{
         NativePdfController, PDF_MIN_SCALE, PdfCopyResult, PdfDestinationPos, PdfOpenOutcome,
-        PdfTextLayerStatus, is_macos_main_thread, read_pasteboard_string_for_test,
-        write_copy_restricted_pdf_for_test, write_pasteboard_string_for_test,
+        PdfTextLayerStatus, is_macos_main_thread, write_copy_restricted_pdf_for_test,
     };
     use objc2::MainThreadMarker;
     use std::sync::Arc;
@@ -689,16 +688,16 @@ mod mac_tests {
             "failed to generate copy-restricted PDF"
         );
 
-        let previous_pb = read_pasteboard_string_for_test();
-        let sentinel = format!("KKULPIX_PB_SENTINEL_{nanos}");
-        let pb_available = write_pasteboard_string_for_test(&sentinel);
+        // Use a test double instead of PDFKit `copy:` so default `cargo test` performs ZERO
+        // reads/writes/clears against macOS `NSPasteboard.generalPasteboard`.
+        let mut copy_requests: Vec<String> = Vec::new();
 
         let mut ctrl = NativePdfController::new_detached_for_test(1280.0, 820.0, Arc::new(|| {}))
             .expect("detached NativePdfController");
         ctrl.set_frame_logical(0.0, 42.0, 1280.0, 748.0);
         ctrl.set_visible(true);
 
-        // 1. Freshly opened normal CJK PDF with NO selection -> NoSelection (pasteboard untouched)
+        // 1. Freshly opened normal CJK PDF with NO selection -> NoSelection, 0 copy requests
         match ctrl.open_url(&cjk_path) {
             PdfOpenOutcome::Opened(info) => {
                 assert!(info.allows_copying);
@@ -706,44 +705,41 @@ mod mac_tests {
             }
             other => panic!("expected Opened for CJK PDF, got {other:?}"),
         }
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::NoSelection);
-        if pb_available {
-            assert_eq!(
-                read_pasteboard_string_for_test().as_deref(),
-                Some(sentinel.as_str()),
-                "NoSelection must not touch pasteboard"
-            );
-        }
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::NoSelection
+        );
+        assert!(
+            copy_requests.is_empty(),
+            "unselected PDF must not invoke copy action"
+        );
 
-        // 2. Selecting CJK (Korean + Japanese + Chinese) text -> Copied, pasteboard matches selection
+        // 2. Selecting CJK (Korean + Japanese + Chinese) text -> Copied, exactly 1 copy request
         let selected = ctrl
             .select_matching_text_for_test(cjk_text)
             .or_else(|| ctrl.select_all_text_for_test())
             .expect("CJK PDF text must be selectable");
         assert_eq!(selected.trim(), cjk_text);
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::Copied);
-        if pb_available {
-            assert_eq!(
-                read_pasteboard_string_for_test().as_deref().map(str::trim),
-                Some(cjk_text),
-                "copied pasteboard text must exactly match the selected CJK text"
-            );
-        }
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::Copied
+        );
+        assert_eq!(
+            copy_requests.len(),
+            1,
+            "copyable non-empty selection must trigger copy action exactly once"
+        );
+        assert_eq!(copy_requests[0].trim(), cjk_text);
 
-        // Clearing selection returns to NoSelection without modifying pasteboard
-        if pb_available {
-            assert!(write_pasteboard_string_for_test(&sentinel));
-        }
+        // Clearing selection returns to NoSelection with no additional copy requests
         ctrl.clear_selection_for_test();
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::NoSelection);
-        if pb_available {
-            assert_eq!(
-                read_pasteboard_string_for_test().as_deref(),
-                Some(sentinel.as_str())
-            );
-        }
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::NoSelection
+        );
+        assert_eq!(copy_requests.len(), 1);
 
-        // 3. Scanned / image-only PDF -> NoSelection even after selectAll
+        // 3. Scanned / image-only PDF -> NoSelection even after selectAll, 0 additional copy requests
         match ctrl.open_url(&scanned_path) {
             PdfOpenOutcome::Opened(info) => {
                 assert!(info.allows_copying);
@@ -754,18 +750,22 @@ mod mac_tests {
             }
             other => panic!("expected Opened for scanned PDF, got {other:?}"),
         }
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::NoSelection);
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::NoSelection
+        );
         let _ = ctrl.select_all_text_for_test();
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::NoSelection);
-        if pb_available {
-            assert_eq!(
-                read_pasteboard_string_for_test().as_deref(),
-                Some(sentinel.as_str()),
-                "scanned PDF copy must not touch pasteboard"
-            );
-        }
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::NoSelection
+        );
+        assert_eq!(
+            copy_requests.len(),
+            1,
+            "scanned PDF must not invoke copy action"
+        );
 
-        // 4. Copy-restricted PDF -> CopyingRestricted checked FIRST (even with no selection)
+        // 4. Copy-restricted PDF -> CopyingRestricted regardless of selection, 0 additional requests
         match ctrl.open_url(&restricted_path) {
             PdfOpenOutcome::Opened(info) => {
                 assert!(
@@ -775,24 +775,23 @@ mod mac_tests {
             }
             other => panic!("expected Opened for copy-restricted PDF, got {other:?}"),
         }
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::CopyingRestricted);
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::CopyingRestricted
+        );
         let _ = ctrl.select_all_text_for_test();
-        assert_eq!(ctrl.copy_selection(), PdfCopyResult::CopyingRestricted);
-        if pb_available {
-            assert_eq!(
-                read_pasteboard_string_for_test().as_deref(),
-                Some(sentinel.as_str()),
-                "restricted PDF copy must not touch pasteboard"
-            );
-        }
+        assert_eq!(
+            ctrl.copy_selection_with(|text| copy_requests.push(text.to_string())),
+            PdfCopyResult::CopyingRestricted
+        );
+        assert_eq!(
+            copy_requests.len(),
+            1,
+            "copy-restricted PDF must never invoke copy action"
+        );
 
         assert_on_main_thread("copy_selection test drop");
         drop(ctrl);
-
-        if pb_available && let Some(prev) = previous_pb {
-            let _ = write_pasteboard_string_for_test(&prev);
-        }
-        print!("[pasteboard_verified={pb_available}] ");
         let _ = std::fs::remove_file(&cjk_path);
         let _ = std::fs::remove_file(&scanned_path);
         let _ = std::fs::remove_file(&restricted_path);
@@ -821,13 +820,16 @@ mod mac_tests {
         ];
 
         let mut list_only = false;
+        let mut only_ignored = false;
+        let mut exact = false;
         let mut filters: Vec<String> = Vec::new();
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--list" => list_only = true,
-                "--nocapture" | "--quiet" | "-q" | "--show-output" | "--exact" | "--ignored"
-                | "--include-ignored" => {}
+                "--ignored" => only_ignored = true,
+                "--exact" => exact = true,
+                "--nocapture" | "--quiet" | "-q" | "--show-output" | "--include-ignored" => {}
                 "--test-threads" | "--format" | "--color" => {
                     let _ = args.next();
                 }
@@ -836,12 +838,26 @@ mod mac_tests {
             }
         }
 
-        let selected: Vec<_> = tests
-            .iter()
-            .filter(|(name, _)| {
-                filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str()))
-            })
-            .collect();
+        // This harness contains only default (non-ignored) main-thread PDFView tests.
+        // Live pasteboard verification lives in a separate example binary
+        // (`examples/pdf_pasteboard_verify.rs`) so `cargo test` never touches NSPasteboard.
+        let selected: Vec<_> = if only_ignored {
+            Vec::new()
+        } else {
+            tests
+                .iter()
+                .filter(|(name, _)| {
+                    filters.is_empty()
+                        || filters.iter().any(|f| {
+                            if exact {
+                                *name == f.as_str()
+                            } else {
+                                name.contains(f.as_str())
+                            }
+                        })
+                })
+                .collect()
+        };
 
         if list_only {
             for (name, _) in &selected {

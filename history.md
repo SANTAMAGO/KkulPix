@@ -6,7 +6,16 @@
 
 ## 2026-12-15
 
-### 1. `v0.2.1` PDFKit 뷰 테스트 메인 스레드 이관 · 미선택 복사 성공 알림 차단 · PDF 알림 고정 상태바 이동 (`feat/text-viewer` 최신)
+### 1. `v0.2.1` 기본 테스트 공용 클립보드 접근 제거 및 격리 세션 전용 복사 검증 분리 (`feat/text-viewer` 최신)
+- **[P2] 기본 테스트(`cargo test --workspace`)에서 `NSPasteboard.generalPasteboard` 및 PDFKit `copy:` 호출 완전 제거** ([crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/tests/pdf_view_main_thread.rs](crates/hv-platform-macos/tests/pdf_view_main_thread.rs))
+  - `NativePdfController::copy_selection()`이 내부적으로 `copy_selection_with(on_copy)`를 호출하도록 분리하고, 기본 메인 스레드 테스트는 테스트 대역(콜백 스파이)으로 권한·선택 판정 및 복사 요청 횟수(미선택/스캔본/복사 제한 `0회`, CJK 텍스트 선택 `1회`)를 검증합니다.
+  - `hv-platform-macos` 라이브러리와 기본 테스트에서 `NSPasteboard` 헬퍼를 제거하고 `pdf_view_main_thread` 커스텀 하네스의 `--ignored` 처리(무시된 테스트 0건 필터링)를 표준 `libtest` 동작에 맞게 수정했습니다.
+  - 정적 심볼 감사(`0건`), ObjC 런타임 인터포저(`read=0 write=0 clear=0 pdfview_copy=0`), macOS `NSPasteboard.general.changeCount` 측정(`delta=0`)으로 기본 테스트의 공용 클립보드 접근 0회를 확인했습니다.
+- **실제 `NSPasteboard` 복사 검증을 별도 진입점(`examples/pdf_pasteboard_verify.rs`)으로 분리** ([crates/hv-platform-macos/examples/pdf_pasteboard_verify.rs](crates/hv-platform-macos/examples/pdf_pasteboard_verify.rs))
+  - `cargo test --workspace` 실행(인자 유무 불문)에서는 절대 시작되지 않는 별도 예제 바이너리로 분리하고, `--live-pasteboard` 옵션 + 전용 macOS VM(`kern.hv_vmm_present == 1`) 또는 별도 테스트 계정 GUI 로그인 세션(`KKULPIX_ISOLATED_PASTEBOARD_SESSION=1` + `KKULPIX_ISOLATED_TEST_USER`) 사전 검증이 통과하지 않거나 클립보드에 접근할 수 없으면 공용 클립보드를 건드리지 않고 사유를 출력한 뒤 즉시 중단하도록 구현했습니다.
+- **검증**: `cargo test --workspace --locked --offline` **98/98 통과**, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 통과, `git diff --check` 통과, `pdf_view_main_thread` 10회 별도 프로세스 실행(`changeCount delta=0`, 신규 `.ips` 0건).
+
+### 2. `v0.2.1` PDFKit 뷰 테스트 메인 스레드 이관 · 미선택 복사 성공 알림 차단 · PDF 알림 고정 상태바 이동 (`a2d5023`)
 - **[P2] PDFKit `NSView`/`PDFView` 네이티브 테스트를 macOS 프로세스 메인 스레드로 이관** ([crates/hv-platform-macos/Cargo.toml](crates/hv-platform-macos/Cargo.toml), [crates/hv-platform-macos/src/pdf.rs](crates/hv-platform-macos/src/pdf.rs), [crates/hv-platform-macos/tests/pdf_view_main_thread.rs](crates/hv-platform-macos/tests/pdf_view_main_thread.rs))
   - 기존 Rust 테스트 워커 스레드에서 실행되던 `PDFView` 네이티브 테스트 3종을 `harness = false` 전용 통합 테스트 바이너리(`pdf_view_main_thread`)로 분리해 생성·레이아웃·조작·해제 전 과정을 프로세스 메인 스레드에서 실행하도록 변경했습니다.
   - 진입부·`new_detached_for_test`·`Drop`에서 `MainThreadMarker::new()` 및 `+[NSThread isMainThread]` 검사를 강제하며, A0 맞춤·회전된 CropBox·책갈피 복원·역스크롤 재시도·숨김 상태 보류 검증을 모두 유지했습니다.

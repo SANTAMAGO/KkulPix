@@ -1559,6 +1559,19 @@ mod mac {
         /// Checks document copy permission (`allowsCopying`) first, and only invokes PDFKit's
         /// `copy:` action when `currentSelection` contains non-empty text.
         pub fn copy_selection(&self) -> PdfCopyResult {
+            self.copy_selection_with(|_| unsafe {
+                let _: () = msg_send![&*self.pdf_view, copy: std::ptr::null::<AnyObject>()];
+            })
+        }
+
+        /// Shared copy-permission and non-empty `currentSelection` decision logic.
+        /// Production `copy_selection()` invokes PDFKit's `copy:`; default automated tests pass
+        /// a test double so `NSPasteboard.generalPasteboard` is never touched.
+        #[doc(hidden)]
+        pub fn copy_selection_with<F>(&self, on_copy: F) -> PdfCopyResult
+        where
+            F: FnOnce(&str),
+        {
             if !self.allows_copying {
                 return PdfCopyResult::CopyingRestricted;
             }
@@ -1571,13 +1584,10 @@ mod mac {
                 return PdfCopyResult::NoSelection;
             };
             let text: Option<Retained<NSString>> = unsafe { msg_send![&*selection, string] };
-            let has_text = text.as_deref().is_some_and(|s| !s.to_string().is_empty());
-            if !has_text {
+            let Some(selected_text) = text.map(|s| s.to_string()).filter(|s| !s.is_empty()) else {
                 return PdfCopyResult::NoSelection;
-            }
-            unsafe {
-                let _: () = msg_send![&*self.pdf_view, copy: std::ptr::null::<AnyObject>()];
-            }
+            };
+            on_copy(&selected_text);
             PdfCopyResult::Copied
         }
 
@@ -1808,36 +1818,6 @@ mod mac {
     }
 
     #[doc(hidden)]
-    pub fn write_pasteboard_string_for_test(text: &str) -> bool {
-        let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
-            return false;
-        };
-        let ns_type = NSString::from_str("public.utf8-plain-text");
-        let ns_text = NSString::from_str(text);
-        unsafe {
-            let pb: Option<Retained<AnyObject>> = msg_send![pb_cls, generalPasteboard];
-            let Some(pb) = pb else {
-                return false;
-            };
-            let _: isize = msg_send![&*pb, clearContents];
-            let ok: Bool = msg_send![&*pb, setString: &*ns_text, forType: &*ns_type];
-            ok.as_bool()
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn read_pasteboard_string_for_test() -> Option<String> {
-        let pb_cls = AnyClass::get(c"NSPasteboard")?;
-        let ns_type = NSString::from_str("public.utf8-plain-text");
-        unsafe {
-            let pb: Option<Retained<AnyObject>> = msg_send![pb_cls, generalPasteboard];
-            let pb = pb?;
-            let text: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*ns_type];
-            text.map(|t| t.to_string())
-        }
-    }
-
-    #[doc(hidden)]
     pub fn write_copy_restricted_pdf_for_test(src: &Path, dst: &Path) -> bool {
         use objc2_foundation::{NSDictionary, NSNumber};
 
@@ -1976,8 +1956,8 @@ mod mac {
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    NativePdfController, PdfDocumentProbe, is_macos_main_thread, read_pasteboard_string_for_test,
-    write_copy_restricted_pdf_for_test, write_pasteboard_string_for_test,
+    NativePdfController, PdfDocumentProbe, is_macos_main_thread,
+    write_copy_restricted_pdf_for_test,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -2032,6 +2012,13 @@ impl NativePdfController {
         None
     }
     pub fn copy_selection(&self) -> PdfCopyResult {
+        PdfCopyResult::NoSelection
+    }
+    #[doc(hidden)]
+    pub fn copy_selection_with<F>(&self, _on_copy: F) -> PdfCopyResult
+    where
+        F: FnOnce(&str),
+    {
         PdfCopyResult::NoSelection
     }
     pub fn start_async_search(&mut self, _query: &str) {}
